@@ -1,0 +1,5 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+native shared capture rows "[{\"kind\":\"text\",\"label\":\"0s\",\"node\":3},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Start\",\"node\":6},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Reset\",\"node\":4}]"
+capture root geometry 240 240 children 8

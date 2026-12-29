@@ -1,0 +1,170 @@
+=== flat-tire-20 ===
+profile 320x300 flat-tire:20
+scope actual shared product route only; empty Calls, no native toolkit or real DataSource
+sha256 b1e3ac671335150ff095577c2199a792bbaf568f8c03664ce0c00dbf32a4e465 native_pair_driver
+sha256 1df83db85f30c2decd603f8881fc6d91a809e1142d4be0c78d0611f212325c85 app.contract
+{"type": "scene", "route": "/", "token": "1:2:1:0", "scroll": {"content_height": 166.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [47, 107, 226, 166]}}
+rows [('Machines', [63, 70, 146, 18], False), ('Settings', [217, 59, 40, 40], False)]
+{"type": "acked", "token": "1:2:1:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/settings", "token": "1:2:2:0", "scroll": {"content_height": 162.0, "generation": 1, "node": 46, "offset": 0.0, "rect": [47, 111, 226, 162]}}
+rows [('Close Settings', [63, 59, 72, 40], False), ('Display', [12, 0, 202, 40], True), ('Input', [12, 46, 202, 40], True), ('About', [12, 92, 202, 40], True)]
+actual Done control / caption [63, 59, 72, 40] [12, 11, 48, 18] 16.0
+{"type": "acked", "token": "1:2:2:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/", "token": "1:2:3:0", "scroll": {"content_height": 166.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [47, 107, 226, 166]}}
+rows [('Machines', [63, 70, 146, 18], False), ('Settings', [217, 59, 40, 40], False)]
+exit 0 stderr 
+=== flat-tire-30-wide-gesture ===
+profile 360x330 flat-tire:30
+scope actual shared product route only; empty Calls, no native toolkit or real DataSource
+sha256 b1e3ac671335150ff095577c2199a792bbaf568f8c03664ce0c00dbf32a4e465 native_pair_driver
+sha256 1df83db85f30c2decd603f8881fc6d91a809e1142d4be0c78d0611f212325c85 app.contract
+{"type": "scene", "route": "/", "token": "1:2:1:0", "scroll": {"content_height": 194.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [53, 113, 254, 194]}}
+rows [('Machines', [69, 76, 174, 18], False), ('Settings', [251, 65, 40, 40], False)]
+{"type": "acked", "token": "1:2:1:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/settings", "token": "1:2:2:0", "scroll": {"content_height": 190.0, "generation": 1, "node": 46, "offset": 0.0, "rect": [53, 117, 254, 190]}}
+rows [('Close Settings', [69, 65, 72, 40], False), ('Display', [12, 0, 230, 40], True), ('Input', [12, 46, 230, 40], True), ('About', [12, 92, 230, 40], True)]
+actual Done control / caption [69, 65, 72, 40] [12, 11, 48, 18] 16.0
+{"type": "acked", "token": "1:2:2:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/", "token": "1:2:3:0", "scroll": {"content_height": 194.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [53, 113, 254, 194]}}
+rows [('Machines', [69, 76, 174, 18], False), ('Settings', [251, 65, 40, 40], False)]
+exit 0 stderr 
+=== flat-tire-30 ===
+profile 320x290 flat-tire:30
+scope actual shared product route only; empty Calls, no native toolkit or real DataSource
+sha256 b1e3ac671335150ff095577c2199a792bbaf568f8c03664ce0c00dbf32a4e465 native_pair_driver
+sha256 1df83db85f30c2decd603f8881fc6d91a809e1142d4be0c78d0611f212325c85 app.contract
+{"type": "scene", "route": "/", "token": "1:2:1:0", "scroll": {"content_height": 166.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [47, 107, 226, 166]}}
+rows [('Machines', [63, 70, 146, 18], False), ('Settings', [217, 59, 40, 40], False)]
+{"type": "acked", "token": "1:2:1:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/settings", "token": "1:2:2:0", "scroll": {"content_height": 162.0, "generation": 1, "node": 46, "offset": 0.0, "rect": [47, 111, 226, 162]}}
+rows [('Close Settings', [63, 59, 72, 40], False), ('Display', [12, 0, 202, 40], True), ('Input', [12, 46, 202, 40], True), ('About', [12, 92, 202, 40], True)]
+actual Done control / caption [63, 59, 72, 40] [12, 11, 48, 18] 16.0
+{"type": "acked", "token": "1:2:2:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/", "token": "1:2:3:0", "scroll": {"content_height": 166.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [47, 107, 226, 166]}}
+rows [('Machines', [63, 70, 146, 18], False), ('Settings', [217, 59, 40, 40], False)]
+exit 0 stderr 
+=== rectangle ===
+profile 320x360 rectangle
+scope actual shared product route only; empty Calls, no native toolkit or real DataSource
+sha256 b1e3ac671335150ff095577c2199a792bbaf568f8c03664ce0c00dbf32a4e465 native_pair_driver
+sha256 1df83db85f30c2decd603f8881fc6d91a809e1142d4be0c78d0611f212325c85 app.contract
+{"type": "scene", "route": "/", "token": "1:2:1:0", "scroll": {"content_height": 300.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [0, 60, 320, 300]}}
+rows [('Machines', [16, 23, 240, 18], False), ('Settings', [264, 12, 40, 40], False)]
+{"type": "acked", "token": "1:2:1:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/settings", "token": "1:2:2:0", "scroll": {"content_height": 296.0, "generation": 1, "node": 46, "offset": 0.0, "rect": [0, 64, 320, 296]}}
+rows [('Close Settings', [16, 12, 72, 40], False), ('Display', [12, 0, 296, 40], True), ('Input', [12, 46, 296, 40], True), ('About', [12, 92, 296, 40], True)]
+actual Done control / caption [16, 12, 72, 40] [12, 11, 48, 18] 16.0
+{"type": "acked", "token": "1:2:2:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/", "token": "1:2:3:0", "scroll": {"content_height": 300.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [0, 60, 320, 300]}}
+rows [('Machines', [16, 23, 240, 18], False), ('Settings', [264, 12, 40, 40], False)]
+exit 0 stderr 
+=== round-240 ===
+profile 240x240 round
+scope actual shared product route only; empty Calls, no native toolkit or real DataSource
+sha256 b1e3ac671335150ff095577c2199a792bbaf568f8c03664ce0c00dbf32a4e465 native_pair_driver
+sha256 1df83db85f30c2decd603f8881fc6d91a809e1142d4be0c78d0611f212325c85 app.contract
+{"type": "scene", "route": "/", "token": "1:2:1:0", "scroll": {"content_height": 108.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [35, 96, 170, 108]}}
+rows [('Machines', [51, 59, 90, 18], False), ('Settings', [149, 48, 40, 40], False)]
+{"type": "acked", "token": "1:2:1:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/settings", "token": "1:2:2:0", "scroll": {"content_height": 132.0, "generation": 1, "node": 46, "offset": 0.0, "rect": [35, 100, 170, 104]}}
+rows [('Close Settings', [51, 48, 72, 40], False), ('Display', [12, 0, 146, 40], True), ('Input', [12, 46, 146, 40], True), ('About', [12, 92, 146, 40], True)]
+actual Done control / caption [51, 48, 72, 40] [12, 11, 48, 18] 16.0
+{"type": "acked", "token": "1:2:2:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/", "token": "1:2:3:0", "scroll": {"content_height": 108.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [35, 96, 170, 108]}}
+rows [('Machines', [51, 59, 90, 18], False), ('Settings', [149, 48, 40, 40], False)]
+exit 0 stderr 
+=== round-400 ===
+profile 400x400 round
+scope actual shared product route only; empty Calls, no native toolkit or real DataSource
+sha256 b1e3ac671335150ff095577c2199a792bbaf568f8c03664ce0c00dbf32a4e465 native_pair_driver
+sha256 1df83db85f30c2decd603f8881fc6d91a809e1142d4be0c78d0611f212325c85 app.contract
+{"type": "scene", "route": "/", "token": "1:2:1:0", "scroll": {"content_height": 222.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [59, 119, 282, 222]}}
+rows [('Machines', [75, 82, 202, 18], False), ('Settings', [285, 71, 40, 40], False)]
+{"type": "acked", "token": "1:2:1:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/settings", "token": "1:2:2:0", "scroll": {"content_height": 218.0, "generation": 1, "node": 46, "offset": 0.0, "rect": [59, 123, 282, 218]}}
+rows [('Close Settings', [75, 71, 72, 40], False), ('Display', [12, 0, 258, 40], True), ('Input', [12, 46, 258, 40], True), ('About', [12, 92, 258, 40], True)]
+actual Done control / caption [75, 71, 72, 40] [12, 11, 48, 18] 16.0
+{"type": "acked", "token": "1:2:2:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/", "token": "1:2:3:0", "scroll": {"content_height": 222.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [59, 119, 282, 222]}}
+rows [('Machines', [75, 82, 202, 18], False), ('Settings', [285, 71, 40, 40], False)]
+exit 0 stderr 
+=== rounded-rectangle ===
+profile 320x360 rounded:32
+scope actual shared product route only; empty Calls, no native toolkit or real DataSource
+sha256 b1e3ac671335150ff095577c2199a792bbaf568f8c03664ce0c00dbf32a4e465 native_pair_driver
+sha256 1df83db85f30c2decd603f8881fc6d91a809e1142d4be0c78d0611f212325c85 app.contract
+{"type": "scene", "route": "/", "token": "1:2:1:0", "scroll": {"content_height": 280.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [9, 70, 302, 280]}}
+rows [('Machines', [25, 33, 222, 18], False), ('Settings', [255, 22, 40, 40], False)]
+{"type": "acked", "token": "1:2:1:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/settings", "token": "1:2:2:0", "scroll": {"content_height": 276.0, "generation": 1, "node": 46, "offset": 0.0, "rect": [9, 74, 302, 276]}}
+rows [('Close Settings', [25, 22, 72, 40], False), ('Display', [12, 0, 278, 40], True), ('Input', [12, 46, 278, 40], True), ('About', [12, 92, 278, 40], True)]
+actual Done control / caption [25, 22, 72, 40] [12, 11, 48, 18] 16.0
+{"type": "acked", "token": "1:2:2:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/", "token": "1:2:3:0", "scroll": {"content_height": 280.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [9, 70, 302, 280]}}
+rows [('Machines', [25, 33, 222, 18], False), ('Settings', [255, 22, 40, 40], False)]
+exit 0 stderr 
+=== rounded-square ===
+profile 320x320 rounded:32
+scope actual shared product route only; empty Calls, no native toolkit or real DataSource
+sha256 b1e3ac671335150ff095577c2199a792bbaf568f8c03664ce0c00dbf32a4e465 native_pair_driver
+sha256 1df83db85f30c2decd603f8881fc6d91a809e1142d4be0c78d0611f212325c85 app.contract
+{"type": "scene", "route": "/", "token": "1:2:1:0", "scroll": {"content_height": 240.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [9, 70, 302, 240]}}
+rows [('Machines', [25, 33, 222, 18], False), ('Settings', [255, 22, 40, 40], False)]
+{"type": "acked", "token": "1:2:1:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/settings", "token": "1:2:2:0", "scroll": {"content_height": 236.0, "generation": 1, "node": 46, "offset": 0.0, "rect": [9, 74, 302, 236]}}
+rows [('Close Settings', [25, 22, 72, 40], False), ('Display', [12, 0, 278, 40], True), ('Input', [12, 46, 278, 40], True), ('About', [12, 92, 278, 40], True)]
+actual Done control / caption [25, 22, 72, 40] [12, 11, 48, 18] 16.0
+{"type": "acked", "token": "1:2:2:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/", "token": "1:2:3:0", "scroll": {"content_height": 240.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [9, 70, 302, 240]}}
+rows [('Machines', [25, 33, 222, 18], False), ('Settings', [255, 22, 40, 40], False)]
+exit 0 stderr 
+=== square-240 ===
+profile 240x240 square
+scope actual shared product route only; empty Calls, no native toolkit or real DataSource
+sha256 b1e3ac671335150ff095577c2199a792bbaf568f8c03664ce0c00dbf32a4e465 native_pair_driver
+sha256 1df83db85f30c2decd603f8881fc6d91a809e1142d4be0c78d0611f212325c85 app.contract
+{"type": "scene", "route": "/", "token": "1:2:1:0", "scroll": {"content_height": 180.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [0, 60, 240, 180]}}
+rows [('Machines', [16, 23, 160, 18], False), ('Settings', [184, 12, 40, 40], False)]
+{"type": "acked", "token": "1:2:1:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/settings", "token": "1:2:2:0", "scroll": {"content_height": 176.0, "generation": 1, "node": 46, "offset": 0.0, "rect": [0, 64, 240, 176]}}
+rows [('Close Settings', [16, 12, 72, 40], False), ('Display', [12, 0, 216, 40], True), ('Input', [12, 46, 216, 40], True), ('About', [12, 92, 216, 40], True)]
+actual Done control / caption [16, 12, 72, 40] [12, 11, 48, 18] 16.0
+{"type": "acked", "token": "1:2:2:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/", "token": "1:2:3:0", "scroll": {"content_height": 180.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [0, 60, 240, 180]}}
+rows [('Machines', [16, 23, 160, 18], False), ('Settings', [184, 12, 40, 40], False)]
+exit 0 stderr 
+=== square-320 ===
+profile 320x320 square
+scope actual shared product route only; empty Calls, no native toolkit or real DataSource
+sha256 b1e3ac671335150ff095577c2199a792bbaf568f8c03664ce0c00dbf32a4e465 native_pair_driver
+sha256 1df83db85f30c2decd603f8881fc6d91a809e1142d4be0c78d0611f212325c85 app.contract
+{"type": "scene", "route": "/", "token": "1:2:1:0", "scroll": {"content_height": 260.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [0, 60, 320, 260]}}
+rows [('Machines', [16, 23, 240, 18], False), ('Settings', [264, 12, 40, 40], False)]
+{"type": "acked", "token": "1:2:1:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/settings", "token": "1:2:2:0", "scroll": {"content_height": 256.0, "generation": 1, "node": 46, "offset": 0.0, "rect": [0, 64, 320, 256]}}
+rows [('Close Settings', [16, 12, 72, 40], False), ('Display', [12, 0, 296, 40], True), ('Input', [12, 46, 296, 40], True), ('About', [12, 92, 296, 40], True)]
+actual Done control / caption [16, 12, 72, 40] [12, 11, 48, 18] 16.0
+{"type": "acked", "token": "1:2:2:0"}
+{"type": "result", "status": "Applied"}
+{"type": "scene", "route": "/", "token": "1:2:3:0", "scroll": {"content_height": 260.0, "generation": 1, "node": 38, "offset": 0.0, "rect": [0, 60, 320, 260]}}
+rows [('Machines', [16, 23, 240, 18], False), ('Settings', [264, 12, 40, 40], False)]
+exit 0 stderr 

@@ -1,0 +1,7 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+native pointer target "2" QPointF(120,174)
+native pointer target "+" QPointF(217.92,128.4)
+native pointer target "3" QPointF(168.96,174)
+native pointer target "=" QPointF(217.92,174)
+verified result "5"
+capture root geometry 240 240 children 6

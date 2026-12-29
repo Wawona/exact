@@ -1,0 +1,19 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+native stock toolkit foreground "#ffffff" shared appearance dark
+qml: native registered fixture mounted
+actual mounted native child "local-s5-watch-watch-status" QMap(("status", QVariant(QString, "Ready")))
+native safe projected key rects 1 accessible button names 1
+native target "Native status" QPointF(120,56) rect QRectF(0,26 240x60)
+native pair result "Applied"
+actual mounted native child "local-s5-watch-watch-status" QMap(("status", QVariant(QString, "Tapped")))
+native safe projected key rects 1 accessible button names 1
+native target "Retire" QPointF(120,106) rect QRectF(0,86 240x40)
+native pair result "Applied"
+qml: native registered fixture retired
+native safe projected key rects 1 accessible button names 1
+verified result "Tapped"
+native shared capture rows "[{\"alignment\":2,\"font_size\":16,\"ink\":\"#ffffffff\",\"kind\":\"text\",\"label\":\"Tapped\",\"node\":2,\"rect\":[0,0,240,26]},{\"caption\":\"Restore\",\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Restore\",\"node\":6,\"rect\":[0,26,240,40]}]"
+capture root geometry 240 240 children 9
+native visible caption contrast {"background":"#000000","contrast":21,"effective_foreground":"#ffffff","foreground":"#ffffffff","ink_pixels":111,"kind":"text","owner":2,"text":"Tapped"}

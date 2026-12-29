@@ -1,0 +1,12 @@
+{
+  "name": "AsteroidOS Exact native reference contracts",
+  "data": [
+    "page-indicator",
+    "page-count",
+    "page-index"
+  ],
+  "app": {
+    "id": "org.exact.fixture.asteroid.contracts",
+    "name": "AsteroidOS Exact native reference contracts"
+  }
+}

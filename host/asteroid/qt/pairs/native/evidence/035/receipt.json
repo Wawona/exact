@@ -1,0 +1,242 @@
+{
+  "scope": "actual pinned Wawona product Contract and real Rust DataSource; native Qt desktop admission only",
+  "visual_content": {
+    "status": "pass",
+    "scope": "actual visible native glyph pixels and contrast in product scroll capture",
+    "min_contrast": 4.5,
+    "min_ink_pixels": 4,
+    "visible_labels": [
+      {
+        "background": "#121212",
+        "contrast": 18.733663777597165,
+        "effective_foreground": "#ffffff",
+        "foreground": "#ffffffff",
+        "ink_pixels": 146,
+        "kind": "text",
+        "owner": 41,
+        "text": "Machines"
+      },
+      {
+        "background": "#1e1e1e",
+        "contrast": 16.671156653381075,
+        "effective_foreground": "#ffffff",
+        "foreground": "#ffffffff",
+        "ink_pixels": 168,
+        "kind": "command",
+        "owner": 44,
+        "text": "Apple Container"
+      },
+      {
+        "background": "#1e1e1e",
+        "contrast": 8.873522328704961,
+        "effective_foreground": "#bdbdbd",
+        "foreground": "#ffbdbdbd",
+        "ink_pixels": 69,
+        "kind": "command",
+        "owner": 44,
+        "text": "Apple Container \u00b7 bridge"
+      },
+      {
+        "background": "#1e1e1e",
+        "contrast": 16.671156653381075,
+        "effective_foreground": "#ffffff",
+        "foreground": "#ffffffff",
+        "ink_pixels": 153,
+        "kind": "command",
+        "owner": 45,
+        "text": "Desktop Linux"
+      },
+      {
+        "background": "#1e1e1e",
+        "contrast": 8.873522328704961,
+        "effective_foreground": "#bdbdbd",
+        "foreground": "#ffbdbdbd",
+        "ink_pixels": 31,
+        "kind": "command",
+        "owner": 45,
+        "text": "pairing helper \u00b7 bridge"
+      },
+      {
+        "background": "#1e1e1e",
+        "contrast": 16.671156653381075,
+        "effective_foreground": "#ffffff",
+        "foreground": "#ffffffff",
+        "ink_pixels": 139,
+        "kind": "command",
+        "owner": 46,
+        "text": "Travel laptop"
+      },
+      {
+        "background": "#1e1e1e",
+        "contrast": 8.873522328704961,
+        "effective_foreground": "#bdbdbd",
+        "foreground": "#ffbdbdbd",
+        "ink_pixels": 38,
+        "kind": "command",
+        "owner": 46,
+        "text": "wawona-bridge \u00b7 socket"
+      }
+    ],
+    "native_capture_sha256": "d5267c62ea819cb7b4a08135e8dffd73b7cdac1a21a78fd35b1034919f5073dc"
+  },
+  "interactions": {
+    "settings": {
+      "exit": 0,
+      "actual_native_action_applied": true,
+      "expected_destination_control_in_capture": true,
+      "visible_labels": [
+        {
+          "background": "#121212",
+          "contrast": 7.495085943688742,
+          "effective_foreground": "#68a5fe",
+          "foreground": "#ff68a5fe",
+          "ink_pixels": 65,
+          "kind": "command",
+          "owner": 66,
+          "text": "Done"
+        },
+        {
+          "background": "#1e1e1e",
+          "contrast": 16.671156653381075,
+          "effective_foreground": "#ffffff",
+          "foreground": "#ffffffff",
+          "ink_pixels": 81,
+          "kind": "command",
+          "owner": 60,
+          "text": "Display"
+        },
+        {
+          "background": "#1e1e1e",
+          "contrast": 16.671156653381075,
+          "effective_foreground": "#ffffff",
+          "foreground": "#ffffffff",
+          "ink_pixels": 53,
+          "kind": "command",
+          "owner": 61,
+          "text": "Input"
+        },
+        {
+          "background": "#1e1e1e",
+          "contrast": 16.671156653381075,
+          "effective_foreground": "#ffffff",
+          "foreground": "#ffffffff",
+          "ink_pixels": 74,
+          "kind": "command",
+          "owner": 62,
+          "text": "About"
+        }
+      ],
+      "log_sha256": "52898c2c933d9f925eef6230e090a9611cbbd8a22304019943e54a3af8a1e208",
+      "native_capture_sha256": "95f7cb3da0e829702306f969bb7ced1b1906659ca237ea37b1f77f1eb8185720"
+    },
+    "settings-return": {
+      "exit": 0,
+      "actual_native_action_applied": true,
+      "expected_destination_control_in_capture": true,
+      "visible_labels": [
+        {
+          "background": "#121212",
+          "contrast": 18.733663777597165,
+          "effective_foreground": "#ffffff",
+          "foreground": "#ffffffff",
+          "ink_pixels": 146,
+          "kind": "text",
+          "owner": 41,
+          "text": "Machines"
+        },
+        {
+          "background": "#1e1e1e",
+          "contrast": 16.671156653381075,
+          "effective_foreground": "#ffffff",
+          "foreground": "#ffffffff",
+          "ink_pixels": 168,
+          "kind": "command",
+          "owner": 44,
+          "text": "Apple Container"
+        },
+        {
+          "background": "#1e1e1e",
+          "contrast": 8.873522328704961,
+          "effective_foreground": "#bdbdbd",
+          "foreground": "#ffbdbdbd",
+          "ink_pixels": 69,
+          "kind": "command",
+          "owner": 44,
+          "text": "Apple Container \u00b7 bridge"
+        },
+        {
+          "background": "#1e1e1e",
+          "contrast": 16.671156653381075,
+          "effective_foreground": "#ffffff",
+          "foreground": "#ffffffff",
+          "ink_pixels": 153,
+          "kind": "command",
+          "owner": 45,
+          "text": "Desktop Linux"
+        },
+        {
+          "background": "#1e1e1e",
+          "contrast": 8.873522328704961,
+          "effective_foreground": "#bdbdbd",
+          "foreground": "#ffbdbdbd",
+          "ink_pixels": 31,
+          "kind": "command",
+          "owner": 45,
+          "text": "pairing helper \u00b7 bridge"
+        },
+        {
+          "background": "#1e1e1e",
+          "contrast": 16.671156653381075,
+          "effective_foreground": "#ffffff",
+          "foreground": "#ffffffff",
+          "ink_pixels": 139,
+          "kind": "command",
+          "owner": 46,
+          "text": "Travel laptop"
+        },
+        {
+          "background": "#1e1e1e",
+          "contrast": 8.873522328704961,
+          "effective_foreground": "#bdbdbd",
+          "foreground": "#ffbdbdbd",
+          "ink_pixels": 38,
+          "kind": "command",
+          "owner": 46,
+          "text": "wawona-bridge \u00b7 socket"
+        }
+      ],
+      "log_sha256": "dc826f36d7628c3e5e15d303ab47176e704c1d0127bdc12739d3d659c64b99b3",
+      "native_capture_sha256": "d025f95b0776a5b06c729b24c387489aa39ba8439f928002127d0a7f8636e4cc"
+    },
+    "machine": {
+      "exit": 5,
+      "actual_native_action_applied": true,
+      "expected_destination_control_in_capture": false,
+      "visible_labels": [],
+      "log_sha256": "f27a92967b5fabcfabaaf1c86cc280f2654aeb69da4a167e0c5fdee528c58071",
+      "native_capture_sha256": null
+    }
+  },
+  "product_head": "88a51169167140615aab2485adc9cd0dd8765880",
+  "exact_head": "bf7fabd02ec5b159e7ec4c632420215542b1a624",
+  "gates": {
+    "grid": {
+      "exit": 5,
+      "log_sha256": "4acfc933487708853425c6c09a59b300c99745e0c1354f0f5c9be1c7834b598e",
+      "native_capture_sha256": null
+    },
+    "scroll": {
+      "exit": 0,
+      "log_sha256": "14263dc9deb3a2656a46ac09d64430008da4f3194e400f8219b001b5437a667b",
+      "native_capture_sha256": "d5267c62ea819cb7b4a08135e8dffd73b7cdac1a21a78fd35b1034919f5073dc"
+    },
+    "list": {
+      "exit": 0,
+      "log_sha256": "9bd9f4c2bdae3af9817e765a3eafa3c5910bd743fbf8947ddc56c9cba9092bc6",
+      "native_capture_sha256": "9af7e3d495c41841b65a22a79b46bec70d140da0ce588686d5ea40d6269c6eb3"
+    }
+  },
+  "physical_watch": "not-run",
+  "wayland_frame": "not-run",
+  "transport": "not-run"
+}

@@ -66,8 +66,14 @@ pub use answer::{Answer, HttpAnswer, Typed};
 pub use exact_core_engine::{AudioEvent, AudioTrack};
 #[cfg(feature = "range-text")]
 pub use exact_core_engine::{ReplacementSelection, TextReplacement};
+pub use exact_plan::Plan;
 pub use frame::{Frame, Picture, Rect};
 pub use host::{After, Calls, Host, Http, Keyboard, Leave, Pictures, Search, TOUCH_SLOP};
+#[cfg(feature = "native-actions")]
+pub use host::{NativeActionKind, NativeActionModel, NativeActionRequest, NativeActionResult, NativeActionRow, NativeActionTarget, NativeSceneIdentity, NativeListItem, NativeListModel};
 pub use keys::{Held, Key, Keys};
 pub use paint::Painted;
 pub use remote::Direction;
+
+#[cfg(all(feature = "native-view-actions", exact_native))]
+pub use host::NativeViewBinding;

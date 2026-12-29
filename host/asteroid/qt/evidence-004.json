@@ -1,0 +1,60 @@
+{
+  "scope": "real shared Contract functional safe-area reflow and touch test; no premium Wawona UI or native runtime",
+  "watch_tests_passed": 13,
+  "safe_layout_capture_passed": 1,
+  "state_continuity": "Connected after real touch and three shape transitions",
+  "unsafe_unadapted_contract": "refused before safe boot accepted",
+  "native_qml": "blocked",
+  "rows": [
+    {
+      "profile": "round-240x240",
+      "dimensions": [
+        240,
+        240
+      ],
+      "raw": "round-raw.png",
+      "masked": "round-masked.png",
+      "raw_sha256": "b71992f4a767e6ae60f48773174f41c1601cc6a17032ac6120e2bdaa0589b5e9",
+      "masked_sha256": "5e32ac3be855537c18a3d6af5925832ce95b7604f34722ea5b26ef83376c0553",
+      "scope": "actual reflow CPU frame plus synthetic physical mask; still not native"
+    },
+    {
+      "profile": "flat-tire-320x290",
+      "dimensions": [
+        320,
+        290
+      ],
+      "raw": "flat-tire-raw.png",
+      "masked": "flat-tire-masked.png",
+      "raw_sha256": "9a226c7825b1c668f776ed61101abec784531e48577fbef7331dba4162c3fe57",
+      "masked_sha256": "7c8be36d72b1c6342ca577cf3a703198566a82b552389a4620c4f3baf2e0785b",
+      "scope": "actual reflow CPU frame plus synthetic physical mask; still not native"
+    },
+    {
+      "profile": "synthetic-center-hole",
+      "dimensions": [
+        320,
+        320
+      ],
+      "raw": "central-hole-raw.png",
+      "masked": "central-hole-masked.png",
+      "raw_sha256": "702013076605ff4cb62ecaefe1468ec0e5d1364f17b23b5b0248f3dccb9a65e6",
+      "masked_sha256": "0b8c4e6a806920120e1e9c0dd4a486bad91989f9e84105c3b03048a41768235f",
+      "scope": "actual reflow CPU frame plus synthetic physical mask; still not native"
+    },
+    {
+      "profile": "square-240x240",
+      "dimensions": [
+        240,
+        240
+      ],
+      "raw": "square-raw.png",
+      "masked": "square-masked.png",
+      "raw_sha256": "6f27dd78f4d25fe81d528f5a928e1e77d4e231021784db4eab4673528a1a7f52",
+      "masked_sha256": "6f27dd78f4d25fe81d528f5a928e1e77d4e231021784db4eab4673528a1a7f52",
+      "scope": "actual reflow CPU frame plus synthetic physical mask; still not native"
+    }
+  ],
+  "linux_host_regression_passed": 22,
+  "comparison_sheet_sha256": "bf6402b406423ca53de31bbf7ca374a151fe0d3e7677265eea4d2265ee83bf47"
+}

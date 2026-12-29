@@ -78,3 +78,16 @@ The LLPs are in [`llp/`](llp/), one text per design, kept with the code they gov
 ## The panel
 
 Hard directional decisions and pre-implementation RFC/LLP reviews go to the global `panel` skill. An LLP itself records no reviews (`llp/AGENTS.md`); reviews saved under `llp/reviews/` follow `rules/RULES.md` §Privacy.
+
+## Wawona fork: host and device support
+
+For platform or device support added to the Wawona Exact fork, follow
+[Wawona's North Star](https://github.com/Wawona/Wawona/blob/ben/north-star/NORTH_STAR.md)
+and its [canonical policy PR](https://github.com/Wawona/Wawona/pull/259).
+This is a scoped host-integration requirement, not a replacement for the
+upstream rules above. Verify actual device capabilities and native platform
+conventions, stock controls and user workflows. Inventory the entire pinned
+Exact demo catalog; record each applicable case's genuine native screenshot
+and interaction proof or its tested platform limitation. Missing, blocked,
+CPU-only and simulated cases stay open. Do not duplicate the North Star
+policy here or advertise implementation as verified support.

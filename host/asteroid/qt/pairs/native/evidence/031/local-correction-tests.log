@@ -1,0 +1,52 @@
+   Compiling exact-asteroid v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-031-clean/host/asteroid)
+    Finished `test` profile [unoptimized] target(s) in 3.24s
+     Running unittests src/lib.rs (target-031/debug/build/exact-asteroid/1acdaf8c951ccb37/out/exact_asteroid-1acdaf8c951ccb37)
+
+running 37 tests
+test geometry::tests::flat_tire_keeps_virtual_circle_and_rejects_missing_area ... ok
+test geometry::tests::safe_spans_never_extend_out_of_the_panel ... ok
+test geometry::tests::round_and_square_have_different_tap_boundaries ... ok
+test geometry::tests::rejects_bad_geometry_and_nonfinite_points ... ok
+test pairs::capture_pairs ... ignored, explicit genuine CPU capture, not native QML; supply EXACT_ASTEROID_PAIRS_OUTPUT
+test geometry::tests::rounded_rectangle_and_sharp_rectangle_differ ... ok
+test pager::tests::native_page_index_is_shared_state_and_passive_visual_geometry ... ok
+test pairs::native_list_acknowledgement_gates_input_and_keeps_actual_order ... ok
+test qt::tests::canonical_roles_are_unique_and_missing_semantics_fail_closed ... ok
+test region::tests::central_obstruction_splits_the_safe_control_band ... ok
+test pairs::timer_and_stopwatch_run_on_lent_clock_and_disarm_when_paused ... ok
+test region::tests::generate_watch_shape_masks ... ignored, explicit shape mask fixture generation; supply EXACT_WATCH_MASK_OUTPUT
+test region::tests::geometry_does_not_claim_a_tiny_control_is_accessible ... ok
+test region::tests::hardware_mask_and_system_reserved_touch_are_not_the_same ... ok
+test region::tests::ordered_bands_preserve_stock_five_key_rows_on_small_round_display ... ok
+test region::tests::ordered_bands_refuse_small_or_fully_reserved_touch_region ... ok
+test region::tests::preferred_bands_adapt_near_small_round_stock_positions_without_small_keys ... ok
+test region::tests::preferred_bands_retain_measured_flat_tire_bottom_margin ... ok
+test region::tests::validates_insets_and_obstructions ... ok
+test pairs::calculator_profile_reflow_preserves_editable_number ... ok
+test safe_layout_tests::capture_safe_contract_reflow ... ignored, actual CPU safe-layout reference captures; supply EXACT_WATCH_SAFE_OUTPUT
+test safe_layout_tests::all_rectangular_safe_contents_are_touch_safe_and_refuse_too_large_controls ... ok
+test safe_layout_tests::unsafe_unadapted_contract_refuses_safe_boot ... ok
+test safe_layout_tests::safe_contract_reflows_and_retains_state_across_shapes ... ok
+test scroll::tests::dormant_dialogs_are_not_projected_and_active_modal_owns_input ... ok
+test scroll::tests::genuine_visible_fixed_overlap_is_still_refused ... ok
+test scroll::tests::mounted_menu_actions_reappear_and_retired_menu_tokens_refuse ... ok
+test scroll::tests::scroll_captions_preserve_native_theme_roles_and_actual_two_line_geometry ... ok
+test scroll::tests::shared_scroll_admits_real_port_and_refuses_offscreen_action_until_ack ... ok
+test swipe::tests::shared_swipe_recognizes_native_samples_refuses_stale_and_outside_points ... ok
+test pairs::stopwatch_uses_actual_monotonic_delta_and_disarms_when_paused ... ok
+test pairs::stopwatch_laps_are_shared_elapsed_splits_and_native_page_state ... ok
+test pairs::native_reference_contracts_compile_from_path_with_declared_page_metadata ... ok
+test region::tests::full_control_bands_never_cross_physical_or_reserved_regions ... ok
+test pairs::native_stopwatch_center_and_pause_only_reset_fit_each_watch_region ... ok
+test pairs::reference_pairs_compile_reflow_and_accept_native_semantic_actions ... ok
+test pairs::native_grid_retains_shared_key_geometry_and_validates_cells ... ok
+
+test result: ok. 34 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 1.70s
+
+     Running unittests examples/native_pair_driver.rs (target-031/debug/build/exact-asteroid/586cd76519359f68/out/native_pair_driver-586cd76519359f68)
+
+running 1 test
+test icon_geometry_tests::equal_fractional_edges_remain_equal_in_native_control_space ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

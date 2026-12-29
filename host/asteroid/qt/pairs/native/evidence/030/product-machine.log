@@ -1,0 +1,26 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+product data source machineProfiles -> ok
+
+product data source machineTags -> ok
+product data source checkProfile -> ok
+
+product data source sidebarSnapshot -> ok
+product data source machineSearchHits -> ok
+product data source matchNameHighlights -> ok
+
+native icon fits "ios-settings" QRectF(195,23 18x18)
+native safe projected key rects 5 accessible button names 5
+native target "Start Apple Container" QPointF(120,88) rect QRectF(18,64 204x48)
+product data source machineProfiles -> ok
+
+product data source machineTags -> ok
+
+product data source sidebarSnapshot -> ok
+product data source machineSearchHits
+ -> ok
+product data source matchNameHighlights -> ok
+
+native pair result "Applied"
+"unsupported native grid content"

@@ -1,0 +1,195 @@
+{
+  "scope": "actual native desktop Qt Flickable + shared position/action; not physical watch",
+  "profiles": [
+    {
+      "id": "square-240",
+      "machine": null,
+      "size": [
+        240,
+        240
+      ],
+      "shape": "square",
+      "scope": "synthetic canonical desktop square profile from checkpoint 008",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "status": "pass",
+      "native_sha256": "6de0f8ec661691e9fb83900e17625b8a191bca06ea3849bbb3c1e18c9f80dbdf",
+      "diagnostic_sha256": "ddefc0d422f1ff9e385a82b8d5ea24471aebe09b9ac8614feebd97dfaa4b4470",
+      "log_sha256": "36c2f86dc6ba17ce6855c5b1a97725bbf8d294ab90bcf3ceb0e1f35b3cd7f0e3"
+    },
+    {
+      "id": "square-320",
+      "machine": "rinato",
+      "size": [
+        320,
+        320
+      ],
+      "shape": "square",
+      "scope": "SDK KMS mode 320x320 and ROUND=false; experimental port; no device run",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "status": "pass",
+      "native_sha256": "f34987170ebcf2d3709bbf2b599f11cd63a8dd22f7bb88b5f36395804001fdd8",
+      "diagnostic_sha256": "8fa76528dd85ba18c605178955b1764c2b1694205347768539e4aada6e5d70b9",
+      "log_sha256": "c2bd3f4651ce14442091b1ade13ca6d6b49a7e120e0bd207bbd6f705052a138e"
+    },
+    {
+      "id": "round-240",
+      "machine": null,
+      "size": [
+        240,
+        240
+      ],
+      "shape": "round",
+      "scope": "synthetic constrained circular profile",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "status": "pass",
+      "native_sha256": "e42675dde049622d457f3f55c10cb5a3922b06e6b2f625667046aa8eea0df577",
+      "diagnostic_sha256": "df42b16a3db1bae6d547b6266e6601aec87952b6d8a800ce1f94f054bad37533",
+      "log_sha256": "261345d9bac89975f91f211ffdd79003b8aaa36ba72f30e8c6738674a185d774"
+    },
+    {
+      "id": "round-400",
+      "machine": "sturgeon",
+      "size": [
+        400,
+        400
+      ],
+      "shape": "round",
+      "scope": "SDK round flag from sturgeon; 400x400 lab physical pixels, no measured device resolution claim",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "status": "pass",
+      "native_sha256": "add6a7736c643ebad781530f246e41ef440ca6ba7ed4a853de02e920f33583c3",
+      "diagnostic_sha256": "db37be3fdf8d37c29a202c57f37ae35f4d9ae0fab995c357fd1eddb7b69b3df7",
+      "log_sha256": "f2056ff1c5a9c304c17a3a6c426c50dc360edda81264d8daad1f475555c317f3"
+    },
+    {
+      "id": "flat-tire-20",
+      "machine": "medaka",
+      "size": [
+        320,
+        300
+      ],
+      "shape": "flat-tire:20",
+      "scope": "SDK round flag and FLAT_TIRE=20 from medaka/koi; lab physical pixels",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 20,
+        "gesture_fraction": 0.1
+      },
+      "status": "pass",
+      "native_sha256": "fbc9773bcb477b0e853e3e73d13bd093bf7f332f1afb3041136f21cb8fa963e7",
+      "diagnostic_sha256": "bc9243ca610f00a1c6b4d5521cab69416f7cd20111be623a7f1228e572bad290",
+      "log_sha256": "7039ed2e3fc8b95e65c7e41fdf7840b16a912ddc276cc039dcdac95935115098"
+    },
+    {
+      "id": "flat-tire-30",
+      "machine": "minnow",
+      "size": [
+        320,
+        290
+      ],
+      "shape": "flat-tire:30",
+      "scope": "SDK ROUND=true and FLAT_TIRE=30; experimental minnow; lab physical pixels",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 30,
+        "gesture_fraction": 0.1
+      },
+      "status": "pass",
+      "native_sha256": "5b66c6ed59e0901f4d44797ff752f707cbba8090906bf6a45140faf6dc2f8cef",
+      "diagnostic_sha256": "e88a0d5ecff490efbb86ab6c94c45ca68bb7d83bc6927b4827e57fede490af8e",
+      "log_sha256": "1cb77810932e84ea9ce96202b4dff6889d110576f62eab1f910b25d83fe98122"
+    },
+    {
+      "id": "flat-tire-30-wide-gesture",
+      "machine": "smelt",
+      "size": [
+        360,
+        330
+      ],
+      "shape": "flat-tire:30",
+      "scope": "SDK ROUND=true, FLAT_TIRE=30 and BORDER_GESTURE_WIDTH=0.2; lab physical pixels",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 30,
+        "gesture_fraction": 0.2
+      },
+      "status": "pass",
+      "native_sha256": "5c414037501b55c539b44edae0c78d2fe03ab7eb8ecc1ae08a0eeae45ae76ec7",
+      "diagnostic_sha256": "77d1104cdc4304b7c228cdb19934a974ced1c29a56d56f42b5a4ef3f089d15c9",
+      "log_sha256": "13c6c5166513485174a696d65096bcdec2b41c5a435cc5998b183485c0b75be5"
+    },
+    {
+      "id": "rectangle",
+      "machine": "beluga",
+      "size": [
+        320,
+        360
+      ],
+      "shape": "rectangle",
+      "scope": "SDK no round field (non-round default); lab physical pixels. No SDK radius available.",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "status": "pass",
+      "native_sha256": "eb1785b3a8e4aff3858f5f185675b691eef95d71964917966b45fefd68231906",
+      "diagnostic_sha256": "4aa73e471ba49b935e278e51eadd9d472333bdd60084682b105e343897b1ec44",
+      "log_sha256": "f4b4506c04484f439c504be518897d3d588629ecbdf3352a6d83fc61c3762ba6"
+    },
+    {
+      "id": "rounded-rectangle",
+      "machine": "beluga",
+      "size": [
+        320,
+        360
+      ],
+      "shape": "rounded:32",
+      "scope": "explicit synthetic 32px radius stress profile with same non-round toolkit setting; not SDK/device radius proof",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "status": "pass",
+      "native_sha256": "cbf770cd76cf9bdae0c57757c1191ab07d4b331b7224a682ca933de087c1fe46",
+      "diagnostic_sha256": "d25744f23ce8101c5d9a9cac56e4f26f77ee548c4d5452fffb1f40ceeb5b8f93",
+      "log_sha256": "266646ddc0065665e2914ec3a0ab4897faa32f3f552ded69f78f170eef52a3f7"
+    },
+    {
+      "id": "rounded-square",
+      "machine": null,
+      "size": [
+        320,
+        320
+      ],
+      "shape": "rounded:32",
+      "scope": "explicit synthetic 32px radius stress profile; no SDK radius claim",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "status": "pass",
+      "native_sha256": "02282a202ce0edb38bf795831739bdc56a6a9e126d8fb82edec585123c7a3d39",
+      "diagnostic_sha256": "d2dd1b5b97c28c063e5d3b457210809e221118ba8ef9d19f2b9ebdf0693e3b31",
+      "log_sha256": "c96d11a1355a7d7a077f3ee48ff2872031df1d94ef6ea3d37dbed53029caa497"
+    }
+  ]
+}

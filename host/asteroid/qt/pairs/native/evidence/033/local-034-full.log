@@ -1,0 +1,247 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.230
+   Compiling syn v3.0.10
+   Compiling memchr v2.8.4
+   Compiling zmij v1.0.23
+   Compiling itoa v1.0.19
+   Compiling serde v1.0.230
+   Compiling cfg-if v1.0.5
+   Compiling serde_json v1.0.157
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+   Compiling typenum v1.20.1
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling digest v0.10.7
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling synstructure v0.14.0
+   Compiling exact-num v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/num)
+   Compiling stable_deref_trait v1.2.1
+   Compiling writeable v0.6.4
+   Compiling percent-encoding v2.3.2
+   Compiling litemap v0.8.3
+   Compiling utf_types v1.0.0
+   Compiling utf8_iter v1.1.0
+   Compiling libm v0.2.16
+   Compiling exact-color v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/color)
+   Compiling allocator-api2 v0.2.21
+   Compiling foldhash v0.2.0
+   Compiling hashbrown v0.17.2
+   Compiling form_urlencoded v1.2.3
+   Compiling exact-motion v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/motion)
+   Compiling serde_derive v1.0.230
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling zerofrom v0.1.8
+   Compiling zerovec-derive v0.11.7
+   Compiling displaydoc v0.2.7
+   Compiling yoke v0.8.4
+   Compiling zerovec v0.11.9
+   Compiling smallvec v1.16.6
+   Compiling potential_utf v0.1.6
+   Compiling exact-schema v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/kernel/schema)
+   Compiling tinystr v0.8.5
+   Compiling icu_locale_core v2.4.0
+   Compiling zerotrie v0.2.5
+   Compiling icu_provider v2.4.0
+   Compiling icu_collections v2.4.0
+   Compiling exact-plan v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/plan)
+   Compiling arcstr v1.2.0
+   Compiling triomphe v0.1.17
+   Compiling exact-location v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/location)
+   Compiling exact-core v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/core)
+   Compiling icu_properties_data v2.4.0
+   Compiling siphasher v1.0.4
+   Compiling icu_normalizer_data v2.4.0
+   Compiling phf_shared v0.14.0
+   Compiling exact-route v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/route)
+   Compiling rustversion v1.0.23
+   Compiling icu_locale_fallback_data v2.4.0
+   Compiling icu_properties v2.4.0
+   Compiling exact-stdlib v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/stdlib)
+   Compiling bitflags v2.13.2
+   Compiling icu_normalizer v2.4.0
+   Compiling icu_locale_fallback v2.4.0
+   Compiling idna_adapter v1.2.2
+   Compiling rustc-hash v2.1.4
+   Compiling icu_segmenter_data v2.4.0
+   Compiling static_assertions v1.1.0
+   Compiling oxc_data_structures v0.158.0
+   Compiling oxc_allocator v0.158.0
+   Compiling castaway v0.2.4
+   Compiling compact_str v0.10.0
+   Compiling idna v1.1.0
+   Compiling exact-core-route v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/core-route)
+   Compiling phf v0.14.0
+   Compiling exact-scene v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/scene)
+   Compiling exact-layout-unit v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/layout/unit)
+   Compiling oxc_estree v0.158.0
+   Compiling fastrand v2.5.0
+   Compiling phf_generator v0.14.0
+   Compiling oxc_str v0.158.0
+   Compiling exact-layout v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/layout/api)
+   Compiling oxc_ast_macros v0.158.0
+   Compiling exact-core-eval v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/core-eval)
+   Compiling url v2.5.9
+   Compiling exact-svg-parse v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/svg-parse)
+   Compiling syn v2.0.119
+   Compiling dtoa v1.0.11
+   Compiling dtoa-short v0.3.5
+   Compiling icu_segmenter v2.4.0
+   Compiling oxc_span v0.158.0
+   Compiling exact-kernel-style v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/kernel/style)
+   Compiling autocfg v1.5.1
+   Compiling cow-utils v0.1.3
+   Compiling exact-text-tables v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/text/tables)
+   Compiling zmij_ecma v1.0.23
+   Compiling smawk v0.3.3
+   Compiling unicode-width v0.2.3
+   Compiling textwrap v0.16.4
+   Compiling exact-text v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/text/engine)
+   Compiling num-traits v0.2.19
+   Compiling cssparser v0.37.0
+   Compiling exact-js-value v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/js/value)
+   Compiling unicode-id-start v1.5.0
+   Compiling unicode-segmentation v1.14.0
+   Compiling nonmax v0.5.5
+   Compiling smol_str v0.3.7
+   Compiling bytecount v0.6.9
+   Compiling oxc_diagnostics v0.158.0
+   Compiling phf_macros v0.14.0
+   Compiling oxc_index v5.0.1
+   Compiling exact-core-data v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/core-data)
+   Compiling exact-core-plan v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/core-plan)
+   Compiling find-msvc-tools v0.1.17
+   Compiling shlex v2.0.1
+   Compiling pkg-config v0.3.34
+   Compiling cc v1.13.0
+   Compiling wayland-sys v0.31.11
+   Compiling oxc_syntax v0.158.0
+   Compiling oxc_regular_expression v0.158.0
+   Compiling exact-layout-block v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/layout/block)
+   Compiling exact-core-regions v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/core-regions)
+   Compiling exact-scroll-placement v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/scroll-placement)
+   Compiling rustix v1.1.6
+   Compiling winnow v1.0.5
+   Compiling toml_parser v1.1.7+spec-1.1.0
+   Compiling exact-layout-flex v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/layout/flex)
+   Compiling wayland-backend v0.3.17
+   Compiling oxc_ast v0.158.0
+   Compiling num-integer v0.1.47
+   Compiling exact-text-balance v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/text/balance)
+   Compiling exact-layout-grid v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/layout/grid)
+   Compiling exact-core-http v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/core-http)
+   Compiling serde_spanned v1.1.3
+   Compiling toml_datetime v1.1.3+spec-1.1.0
+   Compiling linux-raw-sys v0.12.1
+   Compiling toml_writer v1.2.0+spec-1.1.0
+   Compiling toml v1.2.3+spec-1.1.0
+   Compiling exact-core-layout v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/core-layout)
+   Compiling exact-core-fetch v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/core-fetch)
+   Compiling num-bigint v0.5.1
+   Compiling exact-grants v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/grants)
+   Compiling exact-origin-state v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/origin-state)
+   Compiling exact-model v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/model)
+   Compiling contract-syntax v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/contract/syntax)
+   Compiling quick-xml v0.41.0
+   Compiling downcast-rs v1.2.1
+   Compiling icu_locale_data v2.4.0
+   Compiling wayland-client v0.31.15
+   Compiling wayland-scanner v0.31.11
+   Compiling exact-engine-api v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/api)
+   Compiling exact-core-link v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/core-link)
+   Compiling oxc_ecmascript v0.158.0
+   Compiling exact-canvas v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/canvas)
+   Compiling exact-core-engine v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/core-engine)
+   Compiling icu_casemap_data v2.4.0
+   Compiling either v1.19.0
+   Compiling libc v0.2.191
+   Compiling itertools v0.15.0
+   Compiling exact-data-seam v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/data/seam)
+   Compiling exact-image-api v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/engine/api/images)
+   Compiling contract-types v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/contract/types)
+   Compiling exact-diag v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/diag)
+   Compiling oxc_ast_visit v0.158.0
+   Compiling contract-lower v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/contract/lower)
+   Compiling aho-corasick v1.1.5
+   Compiling seq-macro v0.3.6
+   Compiling exact-markdown v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/markdown)
+   Compiling exact-linux v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/host/linux)
+   Compiling regex-syntax v0.8.12
+   Compiling self_cell v1.3.0
+   Compiling oxc_semantic v0.158.0
+   Compiling regex-automata v0.4.19
+   Compiling oxc_parser v0.158.0
+   Compiling contract-analyze v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/contract/analyze)
+   Compiling icu_locale v2.4.0
+   Compiling wayland-protocols v0.32.13
+   Compiling exact-plan-analysis v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/plan/analysis)
+   Compiling exact-svg-file v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/host/svg-file)
+   Compiling exact-forma v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/forma)
+   Compiling base64 v0.23.1
+   Compiling bytemuck v1.25.2
+   Compiling exact-filesystem v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/filesystem)
+   Compiling icu_casemap v2.4.0
+   Compiling exact-plan-kernel-helpers v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/plan/kernel-helpers)
+   Compiling exact-js-admit v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/js/admit)
+   Compiling regex v1.13.2
+   Compiling exact-module-schema v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/modules/schema)
+   Compiling semver v1.0.28
+   Compiling glob v0.3.4
+   Compiling contract v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/contract/cli)
+   Compiling exact-asteroid v0.1.0 (/workspace/scratch/d8f2bc2d6c85/asteroid-033-clean/host/asteroid)
+    Finished `test` profile [unoptimized] target(s) in 10m 18s
+     Running unittests src/lib.rs (target-033/debug/build/exact-asteroid/1acdaf8c951ccb37/out/exact_asteroid-1acdaf8c951ccb37)
+
+running 38 tests
+test geometry::tests::flat_tire_keeps_virtual_circle_and_rejects_missing_area ... ok
+test geometry::tests::round_and_square_have_different_tap_boundaries ... ok
+test geometry::tests::rejects_bad_geometry_and_nonfinite_points ... ok
+test pairs::capture_pairs ... ignored, explicit genuine CPU capture, not native QML; supply EXACT_ASTEROID_PAIRS_OUTPUT
+test geometry::tests::safe_spans_never_extend_out_of_the_panel ... ok
+test geometry::tests::rounded_rectangle_and_sharp_rectangle_differ ... ok
+test pager::tests::native_page_index_is_shared_state_and_passive_visual_geometry ... ok
+test pairs::native_list_acknowledgement_gates_input_and_keeps_actual_order ... ok
+test qt::tests::canonical_roles_are_unique_and_missing_semantics_fail_closed ... ok
+test region::tests::central_obstruction_splits_the_safe_control_band ... ok
+test pairs::stopwatch_uses_actual_monotonic_delta_and_disarms_when_paused ... ok
+test region::tests::generate_watch_shape_masks ... ignored, explicit shape mask fixture generation; supply EXACT_WATCH_MASK_OUTPUT
+test region::tests::geometry_does_not_claim_a_tiny_control_is_accessible ... ok
+test region::tests::hardware_mask_and_system_reserved_touch_are_not_the_same ... ok
+test region::tests::ordered_bands_preserve_stock_five_key_rows_on_small_round_display ... ok
+test region::tests::ordered_bands_refuse_small_or_fully_reserved_touch_region ... ok
+test region::tests::preferred_bands_adapt_near_small_round_stock_positions_without_small_keys ... ok
+test region::tests::preferred_bands_retain_measured_flat_tire_bottom_margin ... ok
+test region::tests::validates_insets_and_obstructions ... ok
+test pairs::stopwatch_laps_are_shared_elapsed_splits_and_native_page_state ... ok
+test safe_layout_tests::capture_safe_contract_reflow ... ignored, actual CPU safe-layout reference captures; supply EXACT_WATCH_SAFE_OUTPUT
+test pairs::timer_and_stopwatch_run_on_lent_clock_and_disarm_when_paused ... ok
+test safe_layout_tests::all_rectangular_safe_contents_are_touch_safe_and_refuse_too_large_controls ... ok
+test safe_layout_tests::unsafe_unadapted_contract_refuses_safe_boot ... ok
+test pairs::native_reference_contracts_compile_from_path_with_declared_page_metadata ... ok
+test region::tests::full_control_bands_never_cross_physical_or_reserved_regions ... ok
+test safe_layout_tests::safe_contract_reflows_and_retains_state_across_shapes ... ok
+test scroll::tests::genuine_visible_fixed_overlap_is_still_refused ... ok
+test scroll::tests::mounted_menu_actions_reappear_and_retired_menu_tokens_refuse ... ok
+test scroll::tests::dormant_dialogs_are_not_projected_and_active_modal_owns_input ... ok
+test scroll::tests::scroll_captions_preserve_native_theme_roles_and_actual_two_line_geometry ... ok
+test scroll::tests::atomic_scroll_captions_follow_the_admitted_control_bounds ... ok
+test scroll::tests::shared_scroll_admits_real_port_and_refuses_offscreen_action_until_ack ... ok
+test swipe::tests::shared_swipe_recognizes_native_samples_refuses_stale_and_outside_points ... ok
+test pairs::calculator_profile_reflow_preserves_editable_number ... ok
+test pairs::reference_pairs_compile_reflow_and_accept_native_semantic_actions ... ok
+test pairs::native_stopwatch_center_and_pause_only_reset_fit_each_watch_region ... ok
+test pairs::native_grid_retains_shared_key_geometry_and_validates_cells ... ok
+
+test result: ok. 35 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 3.67s
+
+     Running unittests examples/native_pair_driver.rs (target-033/debug/build/exact-asteroid/586cd76519359f68/out/native_pair_driver-586cd76519359f68)
+
+running 1 test
+test icon_geometry_tests::equal_fractional_edges_remain_equal_in_native_control_space ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

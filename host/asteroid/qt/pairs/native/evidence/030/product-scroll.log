@@ -1,0 +1,29 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+product data source machineProfiles -> ok
+
+product data source machineTags -> ok
+product data source checkProfile -> ok
+
+product data source sidebarSnapshot -> ok
+product data source machineSearchHits -> ok
+
+product data source matchNameHighlights -> ok
+
+native icon fits "ios-settings" QRectF(195,23 18x18)
+native safe projected key rects 5 accessible button names 5
+product data source machineProfiles -> ok
+
+product data source machineTags -> ok
+
+product data source sidebarSnapshot -> ok
+product data source machineSearchHits -> ok
+product data source matchNameHighlights -> 
+ok
+
+native shared clock wake 10.4663
+native icon fits "ios-settings" QRectF(195,23 18x18)
+native safe projected key rects 5 accessible button names 5
+native shared capture rows "[{\"alignment\":null,\"caption\":\"Machines\",\"font_size\":null,\"icon\":null,\"ink\":\"#ff000000\",\"kind\":\"text\",\"label\":\"Machines\",\"node\":41,\"rect\":[16,23,160,18],\"runs\":[],\"scrolling\":false,\"wide\":true},{\"alignment\":null,\"background\":\"#00000000\",\"caption\":\"Settings\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":\"ios-settings\",\"icon_rect\":[11,11,18,18],\"ink\":null,\"kind\":\"command\",\"label\":\"Settings\",\"node\":42,\"rect\":[184,12,40,40],\"runs\":[],\"scrolling\":false,\"wide\":false},{\"alignment\":null,\"background\":\"#ffffffff\",\"caption\":\"Apple Container Apple Container \xC2\xB7 bridge\",\"checked\":null,\"enabled\":true,\"font_size\":16,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Start Apple Container\",\"node\":44,\"rect\":[18,4,204,48],\"runs\":[],\"scrolling\":true,\"wide\":true},{\"alignment\":null,\"background\":\"#ffffffff\",\"caption\":\"Desktop Linux pairing helper \xC2\xB7 bridge\",\"checked\":null,\"enabled\":true,\"font_size\":16,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Start Desktop Linux\",\"node\":45,\"rect\":[18,58,204,48],\"runs\":[],\"scrolling\":true,\"wide\":true},{\"alignment\":null,\"background\":\"#ffffffff\",\"caption\":\"Travel laptop wawona-bridge \xC2\xB7 socket\",\"checked\":null,\"enabled\":true,\"font_size\":16,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Start Travel laptop\",\"node\":46,\"rect\":[18,112,204,48],\"runs\":[],\"scrolling\":true,\"wide\":true},{\"alignment\":null,\"background\":\"#ffffffff\",\"caption\":\"Lab box ssh \xC2\xB7 bridge advanced\",\"checked\":null,\"enabled\":true,\"font_size\":16,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Start Lab box\",\"node\":47,\"rect\":[18,166,204,48],\"runs\":[],\"scrolling\":true,\"wide\":true}]"
+capture root geometry 240 240 children 8

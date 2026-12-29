@@ -1,0 +1,3081 @@
+{
+  "schema": 1,
+  "exact_source": "7e9e57095d18be96a3796473a25635a95d685129",
+  "profile": {
+    "id": "round-240",
+    "machine": null,
+    "size": [
+      240,
+      240
+    ],
+    "shape": "round",
+    "scope": "synthetic constrained circular profile",
+    "toolkit": {
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1
+    }
+  },
+  "scope": "native desktop QML first-frame acceptance audit; mask diagnostic only",
+  "rows": [
+    {
+      "contract": "apps/apple-alerts/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "0be00bbd38e49510920236030de6d453fe1f161f5bcc99fdfcc5ba120bc90d34",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__apple-alerts__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__apple-alerts__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/apple-appearance/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "a543485cedfbf13e0f17ef8b52b0d8e9b30c61f592870701cf4bfe6b16191814",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__apple-appearance__app/shared-geometry.log",
+          "log_sha256": "2d2d000654d439480650d474afbb3e45f2e8010da3089e7a0a0d5fe76b698920"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__apple-appearance__app/limited-native-list.log",
+          "log_sha256": "2d2d000654d439480650d474afbb3e45f2e8010da3089e7a0a0d5fe76b698920"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/apple-fields/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "853814bc1cd422baf88f297e0cee0e12122f83966b53ac15bb438541e34aa5f8",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__apple-fields__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__apple-fields__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/apple-gestures/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "cd06a00b8ca8766eb020547dfa39077f45cf8e16bf5a087aeee7cdff13580a5e",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__apple-gestures__app/shared-geometry.log",
+          "log_sha256": "8626344527a988bcaccb4acf4c8ea65729940d50da013a9e632d6bba26ee6f98"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__apple-gestures__app/limited-native-list.log",
+          "log_sha256": "8626344527a988bcaccb4acf4c8ea65729940d50da013a9e632d6bba26ee6f98"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/apple-images/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "7acd5a578ee66f981f4f78c9119328e07801e1839cf79f604442734846de2e08",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__apple-images__app/shared-geometry.log",
+          "log_sha256": "279e7ec93b41168c0115948c2a6c0d025ad5c775de6377abb87bbff33ac69b2f"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__apple-images__app/limited-native-list.log",
+          "log_sha256": "279e7ec93b41168c0115948c2a6c0d025ad5c775de6377abb87bbff33ac69b2f"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/apple-list/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "51b329f80629a44048c6e0e33f7417eab8111db84e17b81449801015e83af808",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__apple-list__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__apple-list__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/apple-navigation/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "d329889346e46b78937c9080466e8a11fac9a6ab673f9307c6152b01b54f55fe",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__apple-navigation__app/shared-geometry.log",
+          "log_sha256": "cc3c4d458a3f0f429952ac7c355a8ae2a0e4134f7fdd6c2ff3cd98a47edbdc39"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__apple-navigation__app/limited-native-list.log",
+          "log_sha256": "cc3c4d458a3f0f429952ac7c355a8ae2a0e4134f7fdd6c2ff3cd98a47edbdc39"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/apple-tabs/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "7c694b1af99e49523d2d1c2d100703e9ad23c5b469bf0f2425801860eea00f9a",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__apple-tabs__app/shared-geometry.log",
+          "log_sha256": "51ebd3965dd6d9d6e97563efa33fab3938047b09836120df64aec1897f86d15a"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__apple-tabs__app/limited-native-list.log",
+          "log_sha256": "51ebd3965dd6d9d6e97563efa33fab3938047b09836120df64aec1897f86d15a"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/apple-text/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "23b586e119e881e7ff47ab7bb8ebab6e2c3bbedd7eadd82a350d9496fbebd3fb",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__apple-text__app/shared-geometry.log",
+          "log_sha256": "3ccf4fc7c1e3b3f709049564f77ea4c152f5ee5f142e3b09bf95b027aa864f0f"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__apple-text__app/limited-native-list.log",
+          "log_sha256": "a76bf4f059b785d55c6cfd083c7d08c2d481a143740316a7bbe1ff59e0817c0f",
+          "capture": "demos/apps__apple-text__app/limited-native-list.png",
+          "capture_sha256": "a144687c7b9351e9d2f65e6f01cc20eda4821c0205796ef4f9b79a872ae509b7",
+          "mask_diagnostic_sha256": "d4b34c996fd664de682be05382befdb963645e8a4abb442e0510c05f518584eb"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/apple-vectors/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "c469bc155ea8636db90d8fba90d45318beb57a3d8d18f4f7ee769130a3458d61",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__apple-vectors__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__apple-vectors__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/badge/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "9ea718df5ee41d46eadb563fe95bf8b12bcca939b182d12e99e89871303f12af",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__badge__app/shared-geometry.log",
+          "log_sha256": "6b67058e7378edc4faedb48b2c93291df090b0a15604a449f4b0cc91e9e3c951"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__badge__app/limited-native-list.log",
+          "log_sha256": "4cf48b650f69f75b1987a806d24c6e0e9264fc810f3e6179c522d38c3cbe961c"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/badge/modules/cropper/module.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "b7f745122937e591d51e1b9fce65c081f5cbe80733bf2597049255c2db37b9bb",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/caltrain/activities.contract",
+      "entry_kind": "activities",
+      "source_sha256": "2ea79a54e1e901d9776dbf56fe623d2415fb0a44f4802a91d21ed9a47a12597e",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/caltrain/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "cfb6ac407ee73d6bcb32a4f276a3a72aa6d26781a5be79c4ad985cf7bec603d0",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__caltrain__app/shared-geometry.log",
+          "log_sha256": "29f5aaac52ca1d682c562a836bcce84bb64bacc3ea2d464d6fa4116e0c14156a"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__caltrain__app/limited-native-list.log",
+          "log_sha256": "29f5aaac52ca1d682c562a836bcce84bb64bacc3ea2d464d6fa4116e0c14156a"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/caltrain/app.test.contract",
+      "entry_kind": "test-source",
+      "source_sha256": "ca253e2c83935d9ce071830c0e5b436464c75e4c8e75808a4782fa6296740481",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/caltrain/watch.contract",
+      "entry_kind": "watch",
+      "source_sha256": "f4ff4cd3b399f12f32bf42f11e6574f8a617b0ba348fc9208ba3c781c09c3c65",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__caltrain__watch/shared-geometry.log",
+          "log_sha256": "ed56453f7e310b340eaf14a19108777129c5f8fd7799659651cf83f907bf878d"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__caltrain__watch/limited-native-list.log",
+          "log_sha256": "ed56453f7e310b340eaf14a19108777129c5f8fd7799659651cf83f907bf878d"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/caltrain/widget.contract",
+      "entry_kind": "widget",
+      "source_sha256": "7d4199d2285f7ddf23b5b712926d65c64ac37946e9f9940a2503c65e4e09a5e4",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/chat/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "70922ac81dfcf3f1f9c82d833acdd714700808929222a33150b1bafb88f5db15",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__chat__app/shared-geometry.log",
+          "log_sha256": "ed3d729ad60e958096645768248af33d548a8cf7557c5ce1295e4b8410342759"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__chat__app/limited-native-list.log",
+          "log_sha256": "ed3d729ad60e958096645768248af33d548a8cf7557c5ce1295e4b8410342759"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/chronobounce/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "82aca636cb2c6ccbab38205c533b6b6fdcb076a3087d4f82ac951d392dd0dd80",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__chronobounce__app/shared-geometry.log",
+          "log_sha256": "511ca921c9b553d6003d383cb1bc143e32e2abe5891d5211db10244950345e56"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__chronobounce__app/limited-native-list.log",
+          "log_sha256": "511ca921c9b553d6003d383cb1bc143e32e2abe5891d5211db10244950345e56"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/duo-lab/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "9dfb9c765b12addc6c09cdbcefa8925778e11f04024fe143174b2ca10ef89bf4",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__duo-lab__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__duo-lab__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/duo-lab/arrangement-view.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "c7ecef921b473bed905483814e7a00f6af55ef196ac12b340673accc0e6cff93",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/duo-lab/arrangement.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "39385d15dcd224a5b6965e27b28cc5f86eb97b7796786ac20d4882e342e80de6",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/duo-lab/safe-areas.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "f4f62ed3a3e6dc0e0299adff236b4ad248ec3786dda8b3fa71f76ddd187b078b",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/duo-lab/scroll-policies.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "e9f0860749908d2a462be0c47edcb485b3d726af6eb1022b18e6532a26f6413d",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/fieldbook/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "59b1fd2a7b8b868c7883598fe7e3e2d535ac27517d38e959497bd598330beca3",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__fieldbook__app/shared-geometry.log",
+          "log_sha256": "7c04e32c49d112338fea44f7b8a2dac4954bc2e8801ab4e9ffca0a26000fbf83"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__fieldbook__app/limited-native-list.log",
+          "log_sha256": "7c04e32c49d112338fea44f7b8a2dac4954bc2e8801ab4e9ffca0a26000fbf83"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/files/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "e39bbcc66ad8ce0e5640b2c1c11b698382527b87f6c31db98ac05a0aa34ba236",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__files__app/shared-geometry.log",
+          "log_sha256": "366e58cabfd98ca1347393102ceaebc9ce194ffd759e6a16a0f51924e7a30549"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__files__app/limited-native-list.log",
+          "log_sha256": "366e58cabfd98ca1347393102ceaebc9ce194ffd759e6a16a0f51924e7a30549"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/forma-starter/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "d70eb4fefa73b5a6a11c855249c6e2b27a529304d0f711530b11b22ef5544dcc",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__forma-starter__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__forma-starter__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/frame/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "9f07f0577a9e355741f9744740e8e20db78c20cece646e69fc37d9db91b6b061",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__frame__app/shared-geometry.log",
+          "log_sha256": "a1db13d7ccf0109a4a81cace3245ea184a953870b1b37a8e3e56d302b8d23b38"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__frame__app/limited-native-list.log",
+          "log_sha256": "a1db13d7ccf0109a4a81cace3245ea184a953870b1b37a8e3e56d302b8d23b38"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/frame/modules/camera/module.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "8dbb2f37e6c3f4ee236d63e5a229b14be5688b646e0f12ed794aa03ee1ce8c85",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/harness/terminal.contract",
+      "entry_kind": "terminal",
+      "source_sha256": "702ba43ec4d4bddd1fc98a13c387e855649731f5ba7636975126ef4ebb9cc75f",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/hello/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "726d599c7d232fa18ea30b0467e8e5164ee0f93e98547bae6d1d2b4e2577afcf",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__hello__app/shared-geometry.log",
+          "log_sha256": "bed0a19f513eb5b6c47bc107c57c832f2b573c84fd1926a197d0b81af34093f6"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__hello__app/limited-native-list.log",
+          "log_sha256": "5c866352879a360e77817dbcbfaae88a1e03ab696289fa74f055c4b367a3cf93",
+          "capture": "demos/apps__hello__app/limited-native-list.png",
+          "capture_sha256": "c3b63fb6287b7f449dbdf64a37839b55ccaf625afc60f7d6f5b5e02b4287c6d5",
+          "mask_diagnostic_sha256": "1b259675f2311c50abdda5066e717adac47e1c2e0afa2aabd77d139667f3e421"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/llp/terminal.contract",
+      "entry_kind": "terminal",
+      "source_sha256": "4c2a0ace8d08bd105589521128fb3e33b3cc482ae4a49d661b0eb9ee1e020c33",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/local-chat/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "0e4ec0bc1c6feef85e94c123fb267326bf1ed85c4eead27baf969f6a566e7902",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__local-chat__app/shared-geometry.log",
+          "log_sha256": "a2c9d91a816034378d39d313e3b5dd20d9730f7267c167511800c74362e38004"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__local-chat__app/limited-native-list.log",
+          "log_sha256": "a2c9d91a816034378d39d313e3b5dd20d9730f7267c167511800c74362e38004"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/navigation-forms/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "3a8a4536b9db442a5335fb9936151c6496f3b078cfc483a315d6fa4331a58a47",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__navigation-forms__app/shared-geometry.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__navigation-forms__app/limited-native-list.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/navigation-forms/app.test.contract",
+      "entry_kind": "test-source",
+      "source_sha256": "e5b01c896758fb6a8ec9837fadb86aaf17b9affe925e1f74c1902d80da1fea10",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/notes/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "da804d9bafd47694c0b4dbff579a5c0b95c4c389f475e7de3efff45b64b05d1e",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__notes__app/shared-geometry.log",
+          "log_sha256": "bada484e3cd0fcba1857d7b0c6463204a7a2b2e67b7d8d9fd204792062210d1d"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__notes__app/limited-native-list.log",
+          "log_sha256": "bdc6dbe8f6467d352cefab7a9393587e0387e061dfa224dd1bd189af553bc055",
+          "capture": "demos/apps__notes__app/limited-native-list.png",
+          "capture_sha256": "ac4ad2f10c3b34f6fad34209f53c29bec31190daf494657a6e892519466d267e",
+          "mask_diagnostic_sha256": "39eecf62dbeaeb9c0df35b867aba09175ef818ae634300963ead8d1b247d90eb"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/notes/app.test.contract",
+      "entry_kind": "test-source",
+      "source_sha256": "90aa6b37313b6080151cceb98e5bd02f5d6a088148e7240ff2416af4cb39ebda",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/notes/assistant.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "fa4cced550bf3745f378f9918593fe8922b27c92e598a5b8b4b1074d663b7ab3",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/notes/document/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "b1680235d04dbb6cd7a8b5eeb984c7d96ef46b2e08ce2aee00ac0cff49f32d8f",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__notes__document__app/shared-geometry.log",
+          "log_sha256": "dd5fef23007d83d2e0382f7bc5eba2f7d92ef31898275ca1db81ae650729fab1"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__notes__document__app/limited-native-list.log",
+          "log_sha256": "dd5fef23007d83d2e0382f7bc5eba2f7d92ef31898275ca1db81ae650729fab1"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/notes/document/search.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "12b7b8cba9b2613c51b55f421939d87a8ef65cf00070ef40cc7ee9c6f3f0b4a1",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/notes/fixtures/local/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "dbfdbdccb139e2ce1c7b573374ea1e88e0ad43bcb131a51eb975db5c51e97372",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__notes__fixtures__local__app/shared-geometry.log",
+          "log_sha256": "d1d9c12bd78da105ee555680584bc9e97dfcb18760bd9bf74a6ba3c50230c6a3"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__notes__fixtures__local__app/limited-native-list.log",
+          "log_sha256": "d1d9c12bd78da105ee555680584bc9e97dfcb18760bd9bf74a6ba3c50230c6a3"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/notes/release/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "199a565638be4aa5ac12dc97097f3168a9d9e558c4c9bb5063a8773335245592",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__notes__release__app/shared-geometry.log",
+          "log_sha256": "0883987a5f9752d2f85d61f9eafdc7e080858bf8474d86c2e8090e0359b8262a"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__notes__release__app/limited-native-list.log",
+          "log_sha256": "0883987a5f9752d2f85d61f9eafdc7e080858bf8474d86c2e8090e0359b8262a"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/notes/terminal.contract",
+      "entry_kind": "terminal",
+      "source_sha256": "d7a7f28245da1b74c9d4101f709ad4d8b22150aa67bcc99369f0afaa8ba97434",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/panel-monitor/panel.contract",
+      "entry_kind": "panel",
+      "source_sha256": "792f09aa94b5452d699ac3733f38f26863a66539937ff3e8dd74c70877874440",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/plant-life/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "1f1c09c53b6d215b03bf8bc3f7ac2882f3c1fe8990e7e5a25e893c187e77b425",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__plant-life__app/shared-geometry.log",
+          "log_sha256": "9f8c5a3efd7873a94d6c87c65f28b6bc6353f8ec5fd4ee91b9b2a2492aec0a30"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__plant-life__app/limited-native-list.log",
+          "log_sha256": "9f8c5a3efd7873a94d6c87c65f28b6bc6353f8ec5fd4ee91b9b2a2492aec0a30"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/player/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "3b44676adbe1392d9de825aa9c1bd59c64503e3d610ffa5a7d19b461eecadff2",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__player__app/shared-geometry.log",
+          "log_sha256": "ed02b1260592565bbff590cf03b534241d0cfe742bf83594d817a45c12874795"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__player__app/limited-native-list.log",
+          "log_sha256": "ed02b1260592565bbff590cf03b534241d0cfe742bf83594d817a45c12874795"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/player/review.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "352aa21ec8d8ee510db9de5899b38eca8f0166fd6e02242a27ec1ce68f97d9c0",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/process-identity/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "d8d85cbb8f74e78be83a3de7f2362c9b33fd6e1cc25050a0d472201de75e6725",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__process-identity__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__process-identity__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/process-identity/modules/diagnostics/module.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "8543114bd2e8b877bf62d0411444124e7d8c4ab57771ab01b0bedbb1c107745a",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/product-tabs/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "e7ed88b2ae28f4160e8aa047910b2fb652cc61288d483cca1e39a50d7cffd5c9",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__product-tabs__app/shared-geometry.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__product-tabs__app/limited-native-list.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/sdui-demo/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "069e75a85230adb2ad042939c8a2cbb4a030479104b070e88a4722de7119e7c8",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__sdui-demo__app/shared-geometry.log",
+          "log_sha256": "cc3c4d458a3f0f429952ac7c355a8ae2a0e4134f7fdd6c2ff3cd98a47edbdc39"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__sdui-demo__app/limited-native-list.log",
+          "log_sha256": "cc3c4d458a3f0f429952ac7c355a8ae2a0e4134f7fdd6c2ff3cd98a47edbdc39"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/sheet/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "23c40925a505d655b2bc2c307d879b117b95f788e10bb6d3df2842380fa4b75a",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__sheet__app/shared-geometry.log",
+          "log_sha256": "bc62f4531335c6b1124f33b144e9f0a171958980e49477afa05512e052bee444"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__sheet__app/limited-native-list.log",
+          "log_sha256": "bc62f4531335c6b1124f33b144e9f0a171958980e49477afa05512e052bee444"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/shop/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "7e5488b020c5308f76c82f2d1893a29eafb44e9d031de7ca45a5dd2eca87c743",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__shop__app/shared-geometry.log",
+          "log_sha256": "75efaf6843b3e7fcdbdb6f0f50230054b82d1919048d0bd5924b07442ee5be8c"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__shop__app/limited-native-list.log",
+          "log_sha256": "75efaf6843b3e7fcdbdb6f0f50230054b82d1919048d0bd5924b07442ee5be8c"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/shop/helpers.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "90bcb07974252da1621eda261e7192c377a252601d3c8f7989b941922c488772",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/shop/modules/item-code/module.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "bfe06f0ee8c41e76b18a621869e7da1ae6f5001d39ece41341df07ca5fb37f35",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/shop/modules/item-entry/module.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "cd4b782eaf99f963edb4bdc99f83c6abfcfe44e3d4c051617b65373deef1d51a",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/shop/operations.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "70cfb7dbb69b5203c77f81a37dce388a710cdd0f10d326e9c2418174b957bfca",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/shop/parts.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "615739856c85e4a0387f069a2881c38f354a62e0304577ea5a806afbab82981f",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/shop/product.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "9631d6a9df3fb69e4648fb8d12cb629bb12b171516b2e1d4c732642cf3cd39c9",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/shop/shapes.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "422092cc4d87ab33b6ea5d5895f6739b0dd7ea0ae572d7c07b2b8237f7096408",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/stocktake/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "e7efa97123a66ad12bb42cd292b9a60c19df271d702b30a40fb6bef4fa3f4025",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__stocktake__app/shared-geometry.log",
+          "log_sha256": "5250f80272d878c73609b02fa5df70b8ab52999bb733abd0b601fac058f4b945"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__stocktake__app/limited-native-list.log",
+          "log_sha256": "5250f80272d878c73609b02fa5df70b8ab52999bb733abd0b601fac058f4b945"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/stocktake/modules/camera/module.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "aa6630d3b5267c906a4d7634a889558d182199893acbc10dccbdd631b48c364b",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/stocktake/modules/labels/module.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "bfb19d425be3081138d49307e6c111ecf74cefb90ef3492922be3c9ecc8b6b57",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/stocktake/modules/pasteboard/module.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "1b57036743e38ba93055b3c88168aa81522dc9960735d80346744fc3b3182edc",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/stocktake/modules/stock/module.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "b459eab5e9a2a344e8edac65b59108477c1dabd63ab25c04803a30c1178a4985",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/studio/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "4c6304b23ed67909d61fe03cee2923f9da627f40683abca878da5f90562434d7",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__studio__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__studio__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/studio/whole.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "d68f2598dcf4754e3dbc8fd9f07580944ba5d2abdd7701099a11467fbda87b2a",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/tier2-text/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "a7f8b9671bb72010fccc36fd42d067257f86b956aa93140336b3a1fa86807570",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__tier2-text__app/shared-geometry.log",
+          "log_sha256": "ed56453f7e310b340eaf14a19108777129c5f8fd7799659651cf83f907bf878d"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__tier2-text__app/limited-native-list.log",
+          "log_sha256": "ed56453f7e310b340eaf14a19108777129c5f8fd7799659651cf83f907bf878d"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/vector-swarm/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "cb52017eaaf0eb797675f133ad45cfb742da4ad9cc2be46d0259b5b2e36aaf00",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__vector-swarm__app/shared-geometry.log",
+          "log_sha256": "ffe4131a0114220709fb54aa75229d7a6cc710566ee4c56559b5a478518b52ed"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__vector-swarm__app/limited-native-list.log",
+          "log_sha256": "ffe4131a0114220709fb54aa75229d7a6cc710566ee4c56559b5a478518b52ed"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/vim/terminal.contract",
+      "entry_kind": "terminal",
+      "source_sha256": "ded2ca5be21d71454024799bdca6e4d22881d34f021c2620c63eae6834902741",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "b9562a98420f0abfb2eaba516801faa553ab5fcf4993a28d02cd7dfffa29434d",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__app/shared-geometry.log",
+          "log_sha256": "a5e18fd49e869dee1429aa0140cd7fd40a446a54dc4cc508e778987ee47f6318"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__app/limited-native-list.log",
+          "log_sha256": "a5e18fd49e869dee1429aa0140cd7fd40a446a54dc4cc508e778987ee47f6318"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/article.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "0b378040b1fada7e53e27e686a4547f29462f69a1afd53135d438ae80dccc5b4",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/back-hint/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "9d33ac916cd2b77483f9dbdf8e05502b2abc76618a339e4abaf81f28c519b016",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__back-hint__app/shared-geometry.log",
+          "log_sha256": "301fff0a90016a3c9e3e5f80119b0ee4e73bd4b9835aa3c3a2b5b95aa68ff3a9"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__web-fixture__back-hint__app/limited-native-list.log",
+          "log_sha256": "1f3574b43c9c5ba6ec578f7b3e02750520cb198ce84da624ef5f9101dabcda14",
+          "capture": "demos/apps__web-fixture__back-hint__app/limited-native-list.png",
+          "capture_sha256": "bd5d2df34ea8529e1e55dea09c8e850aa5227262dbd1ca7a54b021432d5ce06a",
+          "mask_diagnostic_sha256": "d9ad982db22fe7f1b28867d6d4899deb5304b7f9c40e7bbd18cd60cbbaac3993"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/web-fixture/clock/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "3f707bc51a6e1a9c8fbe5bb02c5fdfa175344b8909a5efb59da03bbf0fb89a23",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__clock__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__clock__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/counter/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "9acab7cc4aff516966784e079208832b57f56c9149a99d251553edb38aa3bc08",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__counter__app/shared-geometry.log",
+          "log_sha256": "301fff0a90016a3c9e3e5f80119b0ee4e73bd4b9835aa3c3a2b5b95aa68ff3a9"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__web-fixture__counter__app/limited-native-list.log",
+          "log_sha256": "46ab05415a03428a47f7694e3a8c0c038ab4f987fb9ba0f94e5abf3c2bbe7407",
+          "capture": "demos/apps__web-fixture__counter__app/limited-native-list.png",
+          "capture_sha256": "9443b2de44fcd099ab45bbd4743589925b5359c7dd61cf8b048f6fb133373516",
+          "mask_diagnostic_sha256": "f85743b901b67379751bf870ae518d883570d88cc6e2311b35f3f1ca87862fd4"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/web-fixture/counter/counter.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "b68bd7c90a98b59f552119786a1715ffe20f5654ba6f0567fc03f1deecee7061",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/data/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "36456f6f8501c7160023c0e636f5eee50e3798ab434dd1caea54c9b8f4ec677f",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__data__app/shared-geometry.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__data__app/limited-native-list.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/delivery-mount/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "4bd73ccf171d057b549e45de6b71f3ac0c843777f52dce8249be31a3e2d2089b",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__delivery-mount__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__delivery-mount__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/delivery-turn/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "4ced92e894f0d2917f6844851d16316cd257baff4b6ff3fdf108e714c123a94d",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__delivery-turn__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__delivery-turn__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/delivery-turn/startup/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "10dd964e8f19649b6397825a8586b7c56ea490b904c2b97c10e1b2ff35616532",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__delivery-turn__startup__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__delivery-turn__startup__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/dialog-command/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "77a7ed1b99147491f5602aa54d834433f19adb0924b20f97d252aecc3571fbae",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__dialog-command__app/shared-geometry.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__dialog-command__app/limited-native-list.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/draft/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "97a8aef6bbac81bc687967dcf3a389d22a4fbbb001bd9df8393656086cc62dad",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__draft__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__draft__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/dynamic-controls/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "bb517c4f1d2d8fce44d70c781be68a7860ecf8170c648d2f527f39017d3aeacd",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__dynamic-controls__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__dynamic-controls__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/events/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "0ab1dce33dc1b41d82b71bc8fec1cda6b7eb63e8280c92cded6721cbbbeec07d",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__events__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__events__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/events/paging.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "e62a9af60764ddef8aebf0932931817a65f6a03c59ebb99e4c83daa53e491f52",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/expr/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "c11277ebb7700a304921f567018c60f21c6243847df1850c7ff55b6af70bc1fb",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__expr__app/shared-geometry.log",
+          "log_sha256": "a49f52cb913c3a8ccee3b8c2d8e1703b6e10e635894c2ca96b43c79be7e77d59"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__web-fixture__expr__app/limited-native-list.log",
+          "log_sha256": "8ad779f6bacbea40e419a7b0cbde4f61d3dd2f6c5dd662916edfff7bb4e7f182",
+          "capture": "demos/apps__web-fixture__expr__app/limited-native-list.png",
+          "capture_sha256": "51a07f8da3eb2736d4144aa35d9bd6feaa62ef17220a12a6f98dca4f30d73880",
+          "mask_diagnostic_sha256": "a5b38cfb6877984c307f14178cc03e7753742c3385835a09e59f1a226fede96a"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/web-fixture/feed/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "adfc10c08a5439ec2c612709dab706ca4ccf9d3669dafc84704f84d9e5f109a7",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__feed__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__feed__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/finite-values/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "a72eba97b9ce6973db73e1f1f4e5074de9a5ced1e7ba1bb1fd8047e452e9665b",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__finite-values__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__finite-values__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/form/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "6311a9506d91d37c019ca7eeeb1d6a208ac5ca93433f155c2bbb073b2484c343",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__form__app/shared-geometry.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__form__app/limited-native-list.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/form/items/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "7d108f1c5c3c37a9aa859bc2bb20d21bcaf8974bf7997d6b612bdaa478c7f822",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__form__items__app/shared-geometry.log",
+          "log_sha256": "301fff0a90016a3c9e3e5f80119b0ee4e73bd4b9835aa3c3a2b5b95aa68ff3a9"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__web-fixture__form__items__app/limited-native-list.log",
+          "log_sha256": "180436932b5d43c58e287b126a16a47c4e148ca3ca85bf7cb949f62fa87ac087",
+          "capture": "demos/apps__web-fixture__form__items__app/limited-native-list.png",
+          "capture_sha256": "cbcf0d2106815f34744261f268d27c77e6355a7c2ad93de34ef27a42d496b924",
+          "mask_diagnostic_sha256": "4b27acee76cb7fb5f795c14c3e343941a128c24b87cf2a24d4fb0923cb37f262"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/web-fixture/layout-defaults/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "846803f5cf97e79caf127bc7f54dcbe093a1659eb1fa943ce273634396e17e88",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__layout-defaults__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__layout-defaults__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/list-default/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "db2664876335c1b2bf0d45bb3eb25c730a14da1d11eb713b294f23405ead9cba",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__list-default__app/shared-geometry.log",
+          "log_sha256": "717fddad54474d2471ebdfe8822b3ef1b319234e61b53e15e40038e7746ed5c1"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__list-default__app/limited-native-list.log",
+          "log_sha256": "717fddad54474d2471ebdfe8822b3ef1b319234e61b53e15e40038e7746ed5c1"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/list-window/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "794c90a9ce658811e43613bee84089d8bbdd74a56d3041a2bdaf28d359581b2d",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__list-window__app/shared-geometry.log",
+          "log_sha256": "717fddad54474d2471ebdfe8822b3ef1b319234e61b53e15e40038e7746ed5c1"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__list-window__app/limited-native-list.log",
+          "log_sha256": "717fddad54474d2471ebdfe8822b3ef1b319234e61b53e15e40038e7746ed5c1"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/long-list/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "89b9c8159666e64ee2b83bd84ab38acab09712a0ece8aedc98a7a3510e3d0406",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__long-list__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__long-list__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/navigation-shell/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "7768c7425a0eed0e1f7d1f099aec1f0304dc198e4ec397feb4de49715959acbe",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__navigation-shell__app/shared-geometry.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__navigation-shell__app/limited-native-list.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/nodes/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "381a3d94447d9f43a707d50dd5df9d23585ff4120dc476507da3fc86b0b467b2",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__nodes__app/shared-geometry.log",
+          "log_sha256": "8626344527a988bcaccb4acf4c8ea65729940d50da013a9e632d6bba26ee6f98"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__nodes__app/limited-native-list.log",
+          "log_sha256": "8626344527a988bcaccb4acf4c8ea65729940d50da013a9e632d6bba26ee6f98"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/nodes/live.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "cc3e7442fb391cbcea1a4625797639081f63ad231c1f41abad9a221f4e80b0de",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/pages/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "71e7c245e5df6c19a7fd144a4c7d6402d5d0c615484814655777b59026b7dbd8",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__pages__app/shared-geometry.log",
+          "log_sha256": "a49f52cb913c3a8ccee3b8c2d8e1703b6e10e635894c2ca96b43c79be7e77d59"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__web-fixture__pages__app/limited-native-list.log",
+          "log_sha256": "8ad779f6bacbea40e419a7b0cbde4f61d3dd2f6c5dd662916edfff7bb4e7f182",
+          "capture": "demos/apps__web-fixture__pages__app/limited-native-list.png",
+          "capture_sha256": "51a07f8da3eb2736d4144aa35d9bd6feaa62ef17220a12a6f98dca4f30d73880",
+          "mask_diagnostic_sha256": "a5b38cfb6877984c307f14178cc03e7753742c3385835a09e59f1a226fede96a"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/web-fixture/products/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "44c701ece3b20c7c21978164bc0742837b8794488668d7e2a742ea76b5b82e4f",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__products__app/shared-geometry.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__products__app/limited-native-list.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/reach/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "0b2628a54039c2df5e3f36876d4acb30b1a62211af176fc41687ab7d81e8878f",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__reach__app/shared-geometry.log",
+          "log_sha256": "3ccf4fc7c1e3b3f709049564f77ea4c152f5ee5f142e3b09bf95b027aa864f0f"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__web-fixture__reach__app/limited-native-list.log",
+          "log_sha256": "8b691413a62fa2cd8b2ddba35f4f0f8c7a73f528948fe52224e33e18db342e44",
+          "capture": "demos/apps__web-fixture__reach__app/limited-native-list.png",
+          "capture_sha256": "c49764ace6360de8f361587b694c8c81272674e9ee9a2c77540bf4e728b7c3df",
+          "mask_diagnostic_sha256": "5d5cad1789f8ff5ec6b7c9c60b15f901d4c4b0ac63558030cdded7632ebd74b9"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/web-fixture/refusals/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "9d451ddc1e253db8d67deca9bba8598e47ff6364e86f3f452daad9e78694acf3",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__refusals__app/shared-geometry.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__refusals__app/limited-native-list.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/requests/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "d141da386a498c36630898ead098d841e77ec898d56c18f69a634889a3685acf",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__requests__app/shared-geometry.log",
+          "log_sha256": "7258a99f4f49ece85dc3f736e3cf74e20786344baaf3e03f9f2b37f7b4b79c82"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__requests__app/limited-native-list.log",
+          "log_sha256": "7258a99f4f49ece85dc3f736e3cf74e20786344baaf3e03f9f2b37f7b4b79c82"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/requests/branches.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "1fd616630f6e458776e3305ccc25ecbe521d8bb0efba086b368190b5091ea800",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/requests/joined-handler-index.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "6c8972ce790d1a3e4170b6b2d57d0c47bfe02069cf71ac5dfc72bafa645ffde5",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/requests/joined-index.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "ba81afa6b113c75a9f5d765842dc9e0381bf8d21614d3061594f74db0ac61c1e",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/requests/resource.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "c04d06235615a3116cd84d4f2be992323e55d7a1188a10b9d56ba0239b5a5d7b",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/requests/reuse.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "237c80ae7b47741c4bf70a4f265e38611fd4aa35f0ea8af000402a4035bc8873",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/requests/scalar.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "87116c809271c6e77a3460d04632e819188248e0bfb54aef3536c787dcc70ae1",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/routed-items/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "25d929a86da195ad94d5c97e98d1ca4dfb3f9b044480a70f0fbce020f5b216b7",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__routed-items__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__routed-items__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/routes/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "1f3e2fc19b9c34a21078115a99b01d2e5e2388e4d37d1ea39b8ec16307812843",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__routes__app/shared-geometry.log",
+          "log_sha256": "717fddad54474d2471ebdfe8822b3ef1b319234e61b53e15e40038e7746ed5c1"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__routes__app/limited-native-list.log",
+          "log_sha256": "717fddad54474d2471ebdfe8822b3ef1b319234e61b53e15e40038e7746ed5c1"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/routes/appearance/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "c0f482f249ed3b5271cc602ad2dac9921558ca5994113e33a8e7bb9ca77d670b",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__routes__appearance__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__routes__appearance__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/routes/gates/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "fd1bb8315bb6762406bc5f2ae971b5bc0fa2475c41ad61a20860dcc50a1e5eb2",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__routes__gates__app/shared-geometry.log",
+          "log_sha256": "dd5fef23007d83d2e0382f7bc5eba2f7d92ef31898275ca1db81ae650729fab1"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__routes__gates__app/limited-native-list.log",
+          "log_sha256": "dd5fef23007d83d2e0382f7bc5eba2f7d92ef31898275ca1db81ae650729fab1"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/routes/gates/boolean.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "0af9022e5f8690a9b13e602148d0154bd147c6a98d60a36b5efe93a9fd24bc34",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/routes/links/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "c88ab7112321dcfb9274082ff1a1376f1054959ba03e253a83ad8ad14aa84de5",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__routes__links__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__routes__links__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/routes/navigate/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "92757d9ef112085fbacd85d850a64a9b3600a6e5b20dc2ef8639b9202d5c90fb",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__routes__navigate__app/shared-geometry.log",
+          "log_sha256": "301fff0a90016a3c9e3e5f80119b0ee4e73bd4b9835aa3c3a2b5b95aa68ff3a9"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__web-fixture__routes__navigate__app/limited-native-list.log",
+          "log_sha256": "023e44bfdccbdd83c958d72e9d08a62b608410cded96bdc837423dedab4c0cab",
+          "capture": "demos/apps__web-fixture__routes__navigate__app/limited-native-list.png",
+          "capture_sha256": "95b607aecedc9d9416e25c398ff75c88ec2b0a4a9f5ff1c7152ab0d9660e5794",
+          "mask_diagnostic_sha256": "2ee1681a90a6b87fb0fa63eb8f1561d6f0d02959a1595e1ffde76f4329554395"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/web-fixture/saves/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "d0b56eac992e21ba294155086cb9f2519b1d4524075b60df5469ebaedabc7b45",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__saves__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__saves__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/shadow/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "01a368c2a489ad025d2b044d9a25f797236597661451b0092c415c85429c5f81",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__shadow__app/shared-geometry.log",
+          "log_sha256": "d9a03992eb968212336227fe2839069db66c844eaa754401304f2ecc806b3f0b"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__shadow__app/limited-native-list.log",
+          "log_sha256": "d9a03992eb968212336227fe2839069db66c844eaa754401304f2ecc806b3f0b"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/sources/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "2f559c21611df44ceea0454ae2b6d281a39e3fafdeb24362cca4bc7c2d33d4a2",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__sources__app/shared-geometry.log",
+          "log_sha256": "bada484e3cd0fcba1857d7b0c6463204a7a2b2e67b7d8d9fd204792062210d1d"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__web-fixture__sources__app/limited-native-list.log",
+          "log_sha256": "c08278b55ff909491a1280325f09c47b714a04fc8c12c5ec0298ed7a71cdec19",
+          "capture": "demos/apps__web-fixture__sources__app/limited-native-list.png",
+          "capture_sha256": "b69fb1232620aba48644618e713feff51c8743855a7d630de4c6bc978aa7354b",
+          "mask_diagnostic_sha256": "dfb95b63d10addf3338529daa6289c5ed11eaa42599b1d83d037ad88512e54fb"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/web-fixture/src3-constructors/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "34331e6f17f0e163a6ae8a68879ae739e3440938b9ba42669d9539e45e4de2ec",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__src3-constructors__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__src3-constructors__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/src3-items/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "38681320f332d75916cb02133471004b4072a68dd4336192da6d79f996b5d39e",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__src3-items__app/shared-geometry.log",
+          "log_sha256": "dd5fef23007d83d2e0382f7bc5eba2f7d92ef31898275ca1db81ae650729fab1"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__src3-items__app/limited-native-list.log",
+          "log_sha256": "dd5fef23007d83d2e0382f7bc5eba2f7d92ef31898275ca1db81ae650729fab1"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/state-inputs/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "4a1c5850cc67b1f8dcdcb06bcd727224b7110bb2071d9048746661d77d749f58",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__state-inputs__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__state-inputs__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/static-blog/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "489c0767ef5eef1cd37baae95d2d03900d1798264777a7a551d9c674ce382551",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__static-blog__app/shared-geometry.log",
+          "log_sha256": "717fddad54474d2471ebdfe8822b3ef1b319234e61b53e15e40038e7746ed5c1"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__static-blog__app/limited-native-list.log",
+          "log_sha256": "717fddad54474d2471ebdfe8822b3ef1b319234e61b53e15e40038e7746ed5c1"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/tabs/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "9a0d23ee191833103320bbe1ac937a625931d68c25708cdc0d1688f21bf392cf",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__tabs__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__tabs__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/texts/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "06c4277947c94daa9b49737eb04eca031c569c3c3945d7f4c0d6b4aa9c367bf2",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__texts__app/shared-geometry.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__texts__app/limited-native-list.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/turn/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "f279d90e4a9ee056d390f279bd851332430b966e3a0b8c7ae21d1675081295ff",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/turn-journey/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "f24a120561c2fcafae7f66f2818a10007d4ad4187525256287977cc78c8d5dd7",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__turn-journey__app/shared-geometry.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-journey__app/limited-native-list.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/turn-shop/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "4757014d4ba0e8327d02cc504211457ed40b5be2821f19cb0b7417d46766ccc2",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-shop__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-shop__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/turn-shop/back-members/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "fceb2bcd55f06eaf028a7d470d1e186cabdd3fa90492dc2fa3d5feffddd8f627",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-shop__back-members__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__turn-shop__back-members__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/turn-shop/push-retained/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "e0a13f9c790e9fd5e15fc2b19238cfd8c32c55feaa56fc146ac25c40901788ef",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-shop__push-retained__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-shop__push-retained__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/turn-startup/64/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "ecf6579e21bb46016f14bd03b576755ea4fa69ba28638a1dfbce0a8364528d23",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-startup__64__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-startup__64__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/turn-startup/8/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "1bc61ceaa98c1b6724088bcfb8f10f2d9c5177289cc6401f7e8b2a5aad686c84",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-startup__8__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-startup__8__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/turn-startup/independent/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "03be9d9a242fb24599a651df113802e72c2fdff785090589f209ec00f56f28d3",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-startup__independent__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-startup__independent__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/turn-startup/owned-visit/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "29029c0fb9b774f372c4aa894d65ca721290410c6676661a4eca497c21045086",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-startup__owned-visit__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__turn-startup__owned-visit__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/turn-startup/slots/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "9e98527dc7fb1c02f50f3d47492303f4e27c40103f51f37188fccc3c0720b84c",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__turn-startup__slots__app/shared-geometry.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__turn-startup__slots__app/limited-native-list.log",
+          "log_sha256": "04ef6d3a3aefbc23999a7364646bd7cd7ef87c0efe94d00bce9e0b9c81869606"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/value-projections/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "724ba54dca49c43bf24b916019f0f0487e44273f88b37ebd0134abc66fe70168",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__value-projections__app/shared-geometry.log",
+          "log_sha256": "301fff0a90016a3c9e3e5f80119b0ee4e73bd4b9835aa3c3a2b5b95aa68ff3a9"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__web-fixture__value-projections__app/limited-native-list.log",
+          "log_sha256": "2a2bf4f3f96247f87163d5c10d58d453f6e6e6ddaa35477550d8268b73cdd75f",
+          "capture": "demos/apps__web-fixture__value-projections__app/limited-native-list.png",
+          "capture_sha256": "654547b5ee26729b18421be1ecbda67eaa64ee9b86c2cb6cdb9e51bc45b79fa4",
+          "mask_diagnostic_sha256": "b78f36aa36b3eccc62465962a5d8ca42851c037faa23412e9fed805264e4df9a"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/web-fixture/viewport-pointer/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "8576c9db433704f5d2312cf5403d8ebd6b1cc596d8985420c1fede84ebe82aed",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__viewport-pointer__app/shared-geometry.log",
+          "log_sha256": "301fff0a90016a3c9e3e5f80119b0ee4e73bd4b9835aa3c3a2b5b95aa68ff3a9"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__web-fixture__viewport-pointer__app/limited-native-list.log",
+          "log_sha256": "3adb9bb50fa52324da79a8b237dffb7cc02b29e520a3c3229b3f1e872d26218c",
+          "capture": "demos/apps__web-fixture__viewport-pointer__app/limited-native-list.png",
+          "capture_sha256": "8855c8cc3404361f4030ce8d3845cbd672f9aad91ff4d70e51e478f65a5157ea",
+          "mask_diagnostic_sha256": "e45a3130f799491f259ac99259f0c0d58cf27ea79fec40e7ed2ee11e38e658b3"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/web-fixture/viewport-pointer/style/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "09d49f1701d03aa92804e089e9f64d9bdef4318896a80da8b28ee4bab3a612bc",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 7,
+          "log": "demos/apps__web-fixture__viewport-pointer__style__app/shared-geometry.log",
+          "log_sha256": "301fff0a90016a3c9e3e5f80119b0ee4e73bd4b9835aa3c3a2b5b95aa68ff3a9"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 0,
+          "log": "demos/apps__web-fixture__viewport-pointer__style__app/limited-native-list.log",
+          "log_sha256": "d6eaa589413ff3c6a46837bde8cfc3bd19e77cc84bdeace480c77ad30216c306",
+          "capture": "demos/apps__web-fixture__viewport-pointer__style__app/limited-native-list.png",
+          "capture_sha256": "4164d54c25c54aa21089644b414957aa63f38563a12367af1fda8442eff52c12",
+          "mask_diagnostic_sha256": "f8bc48920c46c4b3c96b90c32d2eac0d1f84810100ba3eaadf5383f3f2830c71"
+        }
+      ],
+      "status": "native-list-reference-capture"
+    },
+    {
+      "contract": "apps/web-fixture/words-beside-live/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "52eb2ca09d4f8f3737b21e85ae7d077c481934a71ad04b4d0098bf5467bee10c",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__words-beside-live__app/shared-geometry.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__words-beside-live__app/limited-native-list.log",
+          "log_sha256": "df116fcbf31881223aac6ee8ff5768188ee3aad88aa4a3cf06438f57460fca44"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/wprops/alerts.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "fd6b669b3129864caaed6a0081814451e4a026b1c9824af47def2cf262813e64",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/wprops/app.contract",
+      "entry_kind": "app",
+      "source_sha256": "3951225d98a190f393e5c2b0d1ed594deaad6f9c10413013df9d43eb859b881e",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "attempts": [
+        {
+          "mode": "shared-geometry",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__wprops__app/shared-geometry.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        },
+        {
+          "mode": "limited-native-list",
+          "exit": 5,
+          "log": "demos/apps__web-fixture__wprops__app/limited-native-list.log",
+          "log_sha256": "73c58fc6d2d21f8c8885691d3653d74f154de9b13dd15d6165f355bfd37e3540"
+        }
+      ],
+      "status": "native-launch-refused"
+    },
+    {
+      "contract": "apps/web-fixture/wprops/images.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "8a1bcebe687ac5dbdb9b0df01b581c276cb90b3144613f3a0497804bc64570bd",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/wprops/navigation.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "37fcd0dd5cd8e25dcc85e3b9ab9df2fc691c74e385ae94ed36e29cc28d691063",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/wprops/nested.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "bbb6534730729662a104c8a17ff32152fdbec35f2343e3ddb70a1ff18bbf40ca",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/wprops/references.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "a776d1a659fc772eee3d0422e02a0ac0a394f2a4eafa17a017917eb3dc240cde",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/wprops/state.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "0af23f205690c818c8f23b55539983009edac613c30985ec6c8547e311f669a3",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/wprops/symbols-live.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "ef8858da82e753741fd7c1b77d1c1bb4b4174a6f4a44713307de6587afa27bbe",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    },
+    {
+      "contract": "apps/web-fixture/wprops/tint.contract",
+      "entry_kind": "auxiliary-source",
+      "source_sha256": "d4dbf1a1b6a00dc6698e8c937c3adda16180c5def9fa8816225b8a49ca7e0418",
+      "profile": "round-240",
+      "scope": "unchanged shared Contract; native Qt/QML desktop only",
+      "interaction": "not-run",
+      "visual_parity": "not-reviewed",
+      "physical_watch": "not-run",
+      "status": "not-app-entry",
+      "reason": "auxiliary/test or specialized host entry"
+    }
+  ],
+  "counts": {
+    "native-launch-refused": 82,
+    "native-list-reference-capture": 14,
+    "not-app-entry": 51
+  }
+}

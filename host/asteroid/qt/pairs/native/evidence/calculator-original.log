@@ -1,0 +1,3 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+capture root geometry 240 240 children 6
+capture root geometry 240 240 children 6

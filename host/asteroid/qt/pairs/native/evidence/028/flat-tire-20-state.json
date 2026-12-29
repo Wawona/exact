@@ -1,0 +1,66 @@
+{
+  "scope": "actual native Qt desktop stock controller and independent shared Rust stopwatch reference; native controls and timing, no physical watch/lap/visual parity claim",
+  "exact": [
+    {
+      "state": "initial",
+      "elapsed_tenths": 0,
+      "actual_native_clock_wakes": 0,
+      "labels": [
+        "Start"
+      ],
+      "caption": "00 s 0",
+      "reset_icon": null,
+      "native_caption_glyph_heights": [
+        56,
+        21,
+        36
+      ]
+    },
+    {
+      "state": "running",
+      "elapsed_tenths": 12,
+      "actual_native_clock_wakes": 13,
+      "labels": [
+        "Stop"
+      ],
+      "caption": "01 s 2",
+      "reset_icon": null,
+      "native_caption_glyph_heights": [
+        56,
+        21,
+        36
+      ]
+    },
+    {
+      "state": "paused",
+      "elapsed_tenths": 12,
+      "actual_native_clock_wakes": 12,
+      "labels": [
+        "Reset",
+        "Start"
+      ],
+      "caption": "01 s 2",
+      "reset_icon": "ios-refresh",
+      "native_caption_glyph_heights": [
+        56,
+        21,
+        36
+      ]
+    },
+    {
+      "state": "reset",
+      "elapsed_tenths": 0,
+      "actual_native_clock_wakes": 11,
+      "labels": [
+        "Start"
+      ],
+      "caption": "00 s 0",
+      "reset_icon": null,
+      "native_caption_glyph_heights": [
+        56,
+        21,
+        36
+      ]
+    }
+  ]
+}

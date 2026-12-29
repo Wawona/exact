@@ -1,0 +1,6 @@
+stock stopwatch state "stock-stopwatch-initial" "zero" elapsed milliseconds -1 running false
+stock stopwatch state "stock-stopwatch-running" "running" elapsed milliseconds 1202 running true
+stock stopwatch state "stock-stopwatch-paused" "paused" elapsed milliseconds 1205 running false
+stock stopwatch state "stock-stopwatch-reset" "zero" elapsed milliseconds -1 running false
+stock native lap records 1056 652
+stock stopwatch state "stock-stopwatch-laps" "running" elapsed milliseconds 1209 running true

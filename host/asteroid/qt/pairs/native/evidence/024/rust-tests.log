@@ -1,0 +1,380 @@
+    Updating crates.io index
+    Updating git repository `https://github.com/expo/ibex3`
+ Downloading crates ...
+  Downloaded autocfg v1.5.1
+  Downloaded downcast-rs v1.2.1
+  Downloaded equivalent v1.0.3
+  Downloaded form_urlencoded v1.2.3
+  Downloaded arcstr v1.2.0
+  Downloaded foldhash v0.2.0
+  Downloaded digest v0.10.7
+  Downloaded displaydoc v0.2.7
+  Downloaded allocator-api2 v0.2.21
+  Downloaded errno v0.3.15
+  Downloaded dtoa v1.0.11
+  Downloaded either v1.19.0
+  Downloaded fastrand v2.5.0
+  Downloaded serde_spanned v1.1.3
+  Downloaded bitflags v2.13.2
+  Downloaded sha2 v0.10.9
+  Downloaded shlex v2.0.1
+  Downloaded bytes v1.12.2
+  Downloaded oxc_ast_visit v0.158.0
+  Downloaded base64 v0.23.1
+  Downloaded find-msvc-tools v0.1.17
+  Downloaded serde_derive v1.0.230
+  Downloaded icu_locale_fallback_data v2.4.0
+  Downloaded itoa v1.0.19
+  Downloaded libm v0.2.16
+  Downloaded cc v1.13.0
+  Downloaded cpufeatures v0.2.17
+  Downloaded dtoa-short v0.3.5
+  Downloaded icu_properties v2.4.0
+  Downloaded idna v1.1.0
+  Downloaded itertools v0.15.0
+  Downloaded aho-corasick v1.1.5
+  Downloaded oxc_str v0.158.0
+  Downloaded toml_datetime v1.1.3+spec-1.1.0
+  Downloaded icu_properties_data v2.4.0
+  Downloaded icu_collections v2.4.0
+  Downloaded wayland-scanner v0.31.11
+  Downloaded yoke v0.8.4
+  Downloaded castaway v0.2.4
+  Downloaded icu_normalizer_data v2.4.0
+  Downloaded idna_adapter v1.2.2
+  Downloaded oxc_index v5.0.1
+  Downloaded potential_utf v0.1.6
+  Downloaded serde_json v1.0.157
+  Downloaded unicode-id-start v1.5.0
+  Downloaded wayland-backend v0.3.17
+  Downloaded writeable v0.6.4
+  Downloaded proc-macro2 v1.0.107
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded cfg-if v1.0.5
+  Downloaded block-buffer v0.10.4
+  Downloaded phf v0.14.0
+  Downloaded self_cell v1.3.0
+  Downloaded glob v0.3.4
+  Downloaded nonmax v0.5.5
+  Downloaded oxc_span v0.158.0
+  Downloaded phf_macros v0.14.0
+  Downloaded icu_casemap v2.4.0
+  Downloaded icu_provider v2.4.0
+  Downloaded icu_locale_fallback v2.4.0
+  Downloaded yoke-derive v0.8.4
+  Downloaded icu_locale_core v2.4.0
+  Downloaded num-integer v0.1.47
+  Downloaded rustc-hash v2.1.4
+  Downloaded serde v1.0.230
+  Downloaded static_assertions v1.1.0
+  Downloaded utf_types v1.0.0
+  Downloaded version_check v0.9.5
+  Downloaded unicode-ident v1.0.27
+  Downloaded zmij v1.0.23
+  Downloaded utf8_iter v1.1.0
+  Downloaded wayland-sys v0.31.11
+  Downloaded zerofrom v0.1.8
+  Downloaded zerovec-derive v0.11.7
+  Downloaded zerofrom-derive v0.1.8
+  Downloaded siphasher v1.0.4
+  Downloaded percent-encoding v2.3.2
+  Downloaded seq-macro v0.3.6
+  Downloaded oxc_syntax v0.158.0
+  Downloaded bytecount v0.6.9
+  Downloaded cow-utils v0.1.3
+  Downloaded litemap v0.8.3
+  Downloaded semver v1.0.28
+  Downloaded smawk v0.3.3
+  Downloaded tinystr v0.8.5
+  Downloaded smol_str v0.3.7
+  Downloaded toml_writer v1.2.0+spec-1.1.0
+  Downloaded cfg_aliases v0.2.2
+  Downloaded textwrap v0.16.4
+  Downloaded toml v1.2.3+spec-1.1.0
+  Downloaded wayland-client v0.31.15
+  Downloaded synstructure v0.14.0
+  Downloaded toml_parser v1.1.7+spec-1.1.0
+  Downloaded zmij_ecma v1.0.23
+  Downloaded triomphe v0.1.17
+  Downloaded icu_casemap_data v2.4.0
+  Downloaded oxc_data_structures v0.158.0
+  Downloaded pkg-config v0.3.34
+  Downloaded smallvec v1.16.6
+  Downloaded typenum v1.20.1
+  Downloaded url v2.5.9
+  Downloaded zerotrie v0.2.5
+  Downloaded icu_locale v2.4.0
+  Downloaded indexmap v2.14.2
+  Downloaded zerovec v0.11.9
+  Downloaded unicode-segmentation v1.14.0
+  Downloaded wayland-protocols v0.32.13
+  Downloaded phf_shared v0.14.0
+  Downloaded generic-array v0.14.7
+  Downloaded num-traits v0.2.19
+  Downloaded oxc_ecmascript v0.158.0
+  Downloaded crypto-common v0.1.7
+  Downloaded unicode-width v0.2.3
+  Downloaded winnow v1.0.5
+  Downloaded quote v1.0.47
+  Downloaded syn v2.0.119
+  Downloaded syn v3.0.10
+  Downloaded rustversion v1.0.23
+  Downloaded oxc_estree v0.158.0
+  Downloaded memchr v2.8.4
+  Downloaded oxc_semantic v0.158.0
+  Downloaded phf_generator v0.14.0
+  Downloaded bytemuck v1.25.2
+  Downloaded oxc_ast_macros v0.158.0
+  Downloaded oxc_regular_expression v0.158.0
+  Downloaded oxc_diagnostics v0.158.0
+  Downloaded serde_core v1.0.230
+  Downloaded cssparser v0.37.0
+  Downloaded hashbrown v0.17.2
+  Downloaded oxc_allocator v0.158.0
+  Downloaded num-bigint v0.5.1
+  Downloaded compact_str v0.10.0
+  Downloaded regex v1.13.2
+  Downloaded oxc_ast v0.158.0
+  Downloaded quick-xml v0.41.0
+  Downloaded borsh v1.9.0
+  Downloaded oxc_parser v0.158.0
+  Downloaded rustix v1.1.6
+  Downloaded regex-automata v0.4.19
+  Downloaded regex-syntax v0.8.12
+  Downloaded icu_normalizer v2.4.0
+  Downloaded libc v0.2.191
+  Downloaded icu_locale_data v2.4.0
+  Downloaded linux-raw-sys v0.12.1
+  Downloaded icu_segmenter_data v2.4.0
+  Downloaded icu_segmenter v2.4.0
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.230
+   Compiling syn v3.0.10
+   Compiling memchr v2.8.4
+   Compiling zmij v1.0.23
+   Compiling itoa v1.0.19
+   Compiling serde v1.0.230
+   Compiling cfg-if v1.0.5
+   Compiling serde_json v1.0.157
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+   Compiling typenum v1.20.1
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling digest v0.10.7
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling synstructure v0.14.0
+   Compiling exact-num v0.1.0 (/home/runner/work/Wawona/Wawona/exact/num)
+   Compiling stable_deref_trait v1.2.1
+   Compiling writeable v0.6.4
+   Compiling percent-encoding v2.3.2
+   Compiling litemap v0.8.3
+   Compiling utf_types v1.0.0
+   Compiling utf8_iter v1.1.0
+   Compiling libm v0.2.16
+   Compiling exact-color v0.1.0 (/home/runner/work/Wawona/Wawona/exact/color)
+   Compiling allocator-api2 v0.2.21
+   Compiling foldhash v0.2.0
+   Compiling hashbrown v0.17.2
+   Compiling serde_derive v1.0.230
+   Compiling zerofrom-derive v0.1.8
+   Compiling zerofrom v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling zerovec-derive v0.11.7
+   Compiling displaydoc v0.2.7
+   Compiling yoke v0.8.4
+   Compiling zerovec v0.11.9
+   Compiling smallvec v1.16.6
+   Compiling potential_utf v0.1.6
+   Compiling exact-schema v0.1.0 (/home/runner/work/Wawona/Wawona/exact/kernel/schema)
+   Compiling tinystr v0.8.5
+   Compiling icu_locale_core v2.4.0
+   Compiling zerotrie v0.2.5
+   Compiling icu_provider v2.4.0
+   Compiling icu_collections v2.4.0
+   Compiling form_urlencoded v1.2.3
+   Compiling exact-plan v0.1.0 (/home/runner/work/Wawona/Wawona/exact/plan)
+   Compiling exact-motion v0.1.0 (/home/runner/work/Wawona/Wawona/exact/motion)
+   Compiling arcstr v1.2.0
+   Compiling triomphe v0.1.17
+   Compiling exact-location v0.1.0 (/home/runner/work/Wawona/Wawona/exact/location)
+   Compiling exact-core v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/core)
+   Compiling icu_properties_data v2.4.0
+   Compiling siphasher v1.0.4
+   Compiling phf_shared v0.14.0
+   Compiling icu_locale_fallback_data v2.4.0
+   Compiling rustversion v1.0.23
+   Compiling icu_normalizer_data v2.4.0
+   Compiling exact-route v0.1.0 (/home/runner/work/Wawona/Wawona/exact/route)
+   Compiling icu_properties v2.4.0
+   Compiling exact-stdlib v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/stdlib)
+   Compiling bitflags v2.13.2
+   Compiling castaway v0.2.4
+   Compiling icu_normalizer v2.4.0
+   Compiling icu_locale_fallback v2.4.0
+   Compiling static_assertions v1.1.0
+   Compiling oxc_data_structures v0.158.0
+   Compiling rustc-hash v2.1.4
+   Compiling icu_segmenter_data v2.4.0
+   Compiling oxc_allocator v0.158.0
+   Compiling compact_str v0.10.0
+   Compiling idna_adapter v1.2.2
+   Compiling phf v0.14.0
+   Compiling oxc_estree v0.158.0
+   Compiling fastrand v2.5.0
+   Compiling phf_generator v0.14.0
+   Compiling oxc_str v0.158.0
+   Compiling oxc_ast_macros v0.158.0
+   Compiling idna v1.1.0
+   Compiling exact-core-route v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/core-route)
+   Compiling exact-scene v0.1.0 (/home/runner/work/Wawona/Wawona/exact/scene)
+   Compiling syn v2.0.119
+   Compiling exact-layout-unit v0.1.0 (/home/runner/work/Wawona/Wawona/exact/layout/unit)
+   Compiling exact-layout v0.1.0 (/home/runner/work/Wawona/Wawona/exact/layout/api)
+   Compiling oxc_span v0.158.0
+   Compiling exact-core-eval v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/core-eval)
+   Compiling icu_segmenter v2.4.0
+   Compiling url v2.5.9
+   Compiling exact-svg-parse v0.1.0 (/home/runner/work/Wawona/Wawona/exact/svg-parse)
+   Compiling smawk v0.3.3
+   Compiling unicode-width v0.2.3
+   Compiling dtoa v1.0.11
+   Compiling autocfg v1.5.1
+   Compiling cow-utils v0.1.3
+   Compiling zmij_ecma v1.0.23
+   Compiling num-traits v0.2.19
+   Compiling dtoa-short v0.3.5
+   Compiling textwrap v0.16.4
+   Compiling phf_macros v0.14.0
+   Compiling exact-kernel-style v0.1.0 (/home/runner/work/Wawona/Wawona/exact/kernel/style)
+   Compiling bytecount v0.6.9
+   Compiling unicode-id-start v1.5.0
+   Compiling unicode-segmentation v1.14.0
+   Compiling nonmax v0.5.5
+   Compiling exact-text-tables v0.1.0 (/home/runner/work/Wawona/Wawona/exact/text/tables)
+   Compiling exact-text v0.1.0 (/home/runner/work/Wawona/Wawona/exact/text/engine)
+   Compiling oxc_index v5.0.1
+   Compiling oxc_diagnostics v0.158.0
+   Compiling cssparser v0.37.0
+   Compiling exact-js-value v0.1.0 (/home/runner/work/Wawona/Wawona/exact/js/value)
+   Compiling smol_str v0.3.7
+   Compiling oxc_syntax v0.158.0
+   Compiling oxc_regular_expression v0.158.0
+   Compiling exact-core-data v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/core-data)
+   Compiling exact-core-plan v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/core-plan)
+   Compiling winnow v1.0.5
+   Compiling shlex v2.0.1
+   Compiling pkg-config v0.3.34
+   Compiling find-msvc-tools v0.1.17
+   Compiling cc v1.13.0
+   Compiling wayland-sys v0.31.11
+   Compiling toml_parser v1.1.7+spec-1.1.0
+   Compiling oxc_ast v0.158.0
+   Compiling num-integer v0.1.47
+   Compiling exact-layout-block v0.1.0 (/home/runner/work/Wawona/Wawona/exact/layout/block)
+   Compiling exact-core-regions v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/core-regions)
+   Compiling serde_spanned v1.1.3
+   Compiling toml_datetime v1.1.3+spec-1.1.0
+   Compiling rustix v1.1.6
+   Compiling exact-scroll-placement v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/scroll-placement)
+   Compiling toml_writer v1.2.0+spec-1.1.0
+   Compiling toml v1.2.3+spec-1.1.0
+   Compiling exact-layout-flex v0.1.0 (/home/runner/work/Wawona/Wawona/exact/layout/flex)
+   Compiling num-bigint v0.5.1
+   Compiling wayland-backend v0.3.17
+   Compiling exact-text-balance v0.1.0 (/home/runner/work/Wawona/Wawona/exact/text/balance)
+   Compiling exact-grants v0.1.0 (/home/runner/work/Wawona/Wawona/exact/grants)
+   Compiling exact-layout-grid v0.1.0 (/home/runner/work/Wawona/Wawona/exact/layout/grid)
+   Compiling exact-core-http v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/core-http)
+   Compiling contract-syntax v0.1.0 (/home/runner/work/Wawona/Wawona/exact/contract/syntax)
+   Compiling linux-raw-sys v0.12.1
+   Compiling icu_locale_data v2.4.0
+   Compiling exact-core-fetch v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/core-fetch)
+   Compiling exact-core-layout v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/core-layout)
+   Compiling oxc_ecmascript v0.158.0
+   Compiling exact-origin-state v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/origin-state)
+   Compiling exact-canvas v0.1.0 (/home/runner/work/Wawona/Wawona/exact/canvas)
+   Compiling exact-model v0.1.0 (/home/runner/work/Wawona/Wawona/exact/model)
+   Compiling quick-xml v0.41.0
+   Compiling either v1.19.0
+   Compiling downcast-rs v1.2.1
+   Compiling libc v0.2.191
+   Compiling wayland-client v0.31.15
+   Compiling icu_casemap_data v2.4.0
+   Compiling wayland-scanner v0.31.11
+   Compiling itertools v0.15.0
+   Compiling exact-engine-api v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/api)
+   Compiling exact-data-seam v0.1.0 (/home/runner/work/Wawona/Wawona/exact/data/seam)
+   Compiling exact-core-link v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/core-link)
+   Compiling contract-types v0.1.0 (/home/runner/work/Wawona/Wawona/exact/contract/types)
+   Compiling exact-diag v0.1.0 (/home/runner/work/Wawona/Wawona/exact/diag)
+   Compiling oxc_ast_visit v0.158.0
+   Compiling exact-core-engine v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/core-engine)
+   Compiling contract-lower v0.1.0 (/home/runner/work/Wawona/Wawona/exact/contract/lower)
+   Compiling aho-corasick v1.1.5
+   Compiling regex-syntax v0.8.12
+   Compiling self_cell v1.3.0
+   Compiling seq-macro v0.3.6
+   Compiling oxc_parser v0.158.0
+   Compiling oxc_semantic v0.158.0
+   Compiling regex-automata v0.4.19
+   Compiling contract-analyze v0.1.0 (/home/runner/work/Wawona/Wawona/exact/contract/analyze)
+   Compiling icu_locale v2.4.0
+   Compiling exact-plan-analysis v0.1.0 (/home/runner/work/Wawona/Wawona/exact/plan/analysis)
+   Compiling exact-image-api v0.1.0 (/home/runner/work/Wawona/Wawona/exact/engine/api/images)
+   Compiling exact-svg-file v0.1.0 (/home/runner/work/Wawona/Wawona/exact/host/svg-file)
+   Compiling exact-forma v0.1.0 (/home/runner/work/Wawona/Wawona/exact/forma)
+   Compiling exact-linux v0.1.0 (/home/runner/work/Wawona/Wawona/exact/host/linux)
+   Compiling base64 v0.23.1
+   Compiling exact-markdown v0.1.0 (/home/runner/work/Wawona/Wawona/exact/markdown)
+   Compiling exact-filesystem v0.1.0 (/home/runner/work/Wawona/Wawona/exact/filesystem)
+   Compiling icu_casemap v2.4.0
+   Compiling wayland-protocols v0.32.13
+   Compiling exact-plan-kernel-helpers v0.1.0 (/home/runner/work/Wawona/Wawona/exact/plan/kernel-helpers)
+   Compiling regex v1.13.2
+   Compiling exact-js-admit v0.1.0 (/home/runner/work/Wawona/Wawona/exact/js/admit)
+   Compiling exact-module-schema v0.1.0 (/home/runner/work/Wawona/Wawona/exact/modules/schema)
+   Compiling glob v0.3.4
+   Compiling semver v1.0.28
+   Compiling bytemuck v1.25.2
+   Compiling contract v0.1.0 (/home/runner/work/Wawona/Wawona/exact/contract/cli)
+   Compiling exact-asteroid v0.1.0 (/home/runner/work/Wawona/Wawona/exact/host/asteroid)
+    Finished `test` profile [unoptimized] target(s) in 3m 23s
+     Running unittests src/lib.rs (target/debug/build/exact-asteroid/0db810b0e1797b84/out/exact_asteroid-0db810b0e1797b84)
+
+running 29 tests
+test geometry::tests::flat_tire_keeps_virtual_circle_and_rejects_missing_area ... ok
+test geometry::tests::rejects_bad_geometry_and_nonfinite_points ... ok
+test geometry::tests::rounded_rectangle_and_sharp_rectangle_differ ... ok
+test pairs::capture_pairs ... ignored, explicit genuine CPU capture, not native QML; supply EXACT_ASTEROID_PAIRS_OUTPUT
+test geometry::tests::round_and_square_have_different_tap_boundaries ... ok
+test geometry::tests::safe_spans_never_extend_out_of_the_panel ... ok
+test pairs::native_list_acknowledgement_gates_input_and_keeps_actual_order ... ok
+test pairs::calculator_profile_reflow_preserves_editable_number ... ok
+test pairs::stopwatch_uses_actual_monotonic_delta_and_disarms_when_paused ... ok
+test pairs::timer_and_stopwatch_run_on_lent_clock_and_disarm_when_paused ... ok
+test qt::tests::canonical_roles_are_unique_and_missing_semantics_fail_closed ... ok
+test region::tests::central_obstruction_splits_the_safe_control_band ... ok
+test region::tests::full_control_bands_never_cross_physical_or_reserved_regions ... ok
+test region::tests::generate_watch_shape_masks ... ignored, explicit shape mask fixture generation; supply EXACT_WATCH_MASK_OUTPUT
+test region::tests::geometry_does_not_claim_a_tiny_control_is_accessible ... ok
+test region::tests::hardware_mask_and_system_reserved_touch_are_not_the_same ... ok
+test region::tests::ordered_bands_preserve_stock_five_key_rows_on_small_round_display ... ok
+test region::tests::ordered_bands_refuse_small_or_fully_reserved_touch_region ... ok
+test region::tests::preferred_bands_adapt_near_small_round_stock_positions_without_small_keys ... ok
+test region::tests::preferred_bands_retain_measured_flat_tire_bottom_margin ... ok
+test region::tests::validates_insets_and_obstructions ... ok
+test safe_layout_tests::all_rectangular_safe_contents_are_touch_safe_and_refuse_too_large_controls ... ok
+test safe_layout_tests::capture_safe_contract_reflow ... ignored, actual CPU safe-layout reference captures; supply EXACT_WATCH_SAFE_OUTPUT
+test safe_layout_tests::safe_contract_reflows_and_retains_state_across_shapes ... ok
+test safe_layout_tests::unsafe_unadapted_contract_refuses_safe_boot ... ok
+test swipe::tests::shared_swipe_recognizes_native_samples_refuses_stale_and_outside_points ... ok
+test pairs::native_stopwatch_center_and_pause_only_reset_fit_each_watch_region ... ok
+test pairs::reference_pairs_compile_reflow_and_accept_native_semantic_actions ... ok
+test pairs::native_grid_retains_shared_key_geometry_and_validates_cells ... ok
+
+test result: ok. 26 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 1.71s
+

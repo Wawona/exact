@@ -199,6 +199,20 @@ mod tests {
     }
 
     #[test]
+    fn semantic_vertical_chevrons_are_distinct_on_all_symbol_sets() {
+        assert_eq!(apple_symbol_name("chevron-up"), "chevron.up");
+        assert_eq!(apple_symbol_name("chevron-down"), "chevron.down");
+        assert_eq!(crate::symbol_role("chevron.up"), Some("chevron-up"));
+        for set in [SymbolSet::Web, SymbolSet::Fluent, SymbolSet::Material] {
+            let up = symbol_path_in("chevron-up", set).unwrap();
+            let down = symbol_path_in("chevron-down", set).unwrap();
+            assert_ne!(up.d, down.d);
+            assert_eq!(up.view_box, "0 0 24 24");
+            assert_eq!(down.view_box, "0 0 24 24");
+        }
+    }
+
+    #[test]
     fn even_odd_icon_round_trips_and_rejects_malformed_markers() {
         let source = "icon||0 0 24 24|evenodd:M0 0h4v4H0Z;M1 1h2v2H1Z|icons/ring.svg";
         let icon = Icon::parse(source).unwrap();

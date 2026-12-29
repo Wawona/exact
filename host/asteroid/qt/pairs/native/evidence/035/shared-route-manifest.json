@@ -1,0 +1,68 @@
+{
+  "scope": "actual pinned shared Wawona Contract headless geometry only, empty Calls, no native toolkit",
+  "exact": "bf7fabd02ec5b159e7ec4c632420215542b1a624",
+  "product": "88a51169167140615aab2485adc9cd0dd8765880",
+  "native_toolkit": "not-run",
+  "physical_watch": "not-run",
+  "system_gesture_reservations": "not-run",
+  "profiles": [
+    {
+      "id": "flat-tire-20",
+      "sha256": "dfac5ef7cfcdd6ffef531169193c4fd0ff14bc94252443a1801b28c7088b7a15",
+      "exit": 0
+    },
+    {
+      "id": "flat-tire-30-wide-gesture",
+      "sha256": "ee7907ad42b802480eab80bfb0223d83d27eea57980715415fe95853c88eb05b",
+      "exit": 0
+    },
+    {
+      "id": "flat-tire-30",
+      "sha256": "768e7306e6e05f37484b55571f72fd3c80947c5b52beff5ac120147e74fb41ba",
+      "exit": 0
+    },
+    {
+      "id": "rectangle",
+      "sha256": "e73b307828646413a4ff1f1691099a605ab0bc4e2693e5b3eb9d53e9766b2a40",
+      "exit": 0
+    },
+    {
+      "id": "round-240",
+      "sha256": "d6091accc1caf79ed4200284e2ebc7931ae53e21d09f80e92b9ac9d0b5555801",
+      "exit": 0
+    },
+    {
+      "id": "round-400",
+      "sha256": "5f03f8576ec132e8fe2419284189a0d997d8bd428a262a61a4b01c30f2d3b1d2",
+      "exit": 0
+    },
+    {
+      "id": "rounded-rectangle",
+      "sha256": "52ff38b899f91e3c6a435b2ba8c82b6a920eb344e71bc13035f60e043e238406",
+      "exit": 0
+    },
+    {
+      "id": "rounded-square",
+      "sha256": "1138043fc597e37775dd9acce6e07357d2c1edc320f01aa6f581b69081436377",
+      "exit": 0
+    },
+    {
+      "id": "square-240",
+      "sha256": "ca6a40d35db0f45f4254885d281e152c1c0bc421292119380806ee36d42bede3",
+      "exit": 0
+    },
+    {
+      "id": "square-320",
+      "sha256": "98413e2e99ed0bd5e8926ef9a25b855922e98aaa5aeaef7018844e81c9679ca3",
+      "exit": 0
+    }
+  ],
+  "minimum_measured_done_target": [
+    72,
+    40
+  ],
+  "minimum_measured_done_caption": [
+    48,
+    18
+  ]
+}

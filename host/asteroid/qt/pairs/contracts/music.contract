@@ -1,0 +1,17 @@
+// Original functional reference case; no upstream app source, icons or artwork copied.
+component App:
+  state playing = false
+  state track = 1
+  action toggle:
+    playing = !playing
+  action next:
+    track = track == 3 ? 1 : track + 1
+  view:
+    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)" background-color="#141a23":
+      column width="100%" gap=4:
+        text `Track ${track}` testId="track" color="#ffffff" font-size=14
+        button  press=toggle testId="toggle" width="100%" height=36 background-color="#274052":
+          text (playing ? "Pause" : "Play") color="#ffffff"
+        button  press=next testId="next" width="100%" height=36 background-color="#274052":
+          text "Next" color="#ffffff"
+

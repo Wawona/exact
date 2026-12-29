@@ -1,0 +1,90 @@
+native screen QSize(320, 300) QSize(320, 300) DPR 1 DPI 96
+toolkit DeviceSpecs true 20 0.1 host layout shape "flat-tire:20"
+qml: native reference shape true 20
+native caption fits "00" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "0" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native target "Start" QPointF(160,160) rect QRectF(47,47 226x226)
+native pair result "Applied"
+native caption fits "00" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "0" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 115.491
+native caption fits "00" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "1" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 215.773
+native caption fits "00" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "2" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 315.368
+native caption fits "00" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "3" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 415.516
+native caption fits "00" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "4" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 515.515
+native caption fits "00" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "5" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 611.692
+native caption fits "00" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "6" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 715.588
+native caption fits "00" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "7" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 815.741
+native caption fits "00" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "8" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 915.811
+native caption fits "00" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "9" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 1014.92
+native caption fits "01" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "0" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 1115.1
+native caption fits "01" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "1" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 1215.88
+native caption fits "01" QRectF(80,106 97x108) content 95.4063 88
+native caption fits "s" QRectF(177,106 27x48) content 20.3125 46
+native caption fits "2" QRectF(204,140 36x62) content 31.7969 59
+native page indicator 0 / 2 QRectF(153,290 15x6)
+native safe projected key rects 1 accessible button names 1
+native target "Stop" QPointF(160,160) rect QRectF(47,47 226x226)
+native pair result "Applied"
+"authored native icon exceeds its shared control"

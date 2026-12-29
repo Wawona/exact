@@ -1,0 +1,116 @@
+{
+  "schema": 1,
+  "checked_at_utc": "2026-12-25T05:36:00Z",
+  "framework_base": "0be9b7aa70e4313a5b7e77402a4897b6b3cb431f",
+  "previous_pr_head": "14e13472bd77a8af7192d4f85746f9019c63dc4c",
+  "runtime_checks": [
+    {
+      "command": "cargo +stable test --locked -p exact-linux --lib --features native-actions",
+      "status": "pass",
+      "passed": 22,
+      "ignored": 1,
+      "scope": "includes 3 new native action model tests; ignored full catalog run executed separately"
+    },
+    {
+      "command": "cargo +stable test --locked -p exact-asteroid --lib",
+      "status": "pass",
+      "passed": 5,
+      "scope": "geometry and shared model host compilation"
+    },
+    {
+      "command": "qmlformat 6.10.0 <four native QML source files>",
+      "status": "pass",
+      "passed": 4,
+      "scope": "grammar only"
+    },
+    {
+      "command": "EXACT_WATCH_DEMO_OUTPUT=<fresh-dir> cargo +stable test --locked -p exact-linux --lib --features native-actions native_watch_demo_catalog -- --ignored --nocapture",
+      "status": "pass",
+      "scope": "complete inventory and actual shared headless reference frames, not native support"
+    }
+  ],
+  "catalog": {
+    "app_roots": 40,
+    "contract_sources": 147,
+    "complete": true,
+    "compile_pass": 117,
+    "terminal_compile_pass": 4,
+    "generic_compile_refusals": 26,
+    "boot_failures": 7,
+    "headless_cpu_frames": 87,
+    "uniform_cpu_frames": 3,
+    "native_screenshots": 0,
+    "native_verified": 0
+  },
+  "capture_archive": {
+    "file": "cpu-reference-captures.zip",
+    "bytes": 118965,
+    "sha256": "e5be4980f536abd577ada2fcf4e6d243fef28421f7d47bfaaf1be9a50f76f23f",
+    "scope": "real CPU reference only; no native visual or interaction pass"
+  },
+  "native_desktop_sdk": {
+    "cmake": "3.31.6 installed",
+    "ninja": "1.11.1.4 installed",
+    "aqtinstall": "3.3.0 installed",
+    "ecm": {
+      "version": "6.10.0",
+      "source": "https://github.com/KDE/extra-cmake-modules/tree/7dd28cc56c339c3f8fb356f7c53c0e8f61433d81",
+      "build_install": "pass"
+    },
+    "icons": {
+      "source": "https://github.com/AsteroidOS/asteroid-icons-ion/tree/7941cd491296b79941cbdad0d4b72bd34810c5dc",
+      "cloned": true,
+      "installed": false
+    },
+    "qt_version": "6.10.0",
+    "arch": "linux_gcc_64",
+    "official_metadata": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/Updates.xml",
+    "metadata_sha256": "0aea49a4f050c304ff7849167c1b5e52fdc646e161bc449424e166c5d4777d4d",
+    "package_version": "6.10.0-0-202510021201",
+    "aqt_install_status": "blocked",
+    "aqt_exit_code": 254,
+    "aqt_blocker": "Python multiprocessing Manager AF_UNIX socket denied by cloud; no permission bypass",
+    "serial_archive_attempts": [
+      {
+        "archive": "qt5compat-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "url": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qt5compat.linux_gcc_64/6.10.0-0-202510021201qt5compat-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "status": "archive-download-failed",
+        "exit": 28,
+        "received_bytes": 0,
+        "error": "curl: (28) Connection timed out after 8002 milliseconds\ncurl: (28) Connection timed out after 8002 milliseconds\n",
+        "official_sha256": "66f37466f1d2adc1a88a3d940d00c100d09890803078a855b77618cfcc1be06d"
+      },
+      {
+        "archive": "qtshadertools-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "url": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qtshadertools.linux_gcc_64/6.10.0-0-202510021201qtshadertools-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "status": "archive-download-failed",
+        "exit": 28,
+        "received_bytes": 0,
+        "error": "curl: (28) Connection timed out after 8002 milliseconds\ncurl: (28) Connection timed out after 8003 milliseconds\n",
+        "official_sha256": "562d9d92e9d8c56c78507e9869b1c870d8a99b228c7c0f7c5223db5950dacbd9"
+      },
+      {
+        "archive": "qtvirtualkeyboard-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "url": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qtvirtualkeyboard.linux_gcc_64/6.10.0-0-202510021201qtvirtualkeyboard-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "status": "archive-download-failed",
+        "exit": 28,
+        "received_bytes": 0,
+        "error": "curl: (28) Connection timed out after 8002 milliseconds\ncurl: (28) Connection timed out after 8002 milliseconds\n",
+        "official_sha256": "cd7612863dfd2cea65b3bec7902dd2374a00d44f782bc117029bc74aca09454a"
+      },
+      {
+        "archive": "qtbase-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "url": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtbase-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "status": "archive-download-failed",
+        "exit": 28,
+        "received_bytes": 0,
+        "error": "curl: (28) Connection timed out after 8002 milliseconds\ncurl: (28) Connection timed out after 8002 milliseconds\n",
+        "official_sha256": "590cd53446e2689e863761a6e63863bf7cfba5d42573009bce893da0ca9bae30"
+      }
+    ],
+    "remaining_archives": "not completed in bounded retrieval; no complete SDK installed",
+    "genuine_qml_toolkit_build": "not_run_missing_complete_qt_development_sdk",
+    "native_lab_launch": "not_run",
+    "native_screenshots": []
+  }
+}

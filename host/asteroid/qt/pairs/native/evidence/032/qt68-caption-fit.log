@@ -1,0 +1,4 @@
+qt.tools.qmlscene.deprecated: Warning: qmlscene is deprecated and will be removed in a future version of Qt. Please use qml instead.
+qml: height 16 horizontal 10.328125 21 false both 7.890625 16 false
+qml: height 18 horizontal 10.328125 21 false both 9.109375 18 false
+qml: height 40 horizontal 10.328125 21 false both 10.328125 21 false

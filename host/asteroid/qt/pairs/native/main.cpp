@@ -1,0 +1,739 @@
+#include <QAbstractListModel>
+#include <QElapsedTimer>
+#include <QGuiApplication>
+#include <QQuickView>
+#include <QQuickItem>
+#include <QScreen>
+#include <QTest>
+#include <QQmlContext>
+#include <QQmlComponent>
+#include <QAccessible>
+#include <QPointingDevice>
+#include <QtMath>
+#include <memory>
+#include <functional>
+#include <QProcess>
+#include <QImage>
+#include <QColor>
+#include <QHash>
+#include <QTimer>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <QVariantList>
+#include <QDebug>
+
+// Internal reference transport, not the production Exact ABI. QML controls
+// are real; application state and action validation live in the Rust driver.
+// Keep mounted native controls alive across timer/readout refreshes when
+// shared node identities and kinds are unchanged. A real structural change
+// resets the model; value changes do not destroy an in-progress contact.
+class NativeRowModel final : public QAbstractListModel {
+public:
+    enum { RowData = Qt::UserRole+1 };
+    int rowCount(const QModelIndex &parent={}) const override { return parent.isValid()?0:entries.size(); }
+    QVariant data(const QModelIndex &index,int role) const override {
+        if(!index.isValid()||index.row()<0||index.row()>=entries.size()||role!=RowData)return {};
+        return entries.at(index.row());
+    }
+    QHash<int,QByteArray> roleNames() const override { return {{RowData,"rowData"}}; }
+    void replace(const QVariantList &next) {
+        bool same=entries.size()==next.size();
+        for(int i=0;same && i<entries.size();++i){
+            const auto a=entries.at(i).toMap(), b=next.at(i).toMap();
+            same=a.value("node")==b.value("node") && a.value("generation")==b.value("generation") && a.value("kind")==b.value("kind") && a.value("package")==b.value("package") && a.value("tag")==b.value("tag");
+        }
+        if(!same){beginResetModel();entries=next;endResetModel();return;}
+        for(int i=0;i<entries.size();++i)if(entries.at(i)!=next.at(i)){
+            entries[i]=next.at(i);
+            emit dataChanged(index(i),index(i),{RowData});
+        }
+    }
+private:
+    QVariantList entries;
+};
+
+class PairBridge : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QString token READ token NOTIFY changed)
+    Q_PROPERTY(QVariantList rows READ rows NOTIFY changed)
+    Q_PROPERTY(QVariantList backgrounds READ backgrounds NOTIFY changed)
+    Q_PROPERTY(QAbstractItemModel* rowModel READ rowModel CONSTANT)
+    Q_PROPERTY(QAbstractItemModel* scrollModel READ scrollModel CONSTANT)
+    Q_PROPERTY(QVariantMap scrollPort READ scrollPort NOTIFY changed)
+    Q_PROPERTY(QVariantList pageIndicators READ pageIndicators NOTIFY changed)
+    Q_PROPERTY(QVariantMap gesture READ gesture NOTIFY changed)
+    Q_PROPERTY(bool grid READ grid NOTIFY changed)
+public:
+    QProcess process;
+    QTimer wakeTimer;
+    PairBridge() {
+        wakeTimer.setSingleShot(true);
+        QObject::connect(&wakeTimer,&QTimer::timeout,this,[this]{
+            if(presentationAcknowledged() && !contactHeld && !scrollHeld && queuedAction.isEmpty()) {
+                wakeInFlight=true;
+                send({{"type","wake"},{"token",currentToken}});
+            }
+        });
+    }
+    bool presentationAcknowledged() const { return ready() && !wakeInFlight && !actionInFlight && acknowledgedSerial==sceneSerial; }
+    QString token() const { return currentToken; }
+    QString documentTitle() const { return currentTitle; }
+    QVariantList rows() const { return currentRows; }
+    QVariantList backgrounds() const { return currentBackgrounds; }
+    QAbstractItemModel* rowModel() { return &rowsStable; }
+    QAbstractItemModel* scrollModel() { return &scrollRowsStable; }
+    QVariantMap scrollPort() const { return currentScroll; }
+    QVariantList pageIndicators() const {return currentPageIndicators;}
+    QVariantMap gesture() const { return currentGesture; }
+    Q_INVOKABLE void contactBegin() { contactHeld=true; wakeTimer.stop(); }
+    Q_INVOKABLE void contactEnd() {
+        contactHeld=false;
+        if(wakeAfter>=0 && presentationAcknowledged() && queuedAction.isEmpty() && swipeToken.isEmpty() && !scrollHeld)
+            wakeTimer.start(qMax(1,wakeAfter));
+    }
+    Q_INVOKABLE void scrollMotionBegin(){scrollHeld=true;wakeTimer.stop();}
+    Q_INVOKABLE void scrollMotionEnd(){
+        scrollHeld=false;
+        if(!contactHeld && wakeAfter>=0 && presentationAcknowledged() && queuedAction.isEmpty() && swipeToken.isEmpty())
+            wakeTimer.start(qMax(1,wakeAfter));
+    }
+    Q_INVOKABLE void beginSwipe(const QString &token,double node,double generation,double x,double y){
+        if(!presentationAcknowledged()||token!=currentToken)return;
+        contactHeld=true;
+        wakeTimer.stop();
+        swipeToken=token;swipeNode=node;swipeGeneration=generation;swipeSamples={};
+        swipeClock.start(); sampleSwipe(x,y);
+    }
+    Q_INVOKABLE void sampleSwipe(double x,double y){
+        if(swipeToken.isEmpty()||swipeSamples.size()>=127)return;
+        swipeSamples.append(QJsonObject{{"x",x},{"y",y},{"ms",double(swipeClock.nsecsElapsed())/1000000.}});
+    }
+    Q_INVOKABLE void endSwipe(double x,double y){
+        if(swipeToken.isEmpty())return;
+        swipeSamples.append(QJsonObject{{"x",x},{"y",y},{"ms",double(swipeClock.nsecsElapsed())/1000000.}});
+        if(swipeSamples.size()<3){cancelSwipe();return;}
+        const auto token=swipeToken; swipeToken.clear();contactHeld=false;
+        actionInFlight=true;
+        send({{"type","swipe"},{"token",token},{"node",swipeNode},{"generation",swipeGeneration},{"points",swipeSamples}});
+    }
+    Q_INVOKABLE void cancelSwipe(){
+        swipeToken.clear();swipeSamples={};contactEnd();
+    }
+    bool grid() const { return currentGrid; }
+    bool ready() const { return !currentToken.isEmpty(); }
+    void send(const QJsonObject &v) {
+        process.write(QJsonDocument(v).toJson(QJsonDocument::Compact) + "\n");
+    }
+    QVariantMap actionIdentity(double node,double generation) const {
+        for(const auto &entry:currentRows){
+            const auto row=entry.toMap();
+            if(row.value("node").toDouble()==node && row.value("generation").toDouble()==generation
+                && row.value("enabled").toBool() && row.value("kind").toString()!="text")
+                return {{"node",row.value("node")},{"generation",row.value("generation")},
+                    {"kind",row.value("kind")},{"label",row.value("label")},{"rect",row.value("rect")}};
+        }
+        return {};
+    }
+    QVariantMap scrollIdentity(double node,double generation) const {
+        if(currentScroll.value("node").toDouble()!=node || currentScroll.value("generation").toDouble()!=generation)return {};
+        return {{"node",currentScroll.value("node")},{"generation",currentScroll.value("generation")},
+            {"rect",currentScroll.value("rect")},{"content_height",currentScroll.value("content_height")}};
+    }
+    Q_INVOKABLE void settleScroll(const QString &token,double node,double generation,double offset){
+        wakeTimer.stop();
+        if(token!=currentToken || !queuedAction.isEmpty()){
+            qCritical()<<"native scroll admission refused";QCoreApplication::exit(27);return;
+        }
+        queuedIdentity=scrollIdentity(node,generation);
+        if(queuedIdentity.isEmpty()){qCritical()<<"native scroll port vanished";QCoreApplication::exit(27);return;}
+        queuedAction={{"type","scroll"},{"node",node},{"generation",generation},{"offset",offset}};
+        flushAction();
+    }
+    void submitAction(const QString &token,double node,double generation,QJsonObject request){
+        wakeTimer.stop();
+        if(token!=currentToken || !queuedAction.isEmpty()){
+            qCritical()<<"native action admission refused before transfer";QCoreApplication::exit(25);return;
+        }
+        queuedIdentity=actionIdentity(node,generation);
+        if(queuedIdentity.isEmpty()){qCritical()<<"native semantic action vanished";QCoreApplication::exit(25);return;}
+        queuedAction=request;
+        flushAction();
+    }
+    void flushAction(){
+        if(queuedAction.isEmpty()||!presentationAcknowledged())return;
+        auto request=queuedAction;
+        queuedAction={};
+        // A timer may have revised the caption since a physical contact began.
+        // Never retarget: require the exact same enabled native action identity,
+        // generation, role, accessible name and measured geometry.
+        const auto actual=request.value("type")=="scroll"
+            ? scrollIdentity(request.value("node").toDouble(),request.value("generation").toDouble())
+            : actionIdentity(request.value("node").toDouble(),request.value("generation").toDouble());
+        if(queuedIdentity!=actual){
+            qCritical()<<"native semantic action changed before acknowledgment";QCoreApplication::exit(25);return;
+        }
+        request["token"]=currentToken;
+        actionInFlight=true;
+        send(request);
+    }
+    Q_INVOKABLE void press(const QString &token, double node, double generation) {
+        submitAction(token,node,generation,{{"type","press"},{"node",node},{"generation",generation}});
+    }
+    Q_INVOKABLE void toggle(const QString &token, double node, double generation, bool checked) {
+        submitAction(token,node,generation,{{"type","toggle"},{"node",node},{"generation",generation},{"checked",checked}});
+    }
+    Q_INVOKABLE void nativeViewEvent(const QString &token,double node,double generation,const QString &event,const QVariantList &args) {
+        if(!presentationAcknowledged() || token!=currentToken) return;
+        const auto identity=actionIdentity(node,generation);
+        if(identity.value("kind")!="native-view") return;
+        actionInFlight=true;
+        send({{"type","view"},{"token",token},{"node",node},{"generation",generation},
+              {"event",event},{"args",QJsonArray::fromVariantList(args)}});
+    }
+    void acknowledge(const QJsonArray &mounts={}) {
+        if (!ready() || sceneSerial == sentSerial) return;
+        sentSerial = sceneSerial;
+        send({{"type","ack"},{"token",currentToken},{"mounts",mounts}});
+    }
+    void receive() {
+        while (process.canReadLine()) {
+            const auto line=process.readLine();
+            const auto doc=QJsonDocument::fromJson(line);
+            const auto v=doc.object();
+            if(v.value("type")=="scene") {
+                wakeTimer.stop();
+                wakeInFlight=false;
+                actionInFlight=false;
+                currentToken=v.value("token").toString();
+                currentTitle=v.value("title").toString();
+                wakeAfter=v.value("wake_after_ms").isDouble()?v.value("wake_after_ms").toInt():-1;
+                currentRows=v.value("rows").toArray().toVariantList();
+                QVariantList fixed, scrolling;
+                for(const auto &item:currentRows){
+                    if(item.toMap().value("scrolling").toBool()) scrolling.append(item);
+                    else fixed.append(item);
+                }
+                rowsStable.replace(fixed);
+                scrollRowsStable.replace(scrolling);
+                currentScroll=v.value("scroll").toObject().toVariantMap();
+                currentPageIndicators=v.value("page_indicators").toArray().toVariantList();
+                const auto gestures=v.value("gestures").toArray();
+                currentGesture=gestures.size()==1?gestures.at(0).toObject().toVariantMap():QVariantMap{};
+                currentBackgrounds=v.value("backgrounds").toArray().toVariantList();
+                currentGrid=v.value("grid").toBool();
+                ++sceneSerial;
+                emit changed();
+            } else if(v.value("type")=="error") {
+                qCritical() << v.value("message").toString(); QCoreApplication::exit(5);
+            } else if(v.value("type")=="acked") {
+                acknowledgedSerial=sceneSerial;
+                const bool actionQueued=!queuedAction.isEmpty();
+                flushAction();
+                if(!actionQueued && wakeAfter>=0 && swipeToken.isEmpty() && !contactHeld && !scrollHeld) wakeTimer.start(qMax(1,wakeAfter));
+                emit acknowledged(v.value("token").toString());
+            } else if(v.value("type")=="scroll_result") {
+                const auto status=v.value("status").toString();
+                qInfo()<<"native shared scroll result"<<status<<"offset"<<v.value("offset").toDouble();
+                if(status!="Applied" && status!="NoChange")QCoreApplication::exit(27);
+            } else if(v.value("type")=="gesture_result") {
+                const auto status=v.value("status").toString();
+                qInfo()<<"native shared swipe result"<<status;
+                if(status!="Applied" && status!="NoChange")QCoreApplication::exit(24);
+            } else if(v.value("type")=="clock") {
+                qInfo()<<"native shared clock wake"<<v.value("monotonic_ms").toDouble();
+            } else if(v.value("type")=="result") {
+                const auto status=v.value("status").toString();
+                qInfo() << "native pair result" << status;
+                if (status!="Applied") QCoreApplication::exit(13);
+            }
+        }
+    }
+signals:
+    void changed();
+    void acknowledged(const QString &token);
+private:
+    QString currentToken, currentTitle;
+    quint64 sceneSerial=0, sentSerial=0, acknowledgedSerial=0;
+    int wakeAfter=-1;
+    bool wakeInFlight=false, actionInFlight=false, contactHeld=false, scrollHeld=false;
+    QJsonObject queuedAction;
+    QVariantMap queuedIdentity;
+    NativeRowModel rowsStable,scrollRowsStable;
+    QVariantMap currentGesture,currentScroll;
+    QVariantList currentPageIndicators;
+    QElapsedTimer swipeClock;
+    QString swipeToken;
+    double swipeNode=0,swipeGeneration=0;
+    QJsonArray swipeSamples;
+    QVariantList currentRows, currentBackgrounds;
+    bool currentGrid=false;
+};
+static QQuickItem *findVisualItem(QQuickItem *root,const QString &name) {
+    if(!root || !root->isVisible()) return nullptr;
+    if(root->objectName()==name) return root;
+    for(auto *child:root->childItems()){
+        if(auto *found=findVisualItem(child,name))return found;
+    }
+    return nullptr;
+}
+// Inspect the independently fetched upstream calculator's actual key objects;
+// no upstream code or state is embedded in this runner.
+static QQuickItem *findOriginalKey(QQuickItem *root,const QString &operation) {
+    if (!root || !root->isVisible()) return nullptr;
+    if (root->property("operation").toString()==operation) return root;
+    for (auto *child:root->childItems())
+        if (auto *found=findOriginalKey(child,operation)) return found;
+    return nullptr;
+}
+int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQmlEngine*)> &appFactories){
+    // This reference process serializes QML updates and software frame swaps
+    // on the GUI thread, so its presented revision cannot race a newer scene.
+    qputenv("QSG_RENDER_LOOP","basic");
+    QGuiApplication app(argc,argv);
+    const auto args=app.arguments();
+    PairBridge bridge;
+    QQuickView view;
+    view.setColor(Qt::black);
+    view.setResizeMode(QQuickView::SizeRootObjectToView);
+    const QString sizeSpec=qEnvironmentVariable("EXACT_WATCH_REFERENCE_SIZE", "240x240");
+    const QString shapeSpec=qEnvironmentVariable("EXACT_WATCH_REFERENCE_SHAPE", "square");
+    const auto dimensions=sizeSpec.split('x');
+    bool widthOk=false,heightOk=false;
+    const QSize expectedScreen(dimensions.value(0).toInt(&widthOk), dimensions.value(1).toInt(&heightOk));
+    if(dimensions.size()!=2 || !widthOk || !heightOk || expectedScreen.width()<=0 || expectedScreen.height()<=0) return 12;
+    view.resize(expectedScreen);
+    auto *screen=QGuiApplication::primaryScreen();
+    if(!screen){qCritical()<<"native desktop screen unavailable";return 11;}
+    qInfo()<<"native screen"<<screen->size()<<screen->availableSize()<<"DPR"<<screen->devicePixelRatio()<<"DPI"<<screen->logicalDotsPerInch();
+    if(screen->availableSize()!=expectedScreen || screen->devicePixelRatio()!=1.0){qCritical()<<"reference screen does not match requested physical pixel dimensions/DPR"<<expectedScreen;return 12;}
+    // Query the real qml-asteroid singleton from the same QML engine, not a
+    // replacement or fabricated property. The hosted lab installs the pinned
+    // machine configuration only in its ephemeral runner.
+    QQmlComponent profile(view.engine());
+    profile.setData("import QtQml\nimport org.asteroid.utils\nQtObject { property bool roundDisplay: DeviceSpecs.hasRoundScreen; property int flatTire: DeviceSpecs.flatTireHeight; property real borderGestureWidth: DeviceSpecs.borderGestureWidth }", QUrl());
+    std::unique_ptr<QObject> facts(profile.create());
+    if(!facts){qCritical()<<profile.errors();return 16;}
+    const bool expectedRound=shapeSpec=="round" || shapeSpec.startsWith("flat-tire:");
+    const int expectedFlat=shapeSpec.startsWith("flat-tire:")?shapeSpec.section(':',1,1).toInt():0;
+    if(facts->property("roundDisplay").toBool()!=expectedRound || facts->property("flatTire").toInt()!=expectedFlat){
+        qCritical()<<"native toolkit device profile disagrees with the requested layout"<<shapeSpec;return 16;
+    }
+    qInfo()<<"toolkit DeviceSpecs"<<facts->property("roundDisplay").toBool()<<facts->property("flatTire").toInt()<<facts->property("borderGestureWidth").toDouble()<<"host layout shape"<<shapeSpec;
+    // Rounded corners are a separate explicit host capability; DeviceSpecs
+    // does not report their radius. The native raw frame remains unmasked.
+    QString output, expected;
+    QStringList actions;
+    int nextAction=0, scrollBottomAttempts=0;
+    bool original=false, originalCalculator=false, captureScheduled=false, originalActionPending=false;
+    bool grid=false;
+    const bool reservationLab=qEnvironmentVariableIntValue("EXACT_WATCH_LAB_GESTURES")==1;
+    bool reservationVerified=false;
+    const int boundary=qRound(expectedScreen.width()*facts->property("borderGestureWidth").toDouble());
+    if(args.size()==4 && args[1]=="--original"){
+        original=true;output=args[3];
+        view.setSource(QUrl::fromLocalFile(args[2]));
+    } else if(args.size()>=5 && args[1]=="--original-calculator"){
+        original=true;originalCalculator=true;output=args[3];expected=args[4];
+        actions=args.mid(5);
+        view.setSource(QUrl::fromLocalFile(args[2]));
+    } else if((args.size()>=5 && args[1]=="--exact")
+              || (args.size()>=6 && (args[1]=="--exact-grid"||args[1]=="--exact-scroll"||args[1]=="--exact-adaptive"))) {
+        output=args[4];
+        grid=args[1]!="--exact";
+        if(grid) { expected=args[5];actions=args.mid(6); }
+        else actions=args.mid(5);
+        view.rootContext()->setContextProperty("pairBridge",&bridge);
+        const auto factories=appFactories?appFactories(view.engine()):QVariantMap{};
+        view.rootContext()->setContextProperty("pairAppNativeViewFactories",factories);
+        // An applied action can stage the same scene token (e.g. clearing zero).
+        // Request a real frame for each staged presentation, not each distinct token.
+        QObject::connect(&bridge,&PairBridge::changed,&view,[&view]{ view.update(); });
+        QObject::connect(&bridge.process,&QProcess::readyReadStandardOutput,&bridge,&PairBridge::receive);
+        QObject::connect(&bridge.process,&QProcess::readyReadStandardError,&app,[&bridge]{
+            qInfo().noquote()<<QString::fromUtf8(bridge.process.readAllStandardError());
+        });
+        QObject::connect(&bridge.process,&QProcess::errorOccurred,&app,[&app]{app.exit(6);});
+        QObject::connect(&bridge.process,&QProcess::finished,&app,[&app](int code){ if(code) app.exit(7);});
+        bridge.process.setProcessChannelMode(QProcess::SeparateChannels);
+        view.setSource(QUrl(QStringLiteral("qrc:/pairs/native/ExactNativePair.qml")));
+        if(view.status()!=QQuickView::Ready||!view.rootObject())return 2;
+        const QColor stockForeground=view.rootObject()->property("stockForeground").value<QColor>();
+        if(!stockForeground.isValid()||stockForeground.alpha()!=255){
+            qCritical()<<"native toolkit appearance unavailable";return 22;
+        }
+        const bool darkAppearance=stockForeground.lightnessF()>0.5;
+        auto processEnv=QProcessEnvironment::systemEnvironment();
+        processEnv.insert("EXACT_WATCH_NATIVE_APPEARANCE",darkAppearance?"dark":"light");
+        qInfo()<<"native stock toolkit foreground"<<stockForeground.name()<<"shared appearance"<<(darkAppearance?"dark":"light");
+        if(reservationLab){
+            if(!grid || boundary<=0){qCritical()<<"invalid gesture reference profile";return 21;}
+            processEnv.insert("EXACT_WATCH_LAB_GESTURE_BOUNDARY",QString::number(boundary));
+        }
+        bridge.process.setProcessEnvironment(processEnv);
+        QStringList driverArgs{args[3],sizeSpec,shapeSpec};
+        if(grid) driverArgs.append(args[1]=="--exact-scroll"?"scroll":(args[1]=="--exact-adaptive"?"adaptive":"grid"));
+        bridge.process.start(args[2],driverArgs);
+    } else return 1;
+    if(view.status()!=QQuickView::Ready) return 2;
+    if(reservationLab && !view.rootObject()->setProperty("reserveGestures",true)){
+        qCritical()<<"could not enable native gesture reservation";return 21;
+    }
+    const auto capture=[&]{
+        if (!expected.isEmpty()) {
+            bool match=false;
+            if(originalCalculator)
+                match=view.rootObject()->property("displayText").toString()==expected;
+            else
+                for(const auto &item:bridge.rows()){
+                    const auto row=item.toMap();
+                    if((row.value("kind").toString()=="text" && row.value("label").toString()==expected)
+                        || (grid && row.value("wide").toBool() && row.value("caption").toString()==expected)) match=true;
+                }
+            if(!match){qCritical()<<"native result mismatch, expected"<<expected;app.exit(14);return;}
+            qInfo()<<"verified result"<<expected;
+        }
+        if(!original) qInfo()<<"native shared capture rows"<<QJsonDocument(QJsonArray::fromVariantList(bridge.rows())).toJson(QJsonDocument::Compact);
+        if(view.rootObject()) qInfo()<<"capture root geometry"<<view.rootObject()->width()<<view.rootObject()->height()<<"children"<<view.rootObject()->childItems().size();
+        const QImage image=view.grabWindow();
+        if(image.size()!=expectedScreen){qCritical()<<"unexpected captured physical size"<<image.size();app.exit(18);return;}
+        bool distinct=false;
+        if(!image.isNull()){
+            const QRgb first=image.pixel(0,0);
+            for(int y=0;y<image.height()&&!distinct;++y) for(int x=0;x<image.width();++x) if(image.pixel(x,y)!=first){distinct=true;break;}
+        }
+        if(!distinct){qCritical()<<"uniform native frame refused";app.exit(10);return;}
+        if(!original && grid){
+            const auto luminance=[](QColor color){
+                const auto channel=[](double c){return c<=0.04045?c/12.92:qPow((c+0.055)/1.055,2.4);};
+                return 0.2126*channel(color.redF())+0.7152*channel(color.greenF())+0.0722*channel(color.blueF());
+            };
+            const auto distance=[](QColor a,QColor b){
+                return qAbs(a.red()-b.red())+qAbs(a.green()-b.green())+qAbs(a.blue()-b.blue());
+            };
+            const auto probe=[&](QQuickItem *label,const QVariantMap &row){
+                if(!label||!label->isVisible())return;
+                const auto foreground=label->property("color").value<QColor>();
+                if(!foreground.isValid())return;
+                const auto area=label->mapRectToScene(QRectF(0,0,label->width(),label->height())).toAlignedRect();
+                QRect visible=image.rect();
+                if(row.value("scrolling").toBool()){
+                    const auto port=bridge.scrollPort().value("rect").toList();
+                    if(port.size()!=4)return;
+                    visible=visible.intersected(QRect(port[0].toInt(),port[1].toInt(),port[2].toInt(),port[3].toInt()));
+                }
+                if(area.isEmpty()||!visible.contains(area))return; // only fully exposed text
+                QHash<QRgb,int> histogram;
+                for(int y=area.top();y<=area.bottom();++y)for(int x=area.left();x<=area.right();++x)
+                    ++histogram[image.pixel(x,y)];
+                QColor dominant=foreground;
+                int largest=0;
+                for(auto it=histogram.cbegin();it!=histogram.cend();++it){
+                    if(it.value()>largest){largest=it.value();dominant=QColor::fromRgb(it.key());}
+                }
+                // Account for a semantic label's alpha instead of comparing
+                // uncomposited QColor channels to the bitmap.
+                const double alpha=foreground.alphaF()*label->opacity();
+                const auto mix=[&](double f,double b){return alpha*f+(1.-alpha)*b;};
+                const QColor effective=QColor::fromRgbF(mix(foreground.redF(),dominant.redF()),
+                    mix(foreground.greenF(),dominant.greenF()),mix(foreground.blueF(),dominant.blueF()));
+                int inkPixels=0;
+                for(auto it=histogram.cbegin();it!=histogram.cend();++it){
+                    const QColor pixel=QColor::fromRgb(it.key());
+                    if(distance(pixel,effective)<=48&&distance(pixel,dominant)>32)inkPixels+=it.value();
+                }
+                const double a=luminance(effective),b=luminance(dominant);
+                const double ratio=(qMax(a,b)+0.05)/(qMin(a,b)+0.05);
+                const auto record=QJsonObject{{"owner",row.value("node").toInt()},
+                    {"kind",row.value("kind").toString()},{"text",label->property("text").toString()},
+                    {"foreground",foreground.name(QColor::HexArgb)},{"effective_foreground",effective.name()},{"background",dominant.name()},
+                    {"contrast",ratio},{"ink_pixels",inkPixels}};
+                qInfo().noquote()<<"native visible caption contrast"<<QString::fromUtf8(QJsonDocument(record).toJson(QJsonDocument::Compact));
+            };
+            for(const auto &candidate:bridge.rows()){
+                const auto row=candidate.toMap();
+                if(row.value("kind").toString()=="text"){
+                    probe(findVisualItem(view.rootObject(),QStringLiteral("native-text-")+row.value("node").toString()),row);
+                }else{
+                    for(const auto &entry:row.value("runs").toList()){
+                        const auto run=entry.toMap();
+                        probe(findVisualItem(view.rootObject(),QStringLiteral("native-caption-")+run.value("node").toString()),row);
+                    }
+                }
+            }
+        }
+        app.exit(image.save(output,"PNG")?0:3);
+    };
+    const auto click=[&](QQuickItem *item,const QString &label,bool keyboard=false,bool touch=false) {
+        if (!item || !item->isVisible() || item->width()<=0 || item->height()<=0){
+            qCritical()<<"missing native target"<<label;app.exit(9);return;
+        }
+        const QPointF local=item->mapToScene(QPointF(item->width()/2,item->height()/2));
+        if(local.x()<0 || local.y()<0 || local.x()>=view.width() || local.y()>=view.height()){
+            qCritical()<<"native target outside viewport"<<label<<local;app.exit(15);return;
+        }
+        qInfo()<<"native target"<<label<<local<<"rect"<<item->mapRectToScene(QRectF(0,0,item->width(),item->height()));
+        if(keyboard){
+            item->forceActiveFocus(Qt::TabFocusReason);
+            if(!item->hasActiveFocus()){qCritical()<<"native keyboard focus refused"<<label;app.exit(19);return;}
+            QTest::keyClick(&view,Qt::Key_Return);qInfo()<<"native keyboard action"<<label;
+        } else if(touch){
+            static auto *device=QTest::createTouchDevice(QInputDevice::DeviceType::TouchScreen);
+            QTest::touchEvent(&view,device).press(0,local.toPoint(),&view);
+            QTest::touchEvent(&view,device).release(0,local.toPoint(),&view);
+            qInfo()<<"native synthetic touch action"<<label;
+        } else QTest::mouseClick(&view,Qt::LeftButton,Qt::NoModifier,local.toPoint(),20);
+    };
+    const auto scheduleCapture=[&]{
+        if(captureScheduled)return;
+        captureScheduled=true;
+        QTimer::singleShot(100,&app,capture);
+    };
+    QObject::connect(&view,&QQuickView::frameSwapped,&app,[&]{
+        if(!original){
+            QJsonArray mounts;
+            for(const auto &entry:bridge.rows()){
+                const auto row=entry.toMap();
+                if(row.value("kind").toString()!="native-view")continue;
+                auto *mount=findVisualItem(view.rootObject(),QStringLiteral("native-view-")+row.value("node").toString());
+                if(!mount || !mount->property("providerReady").toBool()){
+                    qCritical()<<"registered native child did not mount";app.exit(29);return;
+                }
+                const auto r=row.value("rect").toList();
+                const auto measured=mount->mapRectToScene(QRectF(0,0,mount->width(),mount->height()));
+                if(r.size()!=4 || qAbs(measured.x()-r[0].toDouble())>0.1 || qAbs(measured.y()-r[1].toDouble())>0.1
+                    || qAbs(measured.width()-r[2].toDouble())>0.1 || qAbs(measured.height()-r[3].toDouble())>0.1){
+                    qCritical()<<"native child geometry mismatch"<<measured<<r;app.exit(29);return;
+                }
+                mounts.append(QJsonObject{{"node",row.value("node").toInt()},{"generation",row.value("generation").toInt()}});
+            }
+            bridge.acknowledge(mounts);return;
+        }
+        if(captureScheduled || originalActionPending)return;
+        if(nextAction<actions.size()){
+            originalActionPending=true;
+            const auto label=actions[nextAction++];
+            // The next input follows an actual frame from the previous input.
+            QTimer::singleShot(0,&app,[&,label]{
+                if (label == "Toggle sign") {
+                    const QPoint point(view.width()/2, view.height()/8);
+                    qInfo()<<"native pointer target"<<label<<point;
+                    QTest::mouseClick(&view,Qt::LeftButton,Qt::NoModifier,point,20);
+                } else {
+                    click(findOriginalKey(view.rootObject(),label),label);
+                }
+                originalActionPending=false;
+                view.update();
+            });
+        } else scheduleCapture();
+    });
+    bool waiting=false;
+    std::function<void()> driveExact;
+    driveExact=[&]{
+        if(waiting || captureScheduled || !bridge.presentationAcknowledged()) return;
+        if(nextAction<actions.size()){
+            auto label=actions[nextAction];
+            if(label.startsWith("wait:")){
+                bool ok=false;
+                const int ms=label.mid(5).toInt(&ok);
+                if(!ok || ms<0 || ms>5000){app.exit(23);return;}
+                ++nextAction;
+                waiting=true;
+                QTimer::singleShot(ms,&app,[&]{waiting=false;driveExact();});
+                return;
+            }
+            if(label=="scroll:bottom"||label=="scroll:top"){
+                const bool toBottom=label=="scroll:bottom";
+                const auto port=bridge.scrollPort(); const auto r=port.value("rect").toList();
+                if(r.size()!=4){qCritical()<<"no admitted native scroll port";app.exit(27);return;}
+                const double maximum=qMax(0.,port.value("content_height").toDouble()-r[3].toDouble());
+                const double offset=port.value("offset").toDouble();
+                if(toBottom ? offset>=maximum-1. : offset<=1.){
+                    ++nextAction;scrollBottomAttempts=0;
+                    qInfo()<<(toBottom?"native scroll reached bottom":"native scroll reached top")<<offset<<"maximum"<<maximum;
+                    QTimer::singleShot(0,&app,[&]{driveExact();});return;
+                }
+                if(++scrollBottomAttempts>5){qCritical()<<"native kinetic scroll failed to reach requested edge"<<offset<<maximum;app.exit(27);return;}
+                const QPoint a(r[0].toInt()+r[2].toInt()/2,r[1].toInt()+r[3].toInt()*(toBottom?0.86:0.16));
+                const QPoint b(a.x(),r[1].toInt()+r[3].toInt()*(toBottom?0.16:0.86));
+                QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,a,10);
+                for(int i=1;i<=6;++i) QTest::mouseMove(&view,a+(b-a)*i/6,12);
+                QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,b,10);
+                qInfo()<<"actual native scroll drag"<<a<<b;
+                return;
+            }
+            if(label=="swipe:left"||label=="swipe:right"){
+                ++nextAction;
+                const bool left=label=="swipe:left";
+                const QPoint a(view.width()*(left?0.77:0.23),view.height()/2);
+                const QPoint b(view.width()*(left?0.23:0.77),view.height()/2);
+                QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,a,20);
+                for(int i=1;i<=8;++i) QTest::mouseMove(&view,a+(b-a)*i/8,20);
+                QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,b,20);
+                qInfo()<<"native synthetic pointer swipe"<<label<<a<<b;
+                return;
+            }
+            const bool keyboard=label.startsWith("keyboard:");
+            const bool touch=label.startsWith("touch:");
+            if(keyboard) label=label.mid(9);
+            if(touch) label=label.mid(6);
+            const auto rows=bridge.rows();
+            QVariantMap chosen;
+            for(const auto &candidate: rows){
+                const auto row=candidate.toMap();
+                if(row.value("kind").toString()!="text" && row.value("label").toString()==label){chosen=row;break;}
+            }
+            if(chosen.isEmpty() && (label=="." || label=="<" || label=="C")){
+                // Compact profile exposes the same shared semantic command on
+                // its Edit page; click the actually visible native navigator.
+                for(const auto &candidate:rows){const auto row=candidate.toMap();if(row.value("label").toString()=="Edit"){chosen=row;break;}}
+                if(chosen.isEmpty()){qCritical()<<"missing compact editor navigator"<<label;app.exit(8);return;}
+                const QString name=QStringLiteral("native-action-")+chosen.value("node").toString();
+                click(findVisualItem(view.rootObject(),name),"Edit");return;
+            }
+            if(chosen.isEmpty()){qCritical()<<"missing native semantic target"<<label;app.exit(8);return;}
+            ++nextAction;
+            const QString name=QStringLiteral("native-action-")+chosen.value("node").toString();
+            click(findVisualItem(view.rootObject(),name),label,keyboard,touch);
+            return;
+        }
+        scheduleCapture();
+    };
+    QObject::connect(&bridge,&PairBridge::acknowledged,&app,[&](const QString &token){
+        if(token!=bridge.token()) return;
+        if(view.title()!=bridge.documentTitle()){
+            view.setTitle(bridge.documentTitle());
+            qInfo()<<"native document title"<<view.title();
+        }
+        if(grid){
+            unsigned actions=0, accessible=0;
+            for(const auto &candidate:bridge.rows()){
+                const auto row=candidate.toMap();
+                if(row.value("kind").toString()=="text") continue;
+                if(row.value("kind").toString()=="native-view"){
+                    // Fixture-specific verification stays here, outside the
+                    // reusable native provider admission and acknowledgement.
+                    if(row.value("tag").toString()!="local-s5-watch-watch-status")continue;
+                    auto *child=findVisualItem(view.rootObject(),QStringLiteral("native-action-")+row.value("node").toString());
+                    auto *iface=child?QAccessible::queryAccessibleInterface(child):nullptr;
+                    if(!iface || iface->role()!=QAccessible::Button || iface->text(QAccessible::Name)!=row.value("label").toString()){
+                        qCritical()<<"native fixture accessibility mismatch";app.exit(29);return;
+                    }
+                    if(child->property("text").toString()!=row.value("props").toMap().value("status").toString()){
+                        qCritical()<<"native fixture property did not update from shared plan";app.exit(29);return;
+                    }
+                    qInfo()<<"actual mounted native child"<<row.value("tag").toString()<<row.value("props").toMap();
+                    continue;
+                }
+                const auto name=QStringLiteral("native-action-")+row.value("node").toString();
+                auto *item=findVisualItem(view.rootObject(),name);
+                const auto r=row.value("rect").toList();
+                if(!item || r.size()!=4){qCritical()<<"missing projected native key"<<name;app.exit(20);return;}
+                const auto native=item->mapRectToScene(QRectF(0,0,item->width(),item->height()));
+                double expectedX=r[0].toDouble(),expectedY=r[1].toDouble();
+                if(row.value("scrolling").toBool()){
+                    const auto port=bridge.scrollPort(); const auto pr=port.value("rect").toList();
+                    if(pr.size()!=4){app.exit(27);return;}
+                    expectedX+=pr[0].toDouble();
+                    expectedY+=pr[1].toDouble()-port.value("offset").toDouble();
+                }
+                if(qAbs(native.x()-expectedX)>0.1 || qAbs(native.y()-expectedY)>0.1 || qAbs(native.width()-r[2].toDouble())>0.1 || qAbs(native.height()-r[3].toDouble())>0.1 || native.width()<40 || native.height()<32){
+                    qCritical()<<"native key geometry differs from the safe shared scene"<<name<<native<<r;app.exit(20);return;
+                }
+                if(row.value("icon").isValid() && !row.value("icon").isNull()){
+                    auto *icon=findVisualItem(item,QStringLiteral("native-icon-")+row.value("node").toString());
+                    const auto ir=row.value("icon_rect").toList();
+                    if(!icon || ir.size()!=4 || qAbs(icon->x()-ir[0].toDouble())>0.1 || qAbs(icon->y()-ir[1].toDouble())>0.1
+                        || qAbs(icon->width()-ir[2].toDouble())>0.1 || qAbs(icon->height()-ir[3].toDouble())>0.1){qCritical()<<"native icon geometry mismatch";app.exit(26);return;}
+                    qInfo()<<"native icon fits"<<row.value("icon").toString()<<icon->mapRectToScene(QRectF(0,0,icon->width(),icon->height()));
+                }
+                // Actual native glyph dimensions, not merely shared metadata.
+                for(const auto &entry:row.value("runs").toList()){
+                    const auto run=entry.toMap();
+                    const auto captionName=QStringLiteral("native-caption-")+run.value("node").toString();
+                    auto *label=findVisualItem(item,captionName);
+                    const auto rr=run.value("rect").toList();
+                    if(!label || rr.size()!=4 || label->property("truncated").toBool()
+                        || label->property("contentWidth").toDouble()>label->width()+1
+                        || label->property("contentHeight").toDouble()>label->height()+1
+                        || qAbs(label->width()-rr[2].toDouble())>0.1
+                        || qAbs(label->height()-rr[3].toDouble())>0.1){
+                        qCritical()<<"native caption does not fit actual shared bounds"<<captionName
+                            <<"text"<<run.value("text").toString()<<"expected"<<rr
+                            <<"item present"<<(label!=nullptr);
+                        if(label) qCritical()<<"native caption actual"
+                            <<label->mapRectToScene(QRectF(0,0,label->width(),label->height()))
+                            <<"content"<<label->property("contentWidth")<<label->property("contentHeight")
+                            <<"truncated"<<label->property("truncated")<<"font"<<label->property("font");
+                        app.exit(26);return;
+                    }
+                    qInfo()<<"native caption fits"<<run.value("text").toString()
+                        <<label->mapRectToScene(QRectF(0,0,label->width(),label->height()))
+                        <<"content"<<label->property("contentWidth").toDouble()<<label->property("contentHeight").toDouble();
+                }
+                ++actions;
+                if(auto *iface=QAccessible::queryAccessibleInterface(item)){
+                    if(iface->role()==QAccessible::Button && iface->text(QAccessible::Name)==row.value("label").toString()) ++accessible;
+                }
+            }
+            for(const auto &entry:bridge.pageIndicators()){
+                const auto page=entry.toMap();const auto r=page.value("rect").toList();
+                auto *dots=findVisualItem(view.rootObject(),QStringLiteral("native-page-indicator-")+page.value("node").toString());
+                if(!dots || r.size()!=4 || dots->property("dotNumber").toInt()!=page.value("count").toInt()
+                    || dots->property("currentIndex").toInt()!=page.value("index").toInt()){
+                    qCritical()<<"actual native page indicator differs from shared state";app.exit(28);return;
+                }
+                const auto native=dots->mapRectToScene(QRectF(0,0,dots->width(),dots->height()));
+                if(qAbs(native.x()-r[0].toDouble())>0.1||qAbs(native.y()-r[1].toDouble())>0.1
+                    ||qAbs(native.width()-r[2].toDouble())>0.1||qAbs(native.height()-r[3].toDouble())>0.1){
+                    qCritical()<<"actual native page indicator bounds mismatch";app.exit(28);return;
+                }
+                qInfo()<<"native page indicator"<<dots->property("currentIndex").toInt()<<"/"<<dots->property("dotNumber").toInt()<<native;
+            }
+            qInfo()<<"native safe projected key rects"<<actions<<"accessible button names"<<accessible;
+            if(accessible!=actions){qCritical()<<"native accessible buttons missing or misnamed";app.exit(20);return;}
+        }
+        if(reservationLab && !reservationVerified){
+            const auto actual=view.rootObject()->property("nativeGestureBoundary").toInt();
+            qInfo()<<"realized native toolkit gesture boundary"<<actual<<"expected"<<boundary
+                   <<"root geometry"<<view.rootObject()->width()<<view.rootObject()->height();
+            if(actual!=boundary){qCritical()<<"actual toolkit reservation geometry mismatch";app.exit(21);return;}
+            const auto before=bridge.token();
+            for(const auto &candidate:bridge.rows()){
+                const auto row=candidate.toMap();
+                const auto r=row.value("rect").toList();
+                if(row.value("kind").toString()!="text" && (r.size()!=4 || r[0].toInt()<boundary || r[1].toInt()<boundary)){
+                    qCritical()<<"app touch overlaps explicitly reserved native gesture strip";app.exit(22);return;
+                }
+            }
+            const QPoint left(boundary/2, view.height()/2), top(view.width()/2,boundary/2);
+            auto drag=[&](QPoint from,QPoint to,const QString &expected,int count){
+                QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,from,10);
+                QTest::mouseMove(&view,to,10);
+                QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,to,10);
+                return view.rootObject()->property("lastGesture").toString()==expected
+                    && view.rootObject()->property("gestureReceipts").toInt()==count;
+            };
+            if(!drag(left,left+QPoint(boundary,0),"right",1) || !drag(top,top+QPoint(0,boundary),"down",2)
+                || bridge.token()!=before){
+                qCritical()<<"native gesture routing failed or mutated shared scene";app.exit(22);return;
+            }
+            qInfo()<<"actual native BorderGestureArea reserved left/top"<<boundary<<"right/down receipts"<<2;
+            reservationVerified=true;
+        }
+        driveExact();
+    });
+    QTimer::singleShot(30000,&app,[&app]{app.exit(4);});
+    view.show();
+    int result=app.exec();
+    if(bridge.process.state()!=QProcess::NotRunning){
+        bridge.send({{"type","quit"}});
+        bridge.process.closeWriteChannel();
+        if(!bridge.process.waitForFinished(1000)){bridge.process.kill();bridge.process.waitForFinished();}
+    }
+    return result;
+}
+#ifndef EXACT_NATIVE_PAIR_EMBEDDED
+int main(int argc,char **argv){return runExactNativePair(argc,argv,{});}
+#endif
+#include "main.moc"

@@ -1,0 +1,2154 @@
+{
+  "schema": 1,
+  "source_snapshot": "2026-12-25 UTC",
+  "baseline_exact": "f0704504af874c4f8748e02d33045cbee3bef068",
+  "scope": "Complete prior pinned source survey, not every future community package. Distinct stock/demo application pairs required, specialized shell/games/watchfaces separately categorized.",
+  "rows": [
+    {
+      "id": "official:asteroid-helloworld",
+      "name": "asteroid-helloworld",
+      "source": "https://github.com/AsteroidOS/asteroid-helloworld/tree/5fd04b5d69ed8ca03c999bc05206f5307b7ba277",
+      "license_observed": "GPL-3.0",
+      "qml_files": 1,
+      "native_vocabulary": [
+        "Application",
+        "Label"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Present a native text label on a real watch application surface.",
+      "contract": "contracts/hello.contract",
+      "pair_scope": "bounded original functional case; not full app clone",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified",
+      "original_build": {
+        "source_verified": "local clone full SHA matched",
+        "build_system": "CMake + ECM + AsteroidApp6",
+        "native_executable": "asteroid-helloworld",
+        "requires_matching_sdk": true,
+        "extra_observed_cmake_dependencies": [],
+        "runtime": "not executed"
+      },
+      "unverified_provider_gates": [],
+      "cpu_reference": {
+        "compile_reflow_native_semantics": "pass 3 shapes; synthetic native presentation acknowledgement",
+        "actual_frames": [
+          {
+            "case": "hello",
+            "shape": "flat-tire",
+            "state": "after-actions",
+            "file": "hello-flat-tire-after-actions.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "982cdfbb5d4a82f235e8340b330f33fd288eca8c54718d48cda5cef8af83a834",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "hello",
+            "shape": "flat-tire",
+            "state": "initial",
+            "file": "hello-flat-tire-initial.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "982cdfbb5d4a82f235e8340b330f33fd288eca8c54718d48cda5cef8af83a834",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "hello",
+            "shape": "round",
+            "state": "after-actions",
+            "file": "hello-round-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "7341b4f69aae342578028c4bca442b32136aa85484bcb9351398b8aab4082d73",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "hello",
+            "shape": "round",
+            "state": "initial",
+            "file": "hello-round-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "7341b4f69aae342578028c4bca442b32136aa85484bcb9351398b8aab4082d73",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "hello",
+            "shape": "square",
+            "state": "after-actions",
+            "file": "hello-square-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "48f6e4e7523f87c2c58d244f48cd61494eb486f66859033df1c69986b5af64ef",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "hello",
+            "shape": "square",
+            "state": "initial",
+            "file": "hello-square-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "48f6e4e7523f87c2c58d244f48cd61494eb486f66859033df1c69986b5af64ef",
+            "scope": "actual shared Exact CPU reference; not QML"
+          }
+        ],
+        "native_event_parity": "not verified against original QML device"
+      },
+      "desktop_native_reference": {
+        "original": "actual native QML rendered",
+        "exact": "actual Rust Contract native QML rendered",
+        "scope": "240x240 square desktop native software renderer, byte-identical label/geometry, missing FlatMesh",
+        "evidence": "native/evidence/evidence-006.json"
+      }
+    },
+    {
+      "id": "official:qml-asteroid",
+      "name": "qml-asteroid",
+      "source": "https://github.com/AsteroidOS/qml-asteroid/tree/63bf89d77c8ab05a5296a32885f520256df65614",
+      "license_observed": "LGPL-2.1",
+      "qml_files": 31,
+      "native_vocabulary": [
+        "Application",
+        "BorderGestureArea",
+        "DeviceSpecs",
+        "Dims",
+        "FlatMesh",
+        "Flickable",
+        "IconButton",
+        "Label",
+        "LayerStack",
+        "ListItem",
+        "ListView",
+        "MouseArea",
+        "PageHeader",
+        "Switch",
+        "TextField",
+        "Timer"
+      ],
+      "category": "toolkit",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid-launcher",
+      "name": "asteroid-launcher",
+      "source": "https://github.com/AsteroidOS/asteroid-launcher/tree/7333a98e267aed22d341d62f7338e351a4d09b2c",
+      "license_observed": "NOASSERTION",
+      "qml_files": 45,
+      "native_vocabulary": [
+        "BorderGestureArea",
+        "Canvas",
+        "DeviceSpecs",
+        "Dims",
+        "FlatMesh",
+        "Flickable",
+        "IconButton",
+        "Label",
+        "LayerStack",
+        "ListView",
+        "MouseArea",
+        "PageHeader",
+        "TextField",
+        "Timer"
+      ],
+      "category": "shell",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid-settings",
+      "name": "asteroid-settings",
+      "source": "https://github.com/AsteroidOS/asteroid-settings/tree/20fd1bf46d0a35329b800b969fa638a11a2e15bc",
+      "license_observed": "GPL-3.0",
+      "qml_files": 22,
+      "native_vocabulary": [
+        "Application",
+        "Button",
+        "DeviceSpecs",
+        "Dims",
+        "Flickable",
+        "IconButton",
+        "Label",
+        "LayerStack",
+        "ListItem",
+        "ListView",
+        "MouseArea",
+        "PageHeader",
+        "TextField",
+        "Timer"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Drill down into a settings section, toggle a preference, navigate back and retain state.",
+      "contract": "contracts/settings.contract",
+      "pair_scope": "bounded original functional case; not full app clone",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified",
+      "original_build": {
+        "source_verified": "local clone full SHA matched",
+        "build_system": "CMake + ECM + AsteroidApp6",
+        "native_executable": "asteroid-settings",
+        "requires_matching_sdk": true,
+        "extra_observed_cmake_dependencies": [
+          "Qt6 Core Qml Quick DBus Network",
+          "Mce"
+        ],
+        "runtime": "not executed"
+      },
+      "unverified_provider_gates": [
+        "actual settings service and permissions",
+        "native watch back gesture"
+      ],
+      "cpu_reference": {
+        "compile_reflow_native_semantics": "pass 3 shapes; synthetic native presentation acknowledgement",
+        "actual_frames": [
+          {
+            "case": "settings",
+            "shape": "flat-tire",
+            "state": "after-actions",
+            "file": "settings-flat-tire-after-actions.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "c3f84278c6cfb73f44622eed62c94bae296f228181e73dc1a13c04911380d06d",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "settings",
+            "shape": "flat-tire",
+            "state": "initial",
+            "file": "settings-flat-tire-initial.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "e70795cee14879af65c6234a0f5f86000f1d98d87b55668e080a2aeda6d4b01b",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "settings",
+            "shape": "round",
+            "state": "after-actions",
+            "file": "settings-round-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "204566f3a7f6994225fadc1fb5db14c00c153696751c2844ba053d464d7602a7",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "settings",
+            "shape": "round",
+            "state": "initial",
+            "file": "settings-round-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "a156e683400ad3c73f128f8a066445a7918f5cd291c25872a17483f247fd84aa",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "settings",
+            "shape": "square",
+            "state": "after-actions",
+            "file": "settings-square-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "daefc77173005f7423adf75e0c7fc9f04cec54927478bc7029d8b9e79d2e8c54",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "settings",
+            "shape": "square",
+            "state": "initial",
+            "file": "settings-square-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "5a6b10b413b1bf2fb751337c65a605568523754265593f2cc594f449439ef3d9",
+            "scope": "actual shared Exact CPU reference; not QML"
+          }
+        ],
+        "native_event_parity": "not verified against original QML device"
+      }
+    },
+    {
+      "id": "official:asteroid-stopwatch",
+      "name": "asteroid-stopwatch",
+      "source": "https://github.com/AsteroidOS/asteroid-stopwatch/tree/a07d0a6f30bd343c48b1554fdba606873e708c8a",
+      "license_observed": "GPL-3.0",
+      "qml_files": 2,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "Flickable",
+        "Label",
+        "ListView",
+        "MouseArea"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Start, stop and reset the elapsed timer; lap list remains an explicit future gate.",
+      "contract": "contracts/stopwatch.contract",
+      "pair_scope": "bounded original functional case; not full app clone",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified",
+      "original_build": {
+        "source_verified": "local clone full SHA matched",
+        "build_system": "CMake + ECM + AsteroidApp6",
+        "native_executable": "asteroid-stopwatch",
+        "requires_matching_sdk": true,
+        "extra_observed_cmake_dependencies": [],
+        "runtime": "not executed"
+      },
+      "unverified_provider_gates": [
+        "real elapsed timer and laps",
+        "display lifecycle"
+      ],
+      "cpu_reference": {
+        "compile_reflow_native_semantics": "pass 3 shapes; synthetic native presentation acknowledgement",
+        "actual_frames": [
+          {
+            "case": "stopwatch",
+            "shape": "flat-tire",
+            "state": "after-actions",
+            "file": "stopwatch-flat-tire-after-actions.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "a34e2a1c9267e4a08d923136020deaf9bf6cf0c7594558116000c8311c254c82",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "stopwatch",
+            "shape": "flat-tire",
+            "state": "initial",
+            "file": "stopwatch-flat-tire-initial.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "a34e2a1c9267e4a08d923136020deaf9bf6cf0c7594558116000c8311c254c82",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "stopwatch",
+            "shape": "round",
+            "state": "after-actions",
+            "file": "stopwatch-round-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "ad3ffb18c968d9972ef7f3349d09c7bfe36389aca68530d79de494cbf24e6862",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "stopwatch",
+            "shape": "round",
+            "state": "initial",
+            "file": "stopwatch-round-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "ad3ffb18c968d9972ef7f3349d09c7bfe36389aca68530d79de494cbf24e6862",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "stopwatch",
+            "shape": "square",
+            "state": "after-actions",
+            "file": "stopwatch-square-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "f25c89ddb35ed68e77eb41d61210fdeb93ce591c188f002dba1ceae661cf3350",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "stopwatch",
+            "shape": "square",
+            "state": "initial",
+            "file": "stopwatch-square-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "f25c89ddb35ed68e77eb41d61210fdeb93ce591c188f002dba1ceae661cf3350",
+            "scope": "actual shared Exact CPU reference; not QML"
+          }
+        ],
+        "native_event_parity": "not verified against original QML device"
+      }
+    },
+    {
+      "id": "official:asteroid-calendar",
+      "name": "asteroid-calendar",
+      "source": "https://github.com/AsteroidOS/asteroid-calendar/tree/02b78a66bb2c317212506f87197717b817e12afa",
+      "license_observed": "GPL-3.0",
+      "qml_files": 3,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "IconButton",
+        "Label",
+        "LayerStack",
+        "ListView",
+        "MouseArea",
+        "PageHeader",
+        "TextField"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Inspect date, change selection or month, return to calendar; event provider is separate.",
+      "contract": "contracts/calendar.contract",
+      "pair_scope": "bounded original functional case; not full app clone",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified",
+      "original_build": {
+        "source_verified": "local clone full SHA matched",
+        "build_system": "CMake + AsteroidApp6",
+        "native_executable": "asteroid-calendar",
+        "native_desktop_exec": "asteroid-calendar",
+        "requires_matching_sdk": true,
+        "extra_observed_cmake_dependencies": [
+          "ECM"
+        ],
+        "runtime": "not executed"
+      },
+      "unverified_provider_gates": [
+        "full date/month/year model",
+        "calendar provider"
+      ],
+      "cpu_reference": {
+        "compile_reflow_native_semantics": "pass 3 shapes; synthetic native presentation acknowledgement",
+        "actual_frames": [
+          {
+            "case": "calendar",
+            "shape": "flat-tire",
+            "state": "after-actions",
+            "file": "calendar-flat-tire-after-actions.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "7ff0b96c22eb9d895022b7a935e0d754e0da39301ae4076adfa655b5e386bf8d",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "calendar",
+            "shape": "flat-tire",
+            "state": "initial",
+            "file": "calendar-flat-tire-initial.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "7ff0b96c22eb9d895022b7a935e0d754e0da39301ae4076adfa655b5e386bf8d",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "calendar",
+            "shape": "round",
+            "state": "after-actions",
+            "file": "calendar-round-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "fe4bf96658e019dd3f03e546e2a1d9d7092f32e1dccf2e1d0b7437838f3224ce",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "calendar",
+            "shape": "round",
+            "state": "initial",
+            "file": "calendar-round-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "fe4bf96658e019dd3f03e546e2a1d9d7092f32e1dccf2e1d0b7437838f3224ce",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "calendar",
+            "shape": "square",
+            "state": "after-actions",
+            "file": "calendar-square-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "58a46761f1569fb468126fa7b9f13e6933329d75fa216817cfd1967dc5543329",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "calendar",
+            "shape": "square",
+            "state": "initial",
+            "file": "calendar-square-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "58a46761f1569fb468126fa7b9f13e6933329d75fa216817cfd1967dc5543329",
+            "scope": "actual shared Exact CPU reference; not QML"
+          }
+        ],
+        "native_event_parity": "not verified against original QML device"
+      }
+    },
+    {
+      "id": "official:asteroid-calculator",
+      "name": "asteroid-calculator",
+      "source": "https://github.com/AsteroidOS/asteroid-calculator/tree/ca3241af839df6011b8e91d452cdef1e0c64fb98",
+      "license_observed": "GPL-3.0",
+      "qml_files": 3,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "Label",
+        "MouseArea"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Digit/operator input, evaluation and clear; full native key grid across shapes.",
+      "contract": "contracts/calculator.contract",
+      "pair_scope": "bounded original functional case; not full app clone",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified",
+      "original_build": {
+        "source_verified": "local clone full SHA matched",
+        "build_system": "CMake + AsteroidApp6",
+        "native_executable": "asteroid-calculator",
+        "native_desktop_exec": "asteroid-calculator",
+        "requires_matching_sdk": true,
+        "extra_observed_cmake_dependencies": [],
+        "runtime": "not executed"
+      },
+      "unverified_provider_gates": [
+        "full numeric keypad/operator coverage",
+        "error and accuracy"
+      ],
+      "cpu_reference": {
+        "compile_reflow_native_semantics": "pass 3 shapes; synthetic native presentation acknowledgement",
+        "actual_frames": [
+          {
+            "case": "calculator",
+            "shape": "flat-tire",
+            "state": "after-actions",
+            "file": "calculator-flat-tire-after-actions.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "b3458f4d6cef7f3cec578c3f7d9db0d21bc255f2c6f3d161dd7bfc3f5ab47614",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "calculator",
+            "shape": "flat-tire",
+            "state": "initial",
+            "file": "calculator-flat-tire-initial.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "b3458f4d6cef7f3cec578c3f7d9db0d21bc255f2c6f3d161dd7bfc3f5ab47614",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "calculator",
+            "shape": "round",
+            "state": "after-actions",
+            "file": "calculator-round-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "9844ff2aae8f8ce85c90eacfaed56742eace016f52e00710e7b79b3fbd8d4913",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "calculator",
+            "shape": "round",
+            "state": "initial",
+            "file": "calculator-round-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "9844ff2aae8f8ce85c90eacfaed56742eace016f52e00710e7b79b3fbd8d4913",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "calculator",
+            "shape": "square",
+            "state": "after-actions",
+            "file": "calculator-square-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "09b2b1deebd8800fe726d616fcb5c268e4e5e6618cf33e9654658be5fc5d905b",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "calculator",
+            "shape": "square",
+            "state": "initial",
+            "file": "calculator-square-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "09b2b1deebd8800fe726d616fcb5c268e4e5e6618cf33e9654658be5fc5d905b",
+            "scope": "actual shared Exact CPU reference; not QML"
+          }
+        ],
+        "native_event_parity": "not verified against original QML device"
+      },
+      "desktop_native_reference": {
+        "original": "actual native QML rendered",
+        "exact": "native grid projection missing",
+        "scope": "240x240 square desktop native software renderer, no visual comparison",
+        "evidence": "native/evidence/evidence-006.json"
+      }
+    },
+    {
+      "id": "official:asteroid-timer",
+      "name": "asteroid-timer",
+      "source": "https://github.com/AsteroidOS/asteroid-timer/tree/28d3fa8a664c3f8a03ec463fe8de648b4fbc34cc",
+      "license_observed": "GPL-3.0",
+      "qml_files": 1,
+      "native_vocabulary": [
+        "Application",
+        "Dims",
+        "IconButton",
+        "Label",
+        "Timer"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Start, pause, reset countdown; verify elapsed completion and supported notification separately.",
+      "contract": "contracts/timer.contract",
+      "pair_scope": "bounded original functional case; not full app clone",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified",
+      "original_build": {
+        "source_verified": "local clone full SHA matched",
+        "build_system": "CMake + ECM + AsteroidApp6",
+        "native_executable": "asteroid-timer",
+        "requires_matching_sdk": true,
+        "extra_observed_cmake_dependencies": [],
+        "runtime": "not executed"
+      },
+      "unverified_provider_gates": [
+        "real alarm and elapsed timer behavior",
+        "native haptics"
+      ],
+      "cpu_reference": {
+        "compile_reflow_native_semantics": "pass 3 shapes; synthetic native presentation acknowledgement",
+        "actual_frames": [
+          {
+            "case": "timer",
+            "shape": "flat-tire",
+            "state": "after-actions",
+            "file": "timer-flat-tire-after-actions.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "dba058ebc7a96b2f074b0f34ad412c5ed8a9f5f864f8a6ef6dca788b8d98e3f8",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "timer",
+            "shape": "flat-tire",
+            "state": "initial",
+            "file": "timer-flat-tire-initial.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "dba058ebc7a96b2f074b0f34ad412c5ed8a9f5f864f8a6ef6dca788b8d98e3f8",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "timer",
+            "shape": "round",
+            "state": "after-actions",
+            "file": "timer-round-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "82c28154dc9cf536f8a0c6fba7a9cb097278faf4e3ec4040bf018e1b8c4b4089",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "timer",
+            "shape": "round",
+            "state": "initial",
+            "file": "timer-round-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "82c28154dc9cf536f8a0c6fba7a9cb097278faf4e3ec4040bf018e1b8c4b4089",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "timer",
+            "shape": "square",
+            "state": "after-actions",
+            "file": "timer-square-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "cd1fc529d812207d40f815fee6d2590fab3145db9142c29eb40b6234312768e7",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "timer",
+            "shape": "square",
+            "state": "initial",
+            "file": "timer-square-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "cd1fc529d812207d40f815fee6d2590fab3145db9142c29eb40b6234312768e7",
+            "scope": "actual shared Exact CPU reference; not QML"
+          }
+        ],
+        "native_event_parity": "not verified against original QML device"
+      }
+    },
+    {
+      "id": "official:asteroid-alarmclock",
+      "name": "asteroid-alarmclock",
+      "source": "https://github.com/AsteroidOS/asteroid-alarmclock/tree/3247c71bd1ed1ac09ff0051353d93add53e3e248",
+      "license_observed": "GPL-3.0",
+      "qml_files": 6,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "IconButton",
+        "Label",
+        "LayerStack",
+        "ListView",
+        "MouseArea",
+        "PageHeader",
+        "Switch",
+        "Timer"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Enable or disable a fixed sample alarm; edit/add/delete and time picker still need a pair.",
+      "contract": "contracts/alarm.contract",
+      "pair_scope": "bounded original functional case; not full app clone",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified",
+      "original_build": {
+        "source_verified": "local clone full SHA matched",
+        "build_system": "CMake + ECM + AsteroidApp6",
+        "native_executable": "asteroid-alarmclock",
+        "requires_matching_sdk": true,
+        "extra_observed_cmake_dependencies": [
+          "Mapplauncherd_qt6"
+        ],
+        "runtime": "not executed"
+      },
+      "unverified_provider_gates": [
+        "real alarm scheduling",
+        "native time picker",
+        "notification"
+      ],
+      "cpu_reference": {
+        "compile_reflow_native_semantics": "pass 3 shapes; synthetic native presentation acknowledgement",
+        "actual_frames": [
+          {
+            "case": "alarm",
+            "shape": "flat-tire",
+            "state": "after-actions",
+            "file": "alarm-flat-tire-after-actions.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "f57ae7eaef52e6e59c765b2e354cd71cb1227587fa06341ca333f30961b5cc2d",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "alarm",
+            "shape": "flat-tire",
+            "state": "initial",
+            "file": "alarm-flat-tire-initial.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "f57ae7eaef52e6e59c765b2e354cd71cb1227587fa06341ca333f30961b5cc2d",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "alarm",
+            "shape": "round",
+            "state": "after-actions",
+            "file": "alarm-round-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "109a3355f463fe2e7af1e751f5088f245387dcefa57d5e19424b6c017a94333f",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "alarm",
+            "shape": "round",
+            "state": "initial",
+            "file": "alarm-round-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "109a3355f463fe2e7af1e751f5088f245387dcefa57d5e19424b6c017a94333f",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "alarm",
+            "shape": "square",
+            "state": "after-actions",
+            "file": "alarm-square-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "113c3d02128fc6b6d059eb11cffd2a8202f475d4fd91f4d8e6e32255f9757529",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "alarm",
+            "shape": "square",
+            "state": "initial",
+            "file": "alarm-square-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "113c3d02128fc6b6d059eb11cffd2a8202f475d4fd91f4d8e6e32255f9757529",
+            "scope": "actual shared Exact CPU reference; not QML"
+          }
+        ],
+        "native_event_parity": "not verified against original QML device"
+      },
+      "desktop_native_reference": {
+        "original": "not run",
+        "exact": "actual native stock control input and updated Rust state frame",
+        "scope": "functional reference, not original app equivalence; no real provider",
+        "evidence": "native/evidence/evidence-006.json"
+      }
+    },
+    {
+      "id": "official:asteroid-weather",
+      "name": "asteroid-weather",
+      "source": "https://github.com/AsteroidOS/asteroid-weather/tree/814fa9996acb53062b6878661dae8280528aaf25",
+      "license_observed": "GPL-3.0",
+      "qml_files": 1,
+      "native_vocabulary": [
+        "Application",
+        "Dims",
+        "Label",
+        "ListView"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Browse deterministic location/forecast fixtures; real external data provider stays separate.",
+      "contract": "contracts/weather.contract",
+      "pair_scope": "bounded original functional case; not full app clone",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified",
+      "original_build": {
+        "source_verified": "local clone full SHA matched",
+        "build_system": "CMake + ECM + AsteroidApp6",
+        "native_executable": "asteroid-weather",
+        "requires_matching_sdk": true,
+        "extra_observed_cmake_dependencies": [],
+        "runtime": "not executed"
+      },
+      "unverified_provider_gates": [
+        "weather provider and network"
+      ],
+      "cpu_reference": {
+        "compile_reflow_native_semantics": "pass 3 shapes; synthetic native presentation acknowledgement",
+        "actual_frames": [
+          {
+            "case": "weather",
+            "shape": "flat-tire",
+            "state": "after-actions",
+            "file": "weather-flat-tire-after-actions.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "481a660b3580b8a1449ae51bceb1f97aca7413b850a43f716cc0005b5f6fe3ec",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "weather",
+            "shape": "flat-tire",
+            "state": "initial",
+            "file": "weather-flat-tire-initial.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "d1d086d2d9a13005871aaab7887dae1f82b3c7239257d2294524c3d74e2192a7",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "weather",
+            "shape": "round",
+            "state": "after-actions",
+            "file": "weather-round-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "bf3ffd6e6d3b4715dab48777144a2479bf8439369be169dc34cfdc38aa5d58d7",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "weather",
+            "shape": "round",
+            "state": "initial",
+            "file": "weather-round-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "6656a3818742b85a86a1e00315538bd0b382cfefa48e353b3893e3de78e49dfa",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "weather",
+            "shape": "square",
+            "state": "after-actions",
+            "file": "weather-square-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "9d8a52bd909be479182c1be658373ccc7d181e893d06c3d1aeb2b3ddfcf92ec3",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "weather",
+            "shape": "square",
+            "state": "initial",
+            "file": "weather-square-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "d0a9578998974257f7908b1c5f88a0a646c81508f4d02b28894c6b88d507000d",
+            "scope": "actual shared Exact CPU reference; not QML"
+          }
+        ],
+        "native_event_parity": "not verified against original QML device"
+      }
+    },
+    {
+      "id": "official:asteroid-music",
+      "name": "asteroid-music",
+      "source": "https://github.com/AsteroidOS/asteroid-music/tree/1087453140957314ef7ce20bb79250dd2509dd35",
+      "license_observed": "GPL-3.0",
+      "qml_files": 1,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "IconButton",
+        "Timer"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Play/pause and next on seeded track data; actual media transport and hardware capability remain open.",
+      "contract": "contracts/music.contract",
+      "pair_scope": "bounded original functional case; not full app clone",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified",
+      "original_build": {
+        "source_verified": "local clone full SHA matched",
+        "build_system": "CMake + ECM + AsteroidApp6",
+        "native_executable": "asteroid-music",
+        "requires_matching_sdk": true,
+        "extra_observed_cmake_dependencies": [],
+        "runtime": "not executed"
+      },
+      "unverified_provider_gates": [
+        "media session control",
+        "audio"
+      ],
+      "cpu_reference": {
+        "compile_reflow_native_semantics": "pass 3 shapes; synthetic native presentation acknowledgement",
+        "actual_frames": [
+          {
+            "case": "music",
+            "shape": "flat-tire",
+            "state": "after-actions",
+            "file": "music-flat-tire-after-actions.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "4ed8fb711c84a66a2f20dd811d845acb4d662d4b784d145e205d462dcc9ad76e",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "music",
+            "shape": "flat-tire",
+            "state": "initial",
+            "file": "music-flat-tire-initial.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "23ff7b29f8db2f2e562fa2892bc8a0ff117a5426c0081bdc589e68fdbc273635",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "music",
+            "shape": "round",
+            "state": "after-actions",
+            "file": "music-round-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "6a9a631a0e14edfc7324b156977bf416b1630f7a4ac89c4d82d407875e188bf5",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "music",
+            "shape": "round",
+            "state": "initial",
+            "file": "music-round-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "5ec902b1bbbeeb00307b6d974d73a9c31fbe083c6b60b4e469540e642b100591",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "music",
+            "shape": "square",
+            "state": "after-actions",
+            "file": "music-square-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "9a5a2788f1d65e54ee06d61911700d164a49a636eeb37aa78a33cd020d2520f8",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "music",
+            "shape": "square",
+            "state": "initial",
+            "file": "music-square-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "2f11b75d0fded57c352b446c1ffcdd20fd2462dcf1c66ad7629f288cfc1735c5",
+            "scope": "actual shared Exact CPU reference; not QML"
+          }
+        ],
+        "native_event_parity": "not verified against original QML device"
+      },
+      "desktop_native_reference": {
+        "original": "not run",
+        "exact": "actual native stock control input and updated Rust state frame",
+        "scope": "functional reference, not original app equivalence; no real provider",
+        "evidence": "native/evidence/evidence-006.json"
+      }
+    },
+    {
+      "id": "official:asteroid-gps-test",
+      "name": "asteroid-gps-test",
+      "source": "https://github.com/AsteroidOS/asteroid-gps-test/tree/991329e453854593094cea018f6412f7e2e654bd",
+      "license_observed": "GPL-3.0",
+      "qml_files": 1,
+      "native_vocabulary": [
+        "Application",
+        "Label"
+      ],
+      "category": "sensor_test",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Display permission/unavailable/fix states from a typed location provider.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid-compass",
+      "name": "asteroid-compass",
+      "source": "https://github.com/AsteroidOS/asteroid-compass/tree/6a5d229d3ffc960ab5369dd692b2b8e73e993d52",
+      "license_observed": "GPL-3.0",
+      "qml_files": 1,
+      "native_vocabulary": [
+        "Application",
+        "Dims",
+        "Label"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Render heading and calibrating/unavailable, gate physical sensor availability.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid-imu-test",
+      "name": "asteroid-imu-test",
+      "source": "https://github.com/AsteroidOS/asteroid-imu-test/tree/589f12b7fcfbe3777dd9820cdbe429a1131a1007",
+      "license_observed": "GPL-3.0",
+      "qml_files": 1,
+      "native_vocabulary": [
+        "Application",
+        "Dims"
+      ],
+      "category": "sensor_test",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Report sample motion values with unavailable and orientation states.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid-hrm",
+      "name": "asteroid-hrm",
+      "source": "https://github.com/AsteroidOS/asteroid-hrm/tree/cbf8d8c5316d819b46a03804a5c63c0fdfd2b2b0",
+      "license_observed": "GPL-3.0",
+      "qml_files": 1,
+      "native_vocabulary": [
+        "Application",
+        "Canvas",
+        "DeviceSpecs",
+        "Dims",
+        "Label",
+        "Timer"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Show sensor idle/running/no-contact and bounded chart from sample heart rate.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid-camera",
+      "name": "asteroid-camera",
+      "source": "https://github.com/AsteroidOS/asteroid-camera/tree/53c3e636a4f71b05950d125b622cfd8876985fc9",
+      "license_observed": "GPL-3.0",
+      "qml_files": 1,
+      "native_vocabulary": [
+        "Application"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Permission, viewfinding and capture state; camera and file privileges independently tested.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid-flashlight",
+      "name": "asteroid-flashlight",
+      "source": "https://github.com/AsteroidOS/asteroid-flashlight/tree/d8a01a6a38ff9d95411643f1a388af99a3f0c77d",
+      "license_observed": "GPL-3.0",
+      "qml_files": 5,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "Label",
+        "LayerStack",
+        "ListView",
+        "MouseArea",
+        "PageHeader",
+        "Timer"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Toggle host display/torch availability and color; no fabricated hardware behavior.",
+      "contract": "contracts/flashlight.contract",
+      "pair_scope": "bounded original functional case; not full app clone",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified",
+      "original_build": {
+        "source_verified": "local clone full SHA matched",
+        "build_system": "CMake + AsteroidApp6",
+        "native_executable": "asteroid-flashlight",
+        "native_desktop_exec": "asteroid-flashlight",
+        "requires_matching_sdk": true,
+        "extra_observed_cmake_dependencies": [
+          "ECM"
+        ],
+        "runtime": "not executed"
+      },
+      "unverified_provider_gates": [
+        "actual display brightness/torch",
+        "power lifecycle"
+      ],
+      "cpu_reference": {
+        "compile_reflow_native_semantics": "pass 3 shapes; synthetic native presentation acknowledgement",
+        "actual_frames": [
+          {
+            "case": "flashlight",
+            "shape": "flat-tire",
+            "state": "after-actions",
+            "file": "flashlight-flat-tire-after-actions.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "ce49e9045656eb1d02d07f6092b1f798e2f42d8e07565098e8b24a8d4c966f6f",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "flashlight",
+            "shape": "flat-tire",
+            "state": "initial",
+            "file": "flashlight-flat-tire-initial.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "ce49e9045656eb1d02d07f6092b1f798e2f42d8e07565098e8b24a8d4c966f6f",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "flashlight",
+            "shape": "round",
+            "state": "after-actions",
+            "file": "flashlight-round-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "df1dba128f6715fbc6b2dac6514c016bf423dad799a2441df6124cbec44e9c49",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "flashlight",
+            "shape": "round",
+            "state": "initial",
+            "file": "flashlight-round-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "df1dba128f6715fbc6b2dac6514c016bf423dad799a2441df6124cbec44e9c49",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "flashlight",
+            "shape": "square",
+            "state": "after-actions",
+            "file": "flashlight-square-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "9904dbd240192782a37ef6cbed9e8698456c3818ced0c27a5a1a28fb065e468e",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "flashlight",
+            "shape": "square",
+            "state": "initial",
+            "file": "flashlight-square-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "9904dbd240192782a37ef6cbed9e8698456c3818ced0c27a5a1a28fb065e468e",
+            "scope": "actual shared Exact CPU reference; not QML"
+          }
+        ],
+        "native_event_parity": "not verified against original QML device"
+      }
+    },
+    {
+      "id": "official:asteroid-qmltester",
+      "name": "asteroid-qmltester",
+      "source": "https://github.com/AsteroidOS/asteroid-qmltester/tree/b397ebfa77025ddbf093fa4cbab7d5d218cc8624",
+      "license_observed": "GPL-3.0",
+      "qml_files": 1,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "Label",
+        "LayerStack",
+        "ListView",
+        "MouseArea",
+        "Timer"
+      ],
+      "category": "control_test",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Map stock controls and adaptive shape behavior; each control separately validated.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid-diamonds",
+      "name": "asteroid-diamonds",
+      "source": "https://github.com/AsteroidOS/asteroid-diamonds/tree/857f870dfaccb90c8c0fb4176788bf294b2e1ca8",
+      "license_observed": "GPL-3.0",
+      "qml_files": 2,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "Label",
+        "MouseArea",
+        "Timer"
+      ],
+      "category": "game",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid-virtualkeyboard",
+      "name": "asteroid-virtualkeyboard",
+      "source": "https://github.com/AsteroidOS/asteroid-virtualkeyboard/tree/666743fc42eaa02b9f82155ff3aff3a40e0d45ac",
+      "license_observed": "GPL-3.0",
+      "qml_files": 3,
+      "native_vocabulary": [
+        "Canvas",
+        "Dims",
+        "Flickable",
+        "IconButton",
+        "ListView",
+        "TextField",
+        "Timer"
+      ],
+      "category": "input_service",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid-tap2ble",
+      "name": "asteroid-tap2ble",
+      "source": "https://github.com/AsteroidOS/asteroid-tap2ble/tree/d5aef89f99b10086d1daeb0b72d2965156e60f9a",
+      "license_observed": "GPL-3.0",
+      "qml_files": 0,
+      "native_vocabulary": [
+        "not a QML UI"
+      ],
+      "category": "non_qml_service",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid-health",
+      "name": "asteroid-health",
+      "source": "https://github.com/AsteroidOS/asteroid-health/tree/c85390fb9dd643f9b58e73bf698833ed7727b89f",
+      "license_observed": "GPL-3.0",
+      "qml_files": 18,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "Flickable",
+        "IconButton",
+        "Label",
+        "LayerStack",
+        "ListItem",
+        "MouseArea",
+        "PageHeader",
+        "Timer"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Navigate activity summaries and details, verify data and permission empty states.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid-map",
+      "name": "asteroid-map",
+      "source": "https://github.com/AsteroidOS/asteroid-map/tree/8263b2175843e83c32baee2eec5380559db2b735",
+      "license_observed": "GPL-3.0",
+      "qml_files": 7,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "Flickable",
+        "IconButton",
+        "Label",
+        "LayerStack",
+        "ListView",
+        "MouseArea",
+        "PageHeader",
+        "TextField"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Search, pan and zoom sample location; actual location/network/maps providers separate.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid-toolwatch",
+      "name": "asteroid-toolwatch",
+      "source": "https://github.com/AsteroidOS/asteroid-toolwatch/tree/b26b94572eb2cb4a5e21f2249e9b577575bf8ee4",
+      "license_observed": "GPL-3.0",
+      "qml_files": 5,
+      "native_vocabulary": [
+        "Application",
+        "Dims",
+        "Flickable",
+        "IconButton",
+        "Label",
+        "LayerStack",
+        "MouseArea",
+        "PageHeader"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Navigate tool pages and select options; each supported sensor checked.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:watchface-playground",
+      "name": "watchface-playground",
+      "source": "https://github.com/AsteroidOS/watchface-playground/tree/ab0e0216e245f40b8f91a88b3cebead6a75e86e0",
+      "license_observed": "GPL-3.0",
+      "qml_files": 34,
+      "native_vocabulary": [
+        "Application",
+        "BorderGestureArea",
+        "DeviceSpecs",
+        "Dims",
+        "FlatMesh",
+        "Flickable",
+        "IconButton",
+        "Label",
+        "LayerStack",
+        "ListItem",
+        "ListView",
+        "MouseArea",
+        "PageHeader",
+        "Switch",
+        "TextField",
+        "Timer"
+      ],
+      "category": "watchface_tools",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:meta-asteroid",
+      "name": "meta-asteroid",
+      "source": "https://github.com/AsteroidOS/meta-asteroid/tree/dfa7d8588297c941f32fc532bc93c4b63a53f29b",
+      "license_observed": "GPL-2.0",
+      "qml_files": 0,
+      "native_vocabulary": [
+        "not a QML UI"
+      ],
+      "category": "build_layer",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "official:asteroid",
+      "name": "asteroid",
+      "source": "https://github.com/AsteroidOS/asteroid/tree/63c74974af00cbcab670340afd37a614c2600c9e",
+      "license_observed": "GPL-2.0",
+      "qml_files": 0,
+      "native_vocabulary": [
+        "not a QML UI"
+      ],
+      "category": "build_layer",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:beroset/asteroid-weatherfetch",
+      "name": "asteroid-weatherfetch",
+      "source": "https://github.com/beroset/asteroid-weatherfetch/tree/70044bb4904d22f521fa7eb7448d5007bd863f97",
+      "license_observed": "GPL-3.0 license file observed",
+      "qml_files": 2,
+      "native_vocabulary": [
+        "Application",
+        "Dims",
+        "Flickable",
+        "IconButton",
+        "Label",
+        "LayerStack",
+        "ListView",
+        "MouseArea",
+        "PageHeader",
+        "TextField"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Scroll day forecast and location lookup; offline/error state and loading.",
+      "contract": "contracts/weatherfetch.contract",
+      "pair_scope": "bounded original functional case; not full app clone",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified",
+      "original_build": {
+        "source_verified": "local clone full SHA matched",
+        "build_system": "CMake + AsteroidApp6",
+        "native_executable": "asteroid-weatherfetch",
+        "native_desktop_exec": "invoker --single-instance --type=asteroid-qt6 /usr/bin/asteroid-weatherfetch",
+        "requires_matching_sdk": true,
+        "extra_observed_cmake_dependencies": [
+          "ECM",
+          "Qt6 Core Qml Network",
+          "PkgConfig"
+        ],
+        "runtime": "not executed"
+      },
+      "unverified_provider_gates": [
+        "geocoding and live forecasts/network"
+      ],
+      "cpu_reference": {
+        "compile_reflow_native_semantics": "pass 3 shapes; synthetic native presentation acknowledgement",
+        "actual_frames": [
+          {
+            "case": "weatherfetch",
+            "shape": "flat-tire",
+            "state": "after-actions",
+            "file": "weatherfetch-flat-tire-after-actions.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "55352a467cc15d7d09fa0a0c451163a50c85c6ef70409fa6e7a5f1a06ac9174b",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "weatherfetch",
+            "shape": "flat-tire",
+            "state": "initial",
+            "file": "weatherfetch-flat-tire-initial.png",
+            "size": [
+              320,
+              290
+            ],
+            "sha256": "82691cf0c62fae1d42c0c69f4f63a08387fc0041b962ece24a83c7ea23dcb494",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "weatherfetch",
+            "shape": "round",
+            "state": "after-actions",
+            "file": "weatherfetch-round-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "14667ba2ddf5282d01f015ad86717cae235dfa92e9fc1662faef0a416231c63d",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "weatherfetch",
+            "shape": "round",
+            "state": "initial",
+            "file": "weatherfetch-round-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "c30ece41546dfde2803409569b8e0c5886334214ea83f46cdd5a05d4997c84af",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "weatherfetch",
+            "shape": "square",
+            "state": "after-actions",
+            "file": "weatherfetch-square-after-actions.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "7cdce4f94822ef8127cfbae8cbea15026cc0ddd91624cd6d84a7fb19da59b138",
+            "scope": "actual shared Exact CPU reference; not QML"
+          },
+          {
+            "case": "weatherfetch",
+            "shape": "square",
+            "state": "initial",
+            "file": "weatherfetch-square-initial.png",
+            "size": [
+              240,
+              240
+            ],
+            "sha256": "241a7d92b92ed49b668c7eecf5bcd4bd691ff1669e248b8951852e9adc769cd6",
+            "scope": "actual shared Exact CPU reference; not QML"
+          }
+        ],
+        "native_event_parity": "not verified against original QML device"
+      }
+    },
+    {
+      "id": "community:beroset/asteroid-skedaddle",
+      "name": "asteroid-skedaddle",
+      "source": "https://github.com/beroset/asteroid-skedaddle/tree/f5620c7b0c6f7ca06e2ee483ed2a0377204b6682",
+      "license_observed": "GPL-3.0 license file observed",
+      "qml_files": 4,
+      "native_vocabulary": [
+        "Application",
+        "CircularSpinner",
+        "IconButton",
+        "Label",
+        "LabeledSwitch",
+        "LayerStack",
+        "Timer"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Start/stop tracked activity with large duration and explicit sensor state.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:MagneFire/asteroid-qmltester",
+      "name": "asteroid-qmltester",
+      "source": "https://github.com/MagneFire/asteroid-qmltester/tree/b397ebfa77025ddbf093fa4cbab7d5d218cc8624",
+      "license_observed": "GPL-3.0 license file observed",
+      "qml_files": 1,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "Label",
+        "LayerStack",
+        "ListView",
+        "MouseArea",
+        "Timer"
+      ],
+      "category": "control_test",
+      "pair_required": false,
+      "duplicate_of": "official:asteroid-qmltester",
+      "reproduction_goal": "Map stock controls and adaptive shape behavior; each control separately validated.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:eLtMosen/asteroid-dodger",
+      "name": "asteroid-dodger",
+      "source": "https://github.com/eLtMosen/asteroid-dodger/tree/9643d40db9c609a006ed89a87dc1afd907492af1",
+      "license_observed": "GPL-3.0 license file observed",
+      "qml_files": 6,
+      "native_vocabulary": [
+        "Dims",
+        "Label",
+        "ListView",
+        "MouseArea",
+        "OptionCycler",
+        "Timer"
+      ],
+      "category": "game",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:eLtMosen/asteroid-blaster",
+      "name": "asteroid-blaster",
+      "source": "https://github.com/eLtMosen/asteroid-blaster/tree/7947938807d5de4ea7cb918b0241377aac9d3216",
+      "license_observed": "GPL-3.0 license file observed",
+      "qml_files": 5,
+      "native_vocabulary": [
+        "Dims",
+        "MouseArea",
+        "Timer"
+      ],
+      "category": "game",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:AsteroidOS/unofficial-watchfaces",
+      "name": "unofficial-watchfaces",
+      "source": "https://github.com/AsteroidOS/unofficial-watchfaces/tree/9e3098a12e8e1c9d3a75d1d69ecf7bf154b680ca",
+      "license_observed": "mixed asset-specific; no blanket SPDX assertion",
+      "qml_files": 106,
+      "native_vocabulary": [
+        "Button",
+        "Canvas",
+        "DeviceSpecs",
+        "Dims",
+        "Label",
+        "ListView",
+        "MouseArea",
+        "Slider",
+        "Switch",
+        "Timer"
+      ],
+      "category": "watchface_collection",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:AsteroidOS/meta-asteroid-community",
+      "name": "meta-asteroid-community",
+      "source": "https://github.com/AsteroidOS/meta-asteroid-community/tree/f6772e5ddcf666c15186f867bee589af3ef3debc",
+      "license_observed": "recipe-specific",
+      "qml_files": 0,
+      "native_vocabulary": [
+        "not a QML UI"
+      ],
+      "category": "build_layer",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:moWerk/asteroid-shopper",
+      "name": "asteroid-shopper",
+      "source": "https://github.com/moWerk/asteroid-shopper/tree/c0eea7e655611d060071fa213a64fa03f03de0ff",
+      "license_observed": "GPL-3.0 license file observed",
+      "qml_files": 5,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "Flickable",
+        "IconButton",
+        "Label",
+        "LayerStack",
+        "ListView",
+        "Marquee",
+        "MouseArea",
+        "OptionCycler",
+        "PageHeader",
+        "RemorseTimer",
+        "TextField",
+        "Timer"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "List/category drill-down, toggle item, remove with confirmation, keyboard if supported.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:moWerk/asteroid-beatfork",
+      "name": "asteroid-beatfork",
+      "source": "https://github.com/moWerk/asteroid-beatfork/tree/e3fbc5dd6da40868e0f338c9a0d3f6e877afca25",
+      "license_observed": "GPL-3.0 license file observed",
+      "qml_files": 4,
+      "native_vocabulary": [
+        "Application",
+        "CircularSpinner",
+        "DeviceSpecs",
+        "Dims",
+        "Flickable",
+        "Label",
+        "ListView",
+        "MouseArea",
+        "PageHeader",
+        "Timer"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Swipe peer pages and change metronome settings, audio service gate.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:moWerk/asteroid-horizon",
+      "name": "asteroid-horizon",
+      "source": "https://github.com/moWerk/asteroid-horizon/tree/3339b36ab549e11949f3399e49ced07e1035ee96",
+      "license_observed": "GPL-3.0 license file observed",
+      "qml_files": 3,
+      "native_vocabulary": [
+        "Application",
+        "Dims",
+        "Label",
+        "MouseArea",
+        "OptionCycler",
+        "Timer"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Show sensor orientation and settings, missing sensor state.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:moWerk/asteroid-pulsar",
+      "name": "asteroid-pulsar",
+      "source": "https://github.com/moWerk/asteroid-pulsar/tree/a7b9339bc6ba882ec0717a45e2edddc1e304cd84",
+      "license_observed": "GPL-3.0 license file observed",
+      "qml_files": 2,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "Label",
+        "MouseArea",
+        "PageHeader",
+        "Timer"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Interact with option/start-stop controls, timed state.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:moWerk/asteroid-heliograph",
+      "name": "asteroid-heliograph",
+      "source": "https://github.com/moWerk/asteroid-heliograph/tree/612fd6b1e9229cbacb5f724bc21e239cd034f632",
+      "license_observed": "GPL-3.0 license file observed",
+      "qml_files": 4,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "Label",
+        "MouseArea",
+        "OptionCycler",
+        "PageHeader",
+        "Timer"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Show centered message, select options and dismiss, native back.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:moWerk/asteroid-touchdown",
+      "name": "asteroid-touchdown",
+      "source": "https://github.com/moWerk/asteroid-touchdown/tree/52fcb8ee61edd890089d517cf2f580c992c12a52",
+      "license_observed": "GPL-3.0 license file observed",
+      "qml_files": 7,
+      "native_vocabulary": [
+        "Application",
+        "Dims",
+        "Label",
+        "ListView",
+        "MouseArea",
+        "OptionCycler",
+        "Timer"
+      ],
+      "category": "game",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:moWerk/asteroid-meteormatch",
+      "name": "asteroid-meteormatch",
+      "source": "https://github.com/moWerk/asteroid-meteormatch/tree/3a597047d1e4021d8eddf715e4c6e110c04080d1",
+      "license_observed": "GPL-3.0 license file observed",
+      "qml_files": 3,
+      "native_vocabulary": [
+        "Application",
+        "Dims",
+        "Label",
+        "MouseArea",
+        "Timer"
+      ],
+      "category": "game",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:Snoarlax/asteroid-hack",
+      "name": "asteroid-hack",
+      "source": "https://github.com/Snoarlax/asteroid-hack/tree/b2af485c78e26e18e950e3e064584b0765c163e5",
+      "license_observed": "GPL-3.0 license file observed",
+      "qml_files": 5,
+      "native_vocabulary": [
+        "Application",
+        "DeviceSpecs",
+        "Dims",
+        "Flickable",
+        "Label",
+        "LayerStack",
+        "ListItem",
+        "MouseArea",
+        "PageHeader"
+      ],
+      "category": "application",
+      "pair_required": true,
+      "duplicate_of": null,
+      "reproduction_goal": "Scroll nested entries and navigate detail pages.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    },
+    {
+      "id": "community:moWerk/benchymark",
+      "name": "benchymark",
+      "source": "https://github.com/moWerk/benchymark/tree/11e90920e76e6c62fe1076d4c3927b81b1154e96",
+      "license_observed": "GPL-3.0-or-later (recipe)",
+      "qml_files": 13,
+      "native_vocabulary": [
+        "Application",
+        "FlatMesh",
+        "MouseArea",
+        "Timer"
+      ],
+      "category": "benchmark",
+      "pair_required": false,
+      "duplicate_of": null,
+      "reproduction_goal": "Separate non-application or specialized fixture; preserve independent acceptance scope.",
+      "contract": null,
+      "pair_scope": "planned",
+      "native_reference_runtime": "blocked",
+      "native_exact_qml_runtime": "blocked",
+      "native_screenshot": null,
+      "event_parity": "unverified"
+    }
+  ]
+}

@@ -1,0 +1,260 @@
+import QtQuick
+import org.asteroid.controls
+
+// The shared plan supplies every cell and its measured layout rectangle.
+// qml-asteroid has no stock text keypad component; use its Label with Qt's
+// native accessible pointer/focus control, as a reusable compact key.
+Item {
+    id: root
+    required property string presentationToken
+    required property var rowModel
+    required property var scrollModel
+    required property var scrollPort
+    required property var pageIndicators
+    required property var gesture
+    required property var backgrounds
+    required property var nativeViewFactories
+    signal pressRequested(string token, double node, double generation)
+    signal viewRequested(string token,double node,double generation,string event,var args)
+    signal swipeBegin(string token,double node,double generation,double x,double y)
+    signal swipeMove(double x,double y)
+    signal swipeEnd(double x,double y)
+    signal swipeCancel()
+    signal contactBegin()
+    signal contactEnd()
+    signal scrollMotionBegin()
+    signal scrollMotionEnd()
+    signal scrollRequested(string token,double node,double generation,double offset)
+    Repeater {
+        model: root.backgrounds.filter(item=>!item.scrolling)
+        Rectangle {
+            required property var modelData
+            x: modelData.rect[0]
+            y: modelData.rect[1]
+            width: modelData.rect[2]
+            height: modelData.rect[3]
+            color: modelData.color
+        }
+    }
+    Component {
+        id: nativeCell
+        Loader {
+            id: cell
+            required property var rowData
+            x: rowData.rect[0]
+            y: rowData.rect[1]
+            width: rowData.rect[2]
+            height: rowData.rect[3]
+            sourceComponent: rowData.kind === "text" ? readout : (rowData.kind === "native-view" ? provider : key)
+            Component {
+                id: provider
+                Item {
+                    id: mount
+                    objectName: "native-view-" + cell.rowData.node
+                    clip: true
+                    readonly property bool providerReady: fixture.status === Loader.Ready && fixture.item !== null
+                    Loader {
+                        id: fixture
+                        anchors.fill: parent
+                        sourceComponent: root.nativeViewFactories[cell.rowData.package + ":" + cell.rowData.tag] || null
+                    }
+                    Binding { target: fixture.item; property: "rowData"; value: cell.rowData; when: fixture.item !== null }
+                    Binding { target: fixture.item; property: "presentationToken"; value: root.presentationToken; when: fixture.item !== null }
+                    Connections {
+                        target: fixture.item
+                        function onViewRequested(token,node,generation,event,args) {
+                            root.viewRequested(token,node,generation,event,args)
+                        }
+                    }
+                }
+            }
+            Component {
+                id: readout
+                Label {
+                    objectName: "native-text-" + cell.rowData.node
+                    text: cell.rowData.label
+                    color: cell.rowData.ink || "#ffffff"
+                    horizontalAlignment: cell.rowData.alignment === 2 ? Text.AlignHCenter : (cell.rowData.alignment === 3 ? Text.AlignRight : Text.AlignLeft)
+                    verticalAlignment: Text.AlignVCenter
+                    font.pixelSize: cell.rowData.font_size || Dims.defaultFontSize
+                    // Stock wearable Label elides a one-line caption at its
+                    // actual native glyph boundary when it cannot fit above
+                    // the legibility floor. Keep the full accessible name.
+                    elide: Text.ElideRight
+                    wrapMode: Text.NoWrap
+                    clip: true
+                    fontSizeMode: Text.HorizontalFit
+                    minimumPixelSize: Math.max(1,Math.floor((cell.rowData.font_size || Dims.defaultFontSize)*0.82))
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                }
+            }
+            Component {
+                id: key
+                MouseArea {
+                    id: button
+                    objectName: "native-action-" + cell.rowData.node
+                    enabled: cell.rowData.enabled
+                    activeFocusOnTab: enabled
+                    Accessible.role: Accessible.Button
+                    Accessible.name: cell.rowData.label
+                    Accessible.description: cell.rowData.wide ? cell.rowData.caption || "" : ""
+                    Accessible.focusable: enabled
+                    Accessible.onPressAction: activate()
+                    function activate() {
+                        if (enabled)
+                            root.pressRequested(root.presentationToken, cell.rowData.node,
+                                                cell.rowData.generation)
+                    }
+                    onPressed: root.contactBegin()
+                    onReleased: root.contactEnd()
+                    onCanceled: root.contactEnd()
+                    onClicked: activate()
+                    Keys.onSpacePressed: activate()
+                    Keys.onReturnPressed: activate()
+                    Rectangle {
+                        anchors.fill: parent
+                        color: cell.rowData.background || "transparent"
+                        radius: cell.rowData.radius || 0
+                    }
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: Math.min(parent.width, parent.height)
+                        height: width
+                        radius: width / 2
+                        color: "#19381f"
+                        opacity: !cell.rowData.wide && button.pressed ? 0.70 : 0
+                    }
+                    Icon {
+                        objectName: "native-icon-" + cell.rowData.node
+                        x: cell.rowData.icon_rect ? cell.rowData.icon_rect[0] : 0
+                        y: cell.rowData.icon_rect ? cell.rowData.icon_rect[1] : 0
+                        width: cell.rowData.icon_rect ? cell.rowData.icon_rect[2] : 0
+                        height: cell.rowData.icon_rect ? cell.rowData.icon_rect[3] : 0
+                        name: cell.rowData.icon || ""
+                        visible: name.length > 0
+                        opacity: button.enabled ? (button.pressed ? 0.6 : 1) : 0.4
+                    }
+                    Repeater {
+                        model: cell.rowData.runs || []
+                        Label {
+                            required property var modelData
+                            objectName: "native-caption-" + modelData.node
+                            // Stock Label defaults to ElideRight. Exact's measured
+                            // caption must instead fit the actual glyph bounds.
+                            elide: Text.ElideNone
+                            wrapMode: Text.NoWrap
+                            // Native font ascent/descent is not the same as
+                            // the shared logical font size. Fit both dimensions
+                            // (not just width) without shrinking below the
+                            // same legibility floor.
+                            fontSizeMode: Text.Fit
+                            minimumPixelSize: Math.max(1, Math.floor((modelData.font_size || Dims.defaultFontSize) * 0.82))
+                            clip: true
+                            x: modelData.rect[0]; y: modelData.rect[1]
+                            width: modelData.rect[2]; height: modelData.rect[3]
+                            text: modelData.text
+                            color: modelData.ink || "#ffffff"
+                            opacity: button.enabled ? (button.pressed ? 0.6 : 1) : 0.4
+                            font.pixelSize: modelData.font_size || Dims.defaultFontSize
+                            horizontalAlignment: modelData.alignment === 2 ? Text.AlignHCenter : (modelData.alignment === 3 ? Text.AlignRight : Text.AlignLeft)
+                            verticalAlignment: Text.AlignVCenter
+                            Accessible.ignored: true
+                        }
+                    }
+                    Label {
+                        anchors.fill: parent
+                        visible: !cell.rowData.icon && !(cell.rowData.runs && cell.rowData.runs.length)
+                        text: cell.rowData.caption || cell.rowData.label
+                        color: cell.rowData.ink || "#ffffff"
+                        horizontalAlignment: cell.rowData.alignment === 2 ? Text.AlignHCenter : (cell.rowData.alignment === 3 ? Text.AlignRight : (cell.rowData.wide ? Text.AlignRight : Text.AlignHCenter))
+                        verticalAlignment: Text.AlignVCenter
+                        font.pixelSize: cell.rowData.wide ? Math.min(Math.max(Dims.defaultFontSize * 2.15, cell.rowData.font_size || 0), (cell.rowData.alignment === 2 ? height * 0.95 : height * 0.64), (width - rightPadding) / Math.max(1, text.length) / 0.65) : Math.min(Dims.defaultFontSize * 1.75, height * 0.72, width / Math.max(1, text.length) / 0.65)
+                        rightPadding: cell.rowData.wide && horizontalAlignment === Text.AlignRight ? Dims.w(6.7) : 0
+                        opacity: button.enabled ? (button.pressed ? 0.6 : 1) : 0.4
+                    }
+                }
+            }
+        }
+    }
+
+    Repeater { model: root.rowModel; delegate: nativeCell }
+    Flickable {
+        id: nativeScroll
+        objectName: "native-scroll-port"
+        visible: root.scrollPort && root.scrollPort.rect !== undefined
+        enabled: visible
+        x: visible ? root.scrollPort.rect[0] : 0
+        y: visible ? root.scrollPort.rect[1] : 0
+        width: visible ? root.scrollPort.rect[2] : 0
+        height: visible ? root.scrollPort.rect[3] : 0
+        contentWidth: width
+        contentHeight: visible ? root.scrollPort.content_height : 0
+        clip: true
+        flickableDirection: Flickable.VerticalFlick
+        boundsBehavior: Flickable.StopAtBounds
+        Repeater {
+            model: root.backgrounds.filter(item=>item.scrolling)
+            Rectangle {
+                required property var modelData
+                x:modelData.rect[0];y:modelData.rect[1]
+                width:modelData.rect[2];height:modelData.rect[3]
+                color:modelData.color
+            }
+        }
+        Repeater { model: root.scrollModel; delegate: nativeCell }
+        function syncOffset() {
+            if (visible && !moving && Math.abs(contentY-root.scrollPort.offset)>0.01)
+                contentY=root.scrollPort.offset
+        }
+        Component.onCompleted: syncOffset()
+        Connections { target:root; function onScrollPortChanged(){nativeScroll.syncOffset()} }
+        onMovementStarted: root.scrollMotionBegin()
+        onMovementEnded: {
+            if (visible)
+                root.scrollRequested(root.presentationToken,root.scrollPort.node,root.scrollPort.generation,contentY)
+            root.scrollMotionEnd()
+        }
+    }
+
+    Repeater {
+        model: root.pageIndicators
+        PageDot {
+            required property var modelData
+            objectName: "native-page-indicator-" + modelData.node
+            x:modelData.rect[0]; y:modelData.rect[1]
+            width:modelData.rect[2]; height:modelData.rect[3]
+            dotNumber:modelData.count
+            currentIndex:modelData.index
+            z: 10
+        }
+    }
+
+    // Passive native horizontal gesture handler is an ancestor of the
+    // actual child controls. A stationary tap still reaches its MouseArea.
+    DragHandler {
+        id: swipe
+        enabled: root.gesture && root.gesture.rect !== undefined
+        target: null
+        xAxis.enabled: true
+        yAxis.enabled: false
+        grabPermissions: PointerHandler.CanTakeOverFromItems | PointerHandler.CanTakeOverFromHandlersOfDifferentType
+        property bool tracking: false
+        onActiveChanged: {
+            if (active) {
+                const p=centroid.pressPosition
+                const r=root.gesture.rect
+                tracking=p.x>=r[0] && p.x<r[0]+r[2] && p.y>=r[1] && p.y<r[1]+r[3]
+                if (tracking) {
+                    root.swipeBegin(root.presentationToken,root.gesture.node,root.gesture.generation,p.x,p.y)
+                    root.swipeMove(centroid.position.x,centroid.position.y)
+                }
+            } else if (tracking) {
+                tracking = false
+                root.swipeEnd(centroid.position.x,centroid.position.y)
+            }
+        }
+        onActiveTranslationChanged: if (active && tracking) root.swipeMove(centroid.position.x,centroid.position.y)
+        onCanceled: if (tracking) { tracking = false; root.swipeCancel() }
+    }
+}

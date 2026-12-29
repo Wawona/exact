@@ -1,0 +1,11 @@
+native screen QSize(360, 330) QSize(360, 330) DPR 1 DPI 96
+toolkit DeviceSpecs true 30 0.2 host layout shape "flat-tire:30"
+qml: native reference shape true 30
+native safe projected key rects 19 accessible button names 19
+realized native toolkit gesture boundary 72 expected 72 root geometry 360 330
+actual native BorderGestureArea reserved left/top 72 right/down receipts 2
+native target "7" QPointF(160,149) rect QRectF(135,124 50x50)
+native pair result "Applied"
+native safe projected key rects 19 accessible button names 19
+verified result "7"
+capture root geometry 360 330 children 8

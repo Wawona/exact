@@ -1,0 +1,5 @@
+native screen QSize(360, 330) QSize(360, 330) DPR 1 DPI 96
+toolkit DeviceSpecs true 30 0.2 host layout shape "flat-tire:30"
+qml: native reference shape true 30
+actual toolkit reservation geometry mismatch
+QProcess: Destroyed while process ("/home/runner/work/Wawona/Wawona/exact/target/debug/examples/native_pair_driver") is still running.

@@ -1,0 +1,11 @@
+native screen QSize(400, 400) QSize(400, 400) DPR 1 DPI 96
+toolkit DeviceSpecs true 0 0.1 host layout shape "round"
+qml: native reference shape true 0
+native safe projected key rects 19 accessible button names 19
+realized native toolkit gesture boundary 40 expected 40 root geometry 400 400
+actual native BorderGestureArea reserved left/top 40 right/down receipts 2
+native target "7" QPointF(142,139.5) rect QRectF(110,107 64x65)
+native pair result "Applied"
+native safe projected key rects 19 accessible button names 19
+verified result "7"
+capture root geometry 400 400 children 8

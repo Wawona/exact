@@ -1,0 +1,25 @@
+{
+  "scope": "actual pinned Wawona product Contract and real Rust DataSource; native Qt desktop admission only",
+  "product_head": "3a44bbd879b741b4e048901352f24914069e3095",
+  "exact_head": "c9b6699ab4857f60b83701d0074546990ac09f35",
+  "gates": {
+    "grid": {
+      "exit": 5,
+      "log_sha256": "286dc437dae50017709e82affb4f74b4bb3d927ccb0fa181231e873b07fdaef4",
+      "native_capture_sha256": null
+    },
+    "scroll": {
+      "exit": 5,
+      "log_sha256": "deaef34fe036841817d833453810a12fc4c593fae9ac52e2c9068bc4d2d6a63d",
+      "native_capture_sha256": null
+    },
+    "list": {
+      "exit": 0,
+      "log_sha256": "c21e34b7013c4a8deb7a8fbe5d495112a296666cd790f8765e8aa0def917ef6b",
+      "native_capture_sha256": "3a07edb6b2cebd2161de52866a76e1d61dcc3b75208c05e7a1596d97f5e89c85"
+    }
+  },
+  "physical_watch": "not-run",
+  "wayland_frame": "not-run",
+  "transport": "not-run"
+}
