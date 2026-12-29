@@ -631,7 +631,14 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
                 self.normalize_native_contour(target)?;
                 self.native_contour_prepared=true;
             }
-            self.host.hold_presentation();
+            // In the new settled passive compositor, stock/shape geometry
+            // is prepared during the next actual stage, not while the
+            // display owns a staged frame. dispatch_native_scroll already
+            // marks the old scene stale (or unshown), so all old/unknown
+            // native actions and additional samples remain rejected. Hold
+            // only when stage_native_scroll_internal has validated the
+            // actual new frame. Legacy scroll/contour semantics stay intact.
+            if self.native_passive_shape.is_none(){self.host.hold_presentation();}
         }
         Ok(result)
     }
@@ -730,9 +737,18 @@ mod tests{
             let mut actual_widths=Vec::new();
             for offset in offsets{
                 let token=frame.model.scene;let port=frame.target;
+                let old_visible=visible_full_rows(&frame).into_iter().find_map(|r|match &r.item{NativeListItem::Action(a)=>Some(a.target),_=>None}).unwrap();
+                let unknown=exact_linux::NativeActionTarget{scene:NativeSceneIdentity{revision:token.revision.wrapping_add(0x1000_0000),..token},..old_visible};
                 session.acknowledge_native_list(token).unwrap();
+                assert_eq!(session.native_action(unknown,NativeActionRequest::Press).unwrap(),NativeActionResult::RejectedStale);
                 assert_eq!(session.native_scroll(token,port.node,port.generation,offset).unwrap(),NativeActionResult::Applied);
+                assert_eq!(session.native_action(old_visible,NativeActionRequest::Press).unwrap(),NativeActionResult::RejectedStale);
+                assert_eq!(session.native_action(unknown,NativeActionRequest::Press).unwrap(),NativeActionResult::RejectedStale);
+                assert_eq!(session.native_scroll(token,port.node,port.generation,offset+1.).unwrap(),NativeActionResult::RejectedStale);
                 frame=session.stage_native_scroll_scene().unwrap();
+                let next_visible=visible_full_rows(&frame).into_iter().find_map(|r|match &r.item{NativeListItem::Action(a)=>Some(a.target),_=>None}).unwrap();
+                assert_eq!(session.native_action(next_visible,NativeActionRequest::Press).unwrap(),NativeActionResult::RejectedStale);
+                assert_eq!(session.native_scroll(frame.model.scene,frame.target.node,frame.target.generation,offset+1.).unwrap(),NativeActionResult::RejectedStale);
                 assert!(session.native_passive_shape_active());
                 assert!((frame.target.offset as f64-offset).abs()<=1.);
                 check(&frame);
@@ -808,15 +824,19 @@ mod tests{
             if source.contains("Other"){
                 assert!(scene.rows.iter().any(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Other")));
                 let token=scene.model.scene;let port=scene.target;
+                let old=visible_full_rows(&scene).into_iter().find_map(|r|match &r.item{NativeListItem::Action(a)=>Some(a.target),_=>None}).unwrap();
                 session.acknowledge_native_list(token).unwrap();
                 let end=(port.content_height-port.port.h as f32).max(0.)as f64;
                 assert_eq!(session.native_scroll(token,port.node,port.generation,end).unwrap(),NativeActionResult::Applied);
+                assert_eq!(session.native_action(old,NativeActionRequest::Press).unwrap(),NativeActionResult::RejectedStale);
+                assert_eq!(session.native_scroll(token,port.node,port.generation,end-1.).unwrap(),NativeActionResult::RejectedStale);
                 let at_end=session.stage_native_scroll_scene().unwrap();
                 assert!(!session.native_passive_shape_active());
                 assert_eq!(at_end.target.port,port.port);
                 let other=visible_full_rows(&at_end).into_iter().find_map(|r|match &r.item{
                     NativeListItem::Action(a)if a.label=="Other"=>Some(a.target),_=>None
                 }).unwrap();
+                assert_eq!(session.native_action(other,NativeActionRequest::Press).unwrap(),NativeActionResult::RejectedStale);
                 session.acknowledge_native_list(at_end.model.scene).unwrap();
                 assert_eq!(session.native_action(other,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
                 let selected=session.stage_native_scroll_scene().unwrap();

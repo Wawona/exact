@@ -176,7 +176,13 @@ impl NativeAdaptiveViewportShell {
             ||!zero(style.padding[1])||!zero(style.padding[3])
             ||!zero(style.border)||style.painted_border()!=[0.;4]
             ||!zero(style.limits[0][0])||style.limits[1][0]!=StyleValue::Auto
-            ||style.position!=0
+            // Contract's all-host containing-block lowering deliberately
+            // gives ScrollView implied relative position. It is still
+            // normal flow and its zero-offset origin is verified by the
+            // real solver. Never admit an authored positioned shell,
+            // sticky/absolute placement or explicit relative offset.
+            ||!(style.position==0||style.position==1&&!style.written(StylePropId::POSITION))
+            ||style.insets!=[StyleValue::Auto;4]
         {return Err(CoreFault::InvalidPlan);}
         // Explicit original fill/auto is resolved against the physical shell
         // basis. Negative signed margin is a real layout placement, not an

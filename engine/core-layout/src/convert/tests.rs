@@ -702,6 +702,36 @@ fn measured_passive_viewport_shell_expands_actual_scroll_without_changing_safe_h
     session.turn(|t|t.present_native_adaptive_presentation(&[(scroll,None)])).unwrap();
     assert_eq!(session.layout_output(scroll).unwrap().rect,original);
     assert_eq!(session.computed_style(scroll).unwrap().width,StyleValue::Percent(10_000));
+    // Match the actual Contract scroll containing-block lowering: implied
+    // relative position, no offsets. The old static-only guard refused it.
+    session.turn(|t|t.set_style_value(scroll,StylePropId::POSITION,
+        Some(StyleOperand::Implied(StyleValue::Keyword(1))))).unwrap();
+    let positioned=session.computed_style(scroll).unwrap();
+    assert_eq!(positioned.position,1);
+    assert!(!positioned.written(StylePropId::POSITION));
+    assert_eq!(positioned.insets,[StyleValue::Auto;4]);drop(positioned);
+    session.turn(|t|t.present_native_adaptive_presentation(&[(scroll,Some(patch))])).unwrap();
+    assert_eq!(session.layout_output(scroll).unwrap().rect,applied.rect);
+    assert_eq!(session.layout_output(header).unwrap().rect,fixed_header);
+    session.turn(|t|t.present_native_adaptive_presentation(&[(scroll,None)])).unwrap();
+    assert_eq!(session.layout_output(scroll).unwrap().rect,original);
+    // Authored explicit relative is not an implied native containing block;
+    // sticky/absolute and relative offset remain genuine refusals.
+    session.turn(|t|t.set_style_value(parent,StylePropId::POSITION,value(StyleValue::Keyword(1)))).unwrap();
+    for position in [1,2,3]{
+        session.turn(|t|t.set_style_value(scroll,StylePropId::POSITION,value(StyleValue::Keyword(position)))).unwrap();
+        let before=session.layout_output(scroll).unwrap().rect;
+        assert!(session.turn(|t|t.present_native_adaptive_presentation(&[(scroll,Some(patch))])).is_err());
+        assert_eq!(session.layout_output(scroll).unwrap().rect,before);
+    }
+    session.turn(|t|{
+        t.set_style_value(scroll,StylePropId::POSITION,Some(StyleOperand::Implied(StyleValue::Keyword(1))))?;
+        t.set_style_value(scroll,StylePropId::TOP,value(StyleValue::Length(64)))
+    }).unwrap();
+    let offset=session.layout_output(scroll).unwrap().rect;
+    assert!(session.turn(|t|t.present_native_adaptive_presentation(&[(scroll,Some(patch))])).is_err());
+    assert_eq!(session.layout_output(scroll).unwrap().rect,offset);
+    session.turn(|t|t.set_style_value(scroll,StylePropId::TOP,None)).unwrap();
     session.turn(|t|t.set_style_value(scroll,StylePropId::WIDTH,value(StyleValue::Length(150*64)))).unwrap();
     let fixed=session.layout_output(scroll).unwrap().rect;
     assert!(session.turn(|t|t.present_native_adaptive_presentation(&[(scroll,Some(patch))])).is_err());
