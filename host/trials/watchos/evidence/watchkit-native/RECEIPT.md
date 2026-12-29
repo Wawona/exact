@@ -26,3 +26,10 @@ text entry, long list scrolling, density, accessibility, release size and
 timing, product scenes, physical watch and Store eligibility remain open.
 No App Store/physical-device claim. No assertion that native stock widget
 style automatically meets Wawona's quality bar.
+
+Search fixture subsequently installed using the identical executable and
+compiled Search.plan (SHA256 31bfc19d9faac164fe169a980339a5c7f3144166bb5ec5eb6c96c616fe9db6b6).
+Signed and launched successfully PID 71809, capture shows Search, empty Query,
+and disabled Clear. SHA256 9165d222189dea2c10565df550a629da64c279b3d53a336b5ae8ff5f5d32a8b2.
+No simulated user tap or actual system text entry was attempted because
+Astra was using Device Hub for iPad testing. Simulator was shut down.
