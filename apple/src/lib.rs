@@ -54,6 +54,8 @@ mod revision;
 ))]
 mod settings;
 mod snapshot;
+#[cfg(all(target_os = "watchos", exact_native, exact_canvas_images, not(exact_core_no_std)))]
+mod watch_projection;
 #[cfg(not(exact_core_no_std))]
 pub mod window;
 pub use exact_core_plan::NativeBand;

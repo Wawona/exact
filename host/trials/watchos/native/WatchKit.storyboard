@@ -2,7 +2,7 @@
 <document type="com.apple.InterfaceBuilder.WatchKit.Storyboard" version="3.0" toolsVersion="16096" targetRuntime="watchKit" propertyAccessControl="none" useAutolayout="YES" initialViewController="watch-controller">
  <dependencies><deployment identifier="watchOS"/><plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="16087"/></dependencies>
  <scenes><scene sceneID="watch-scene"><objects>
- <controller id="watch-controller" customClass="ExactWatchController" customModule="ExactWatchKit" customModuleProvider="target">
+ <controller identifier="ExactWatchPage" id="watch-controller" customClass="ExactWatchController" customModule="ExactWatchKit" customModuleProvider="target">
  <items>
  <label text="Loading" id="status-label"/>
  <table id="native-table">

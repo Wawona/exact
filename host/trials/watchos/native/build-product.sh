@@ -43,7 +43,9 @@ cp "$EXACT_ROOT/apple/include/Session.h" "$OUT/headers/Session.h"
 cp "$NATIVE/WatchSession.h" "$OUT/headers/WatchSession.h"
 xcrun --sdk watchsimulator ibtool --compile "$APP/WatchKit.storyboardc" "$NATIVE/WatchKit.storyboard" --target-device watch --minimum-deployment-target 26.0
 cp "$APP/WatchKit.storyboardc/Interface.plist" "$APP/Interface.plist"
-xcrun --sdk watchsimulator swiftc -target arm64-apple-watchos26.0-simulator -module-name ExactWatchKit -I "$OUT/headers" -import-objc-header "$OUT/headers/WatchSession.h" "$OUT/headers/Scene.swift" "$OUT/headers/SceneAccessibility.swift" "$NATIVE/WatchDriver.swift" "$NATIVE/WatchKitApp.swift" "$NATIVE/WatchSymbolInk.swift" "$TARGET/aarch64-apple-watchos-sim/debug/libexact_apple_session.a" -framework WatchKit -o "$APP/ExactWatchKit"
+SWIFT_FLAGS=()
+if [[ "${EXACT_WATCH_TEST_RECEIPT:-0}" == 1 ]]; then SWIFT_FLAGS+=(-D EXACT_WATCH_TEST_RECEIPT); fi
+xcrun --sdk watchsimulator swiftc "${SWIFT_FLAGS[@]}" -target arm64-apple-watchos26.0-simulator -module-name ExactWatchKit -I "$OUT/headers" -import-objc-header "$OUT/headers/WatchSession.h" "$OUT/headers/Scene.swift" "$OUT/headers/SceneAccessibility.swift" "$NATIVE/WatchDriver.swift" "$NATIVE/WatchKitApp.swift" "$NATIVE/WatchSymbolInk.swift" "$TARGET/aarch64-apple-watchos-sim/debug/libexact_apple_session.a" -framework WatchKit -o "$APP/ExactWatchKit"
 cp "$NATIVE/WatchKitInfo.plist" "$APP/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier dev.exact.wawona.watch.product' -c 'Set :CFBundleName Wawona' "$APP/Info.plist"
 cp "$PLAN/watch.plan" "$PLAN/app.ibc" "$APP/"

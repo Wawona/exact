@@ -1,18 +1,32 @@
 # Experimental Exact 3 WatchKit product carrier
 This is an experimental reusable native presenter, not an independent Wawona app,
-routing model, WebView, or SwiftUI UI. It uses the actual Contract plan and compiled
+routing model, WebView, or SwiftUI UI. The Rust applied Exact scene owns row
+admission, native chrome, live targets, values, grouping and selected state.
+WatchKit binds that bounded Rust projection; it does not read product routes,
+test IDs, or catalog data independently. It uses the actual Contract plan and compiled
 Ibex application code; real WKInterfaceTable, WKInterfaceButton, WKInterfaceSwitch
 and system WatchKit text input handle interaction.
 
 ## Verified scope
-- Wawona shared Contract: 4a1836522894c3a298093e9f272d90530ceccec1.
+- Wawona shared Contract: 4c0c672e8a97a38c6e808922c1898a8725791df4.
 - Exact upstream base: 545a90a843e24a9936dac07cdd1517d0addc7348.
 - Apple Watch SE 3 40 mm, watchOS 27.2 ARM64 simulator; Xcode 27.3.
 - Native app compiled, signed, installed, launched. Native AX taps traversed
   Machines, machine detail, Back, menu, Settings, Display, Back, Machines,
   Search, WatchKit Scribble input. HDR native switch 1→0, back/reopen showed 0,
-  then restored 1. Seed catalog profiles are the actual app.ts seed, not live
-  remote sessions. No private user data.
+  then restored 1 in the earlier product carrier. The current native navigation
+  regression passes ten real states: Machines → first detail → system Back →
+  second detail → system Back → Options → Settings → Display → system Back →
+  system Back. Read-only actual shared seed catalog; no remote session or personal data.
+- Plan-only causal test: the original capability plan produces the body Back
+  row; the shared id="back" plan-only correction produces the system
+  BackButton. The compiled unsigned Mach-O SHA256 is identical
+  `4922315ac6e27f4e9a84f5e8375a43d507bc179bf167b2de304ba7a26b98ce5d`
+  and app.ibc is unchanged. Both bundles were signed and installed separately.
+- Rust actual shared contract semantic matrix: four tests pass, including
+  typed Chrome.back equality for watchos, wearos, asteroidos and compact Web,
+  capability revocation and nonwatch behavior. Synthetic readiness tests do
+  not imply real native presenter support.
 - Direct binary dependency list has WatchKit/UIKit/CoreText, no SwiftUI.
 - Static library and app are debug builds; no size/speed release acceptance.
 
@@ -29,8 +43,15 @@ nightly watch target and Xcode SDK installed:
     xcrun simctl launch <watch-simulator-udid> dev.exact.wawona.watch.product
     xcrun simctl io <watch-simulator-udid> screenshot /path/to/isolated-output/catalog.png
 
-Native title and toolbar semantics are projected from the existing Scene Chrome,
-route and accessibility side tables. The exact session remains authoritative.
+Native title and toolbar semantics are projected in Rust from the existing
+Scene Chrome, route and accessibility side tables. The exact session remains
+authoritative. Stock `WKInterfaceController` push/pop presents the native
+system Back button only for a live typed Chrome.back action. The native
+controller stack retains only view identities; popping dispatches the
+authoritative live Exact target, then projects the resulting scene. Back is
+not identified by a string or icon. A same-node Chrome.back/ChromeItem is
+deduplicated; duplicate projected identities refuse the turn. The body Back
+row remains a fallback if no native stack exists (e.g. an initial deep link).
 Controlled dialogs are not rendered as hidden ordinary rows. A requested modal
 is refused until a native WatchKit modal carrier exists. Native compositor
 surfaces (Wayland) remain unadmitted on this host.
@@ -41,5 +62,19 @@ controls, native search text commit and filtering (system input opened but
 automation could not type into system Scribble), physical Digital Crown and
 accessibility validation, complete adaptive safe geometry across real Apple
 Watch models, independent visual grade, release size and performance, and
-real Wayland presentation. Current navigation uses an explicit native table
-Back action; native WatchKit controller-stack navigation needs qualification.
+real Wayland presentation. The public WatchKit controller API owns its title/clock and back affordance;
+no arbitrary custom toolbar item API exists in the documented native
+interface. Add/Menu remain stock content controls. The stock table provides
+native scrolling and OS edge behavior, but WatchKit offers scroll-top/bottom
+notifications, not continuous row offsets; continuous contour morph cannot
+be claimed from this implementation. Do not intercept Crown focus or use
+private APIs to mimic it. Larger size/OS-version captures, physical Crown,
+swipe-back, interruption/recovery, form and durable state gates remain open.
+The native toolkit text measurement/row sizing binding is not yet fully
+shared across hosts. Debug projection/diagnostic receipt logging is compiled
+only when explicitly enabled with EXACT_WATCH_TEST_RECEIPT on a simulator.
+
+Official API references:
+- https://developer.apple.com/documentation/watchkit/navigating-between-scenes
+- https://developer.apple.com/documentation/watchkit/wkinterfacecontroller
+- https://developer.apple.com/documentation/watchos-apps/supporting-multiple-watch-sizes

@@ -45,85 +45,186 @@ private func measureText(
   @IBAction func changed(_ value: Bool) { change?(value) }
 }
 
+// One actor-owned Exact session. This coordinator retains native view identity
+// only, never product route/state. WatchKit's push/pop controls remain system UI.
+@MainActor final class WatchNavigation {
+  private let driver = WatchDriver(plan:Bundle.main.bundleURL.appendingPathComponent("watch.plan"),measure:measureText)
+  private struct NativeEntry {
+    weak var controller: ExactWatchController?
+    var frame: WatchFrame?
+  }
+  private var stack = [NativeEntry]()
+  private var pending: (frame:WatchFrame, finish:CheckedContinuation<Void,Error>)?
+  private var replacement = false
+  private var queuedBack = false
+  private var clock: Task<Void,Never>?
+  private(set) var busy = false
+  private(set) var terminal = false
+  private var latest: WatchFrame?
+  private func same(_ a:WatchFrame?,_ b:WatchFrame)->Bool {
+    guard let a else {return false}
+    return a.route==b.route && a.visit==b.visit && a.back?.id==b.back?.id
+  }
+  func attach(_ controller:ExactWatchController) {
+    stack.append(NativeEntry(controller:controller,frame:nil))
+  }
+  func isActive(_ controller:ExactWatchController)->Bool { stack.last?.controller === controller }
+  func deactivate(_ controller:ExactWatchController) {
+    if isActive(controller) {clock?.cancel()}
+  }
+  func appeared(_ controller:ExactWatchController) {
+    guard !terminal, let i=stack.firstIndex(where:{$0.controller === controller}) else{return}
+    if i<stack.count-1 {
+      // WatchKit popped; the parent now really appeared. No guessed tap or
+      // app-specific destination. The current Exact back target is authoritative.
+      stack.removeSubrange((i+1)..<stack.count)
+      if pending == nil {
+        controller.hideForTransition()
+        queuedBack=true
+        if !busy {consumeBack()}
+        return
+      }
+    }
+    if replacement, pending != nil {
+      replacement=false
+      controller.pushController(withName:"ExactWatchPage",context:self)
+      return
+    }
+    if let next=pending {
+      pending=nil
+      do {try apply(next.frame,to:controller);next.finish.resume()}
+      catch {next.finish.resume(throwing:error)}
+      return
+    }
+    if latest != nil && !busy {post(.wake,from:controller)}
+  }
+  private func consumeBack() {
+    guard queuedBack,!busy,let controller=stack.last?.controller else{return}
+    queuedBack=false
+    guard let target=latest?.back?.target else {fail("Native back has no admitted Exact target");return}
+    post(.press(target),from:controller,returning:true)
+  }
+  private func fail(_ message:String) {
+    terminal=true;clock?.cancel()
+    stack.last?.controller?.fail(message)
+  }
+  func post(_ event:WatchEvent,from controller:ExactWatchController,returning:Bool=false) {
+    guard !busy,!terminal,isActive(controller) else{return}
+    busy=true;clock?.cancel()
+    Task { @MainActor [weak self] in
+      guard let self else{return}
+      defer {self.busy=false;self.consumeBack()}
+      do {
+        var next=try await self.driver.send(event)
+        if next==nil && returning {throw WatchRefusal("Native back was not accepted.")}
+        for _ in 0..<12 {
+          guard let frame=next else{break}
+          try await self.show(frame)
+          next=try await self.driver.send(.shown(frame.ack))
+        }
+        guard next==nil else{throw WatchRefusal("Native scene acknowledgement limit exceeded.")}
+        if let delay=await self.driver.deadline() {
+          self.clock=Task { @MainActor [weak self] in
+            try? await Task.sleep(for:.milliseconds(max(1,min(delay,60_000))))
+            guard !Task.isCancelled,let self,let active=self.stack.last?.controller else{return}
+            self.post(.wake,from:active)
+          }
+        }
+      } catch {self.fail(String(describing:error))}
+    }
+  }
+  private func apply(_ frame:WatchFrame,to controller:ExactWatchController) throws {
+    guard isActive(controller) else{throw WatchRefusal("Inactive WatchKit controller.")}
+    try controller.render(frame,stockBack:stack.count>1)
+    stack[stack.count-1].frame=frame
+    latest=frame
+  }
+  private func show(_ frame:WatchFrame) async throws {
+    guard let controller=stack.last?.controller else{throw WatchRefusal("Missing WatchKit controller.")}
+    if same(stack.last?.frame,frame) || latest==nil {
+      try apply(frame,to:controller);return
+    }
+    if stack.count>1,
+       let index=stack.dropLast().lastIndex(where:{same($0.frame,frame)}) {
+      try await withCheckedThrowingContinuation { continuation in
+        pending=(frame,continuation)
+        if index==0 {controller.popToRootController()} else {controller.pop()}
+      }
+      return
+    }
+    if frame.back==nil {
+      if stack.count>1 {
+        try await withCheckedThrowingContinuation {continuation in pending=(frame,continuation);controller.popToRootController()}
+      } else {try apply(frame,to:controller)}
+      return
+    }
+    // A temporary same-route screen (e.g. an options pane) is replaced by
+    // another route instead of leaving a ghost page under the new destination.
+    let previous=stack.count>1 ? stack[stack.count-2].frame : nil
+    let current=stack.last?.frame
+    if stack.count>1,previous?.route==current?.route,previous?.visit==current?.visit,
+       current?.route != frame.route {
+      try await withCheckedThrowingContinuation {continuation in
+        pending=(frame,continuation);replacement=true;controller.pop()
+      }
+    } else {
+      try await withCheckedThrowingContinuation {continuation in
+        pending=(frame,continuation);controller.pushController(withName:"ExactWatchPage",context:self)
+      }
+    }
+  }
+}
+
 @MainActor final class ExactWatchController: WKInterfaceController {
   @IBOutlet var table: WKInterfaceTable!
   @IBOutlet var status: WKInterfaceLabel!
-  private lazy var driver = WatchDriver(plan: Bundle.main.bundleURL.appendingPathComponent("watch.plan"),
-                                       measure: measureText)
+  private var navigation: WatchNavigation!
   private var frame: WatchFrame?
   private var rowTypes = [String]()
   private var rowIDs = [UInt32]()
-  private var busy = false
-  private var terminal = false
-  private var clock: Task<Void,Never>?
+  private var busy:Bool {navigation.busy}
+  private var terminal:Bool {navigation.terminal}
   override func didDeactivate() {
     super.didDeactivate()
-    clock?.cancel()
+    navigation?.deactivate(self)
   }
-  override func willActivate() {
-    super.willActivate()
-    if frame != nil { post(.wake) }
+  override func didAppear() {
+    super.didAppear()
+    navigation?.appeared(self)
   }
-
   override func awake(withContext context: Any?) {
-    super.awake(withContext: context)
-    let screen = WKInterfaceDevice.current().screenBounds.size
-    // WatchKit lays out native rows in its own usable content region, not a
-    // custom pixel canvas. The measured Contract viewport is still shared.
-    post(.size(WatchSize(width: Float(screen.width), height: Float(screen.height), font: 17)))
-  }
-
-  private func fail(_ message: String) {
-    NSLog("Watch product refusal: %@", message)
-    try? message.write(to: FileManager.default.temporaryDirectory.appendingPathComponent("watch-refusal.txt"), atomically:true, encoding:.utf8)
-    clock?.cancel()
-    terminal = true
-    table.setHidden(true)
-    status.setText(message)
-    status.setHidden(false)
-  }
-
-  private func post(_ event: WatchEvent) {
-    guard !busy, !terminal else { return }
-    busy = true
-    clock?.cancel()
-    Task { @MainActor [weak self] in
-      guard let self else { return }
-      defer { self.busy = false }
-      do {
-        var pending = try await self.driver.send(event)
-        for _ in 0..<12 {
-          guard let next = pending else { break }
-          try self.render(next)
-          // Acknowledge the applied native projection, not a fabricated GPU-present timestamp.
-          pending = try await self.driver.send(.shown(next.ack))
-        }
-        if let delay = await self.driver.deadline() {
-          self.clock = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(max(1,min(delay,60_000))))
-            guard !Task.isCancelled else { return }
-            self?.post(.wake)
-          }
-        }
-      } catch { self.fail(String(describing: error)) }
+    super.awake(withContext:context)
+    let parent=context as? WatchNavigation
+    navigation=parent ?? WatchNavigation()
+    navigation.attach(self)
+    if parent==nil {
+      let screen=WKInterfaceDevice.current().screenBounds.size
+      post(.size(WatchSize(width:Float(screen.width),height:Float(screen.height),font:17)))
     }
   }
+  fileprivate func hideForTransition() {table.setHidden(true);status.setText("");status.setHidden(false)}
+  fileprivate func fail(_ message: String) {
+    #if EXACT_WATCH_TEST_RECEIPT && targetEnvironment(simulator)
+    NSLog("Watch product refusal: %@", message)
+    try? message.write(to:FileManager.default.temporaryDirectory.appendingPathComponent("watch-refusal.txt"),atomically:true,encoding:.utf8)
+    #endif
+    table.setHidden(true)
+    status.setText("Unable to open this view. Reopen Wawona.")
+    status.setHidden(false)
+  }
+  private func post(_ event:WatchEvent) {navigation.post(event,from:self)}
 
   override func table(_ table: WKInterfaceTable, didSelectRowAt rowIndex: Int) {
     (table.rowController(at:rowIndex) as? ExactActionRow)?.activate?()
   }
 
-  private func render(_ next: WatchFrame) throws {
+  fileprivate func render(_ next: WatchFrame,stockBack:Bool) throws {
     setTitle(next.title ?? "")
-    let items = next.items.filter { !$0.hidden }
-    var rows = [[WatchItem]]()
-    for item in items {
-      if let previous = rows.last?.first, rows.last?.count == 1,
-         previous.iconOnly, item.iconOnly, previous.parent == item.parent,
-         previous.frame.width <= 48, item.frame.width <= 48,
-         abs(previous.frame.minY - item.frame.minY) < 1 {
-        rows[rows.count - 1].append(item)
-      } else { rows.append([item]) }
+    // Suppress the body action only while the native controller stack actually
+    // supplies Back. The underlying Exact target still owns the action.
+    let rows = next.rows.compactMap { group -> [WatchItem]? in
+      let visible=stockBack ? group.filter{!$0.navigationBack}:group
+      return visible.isEmpty ? nil : visible
     }
     guard rows.count <= 128 else { throw WatchRefusal("WatchKit trial row limit exceeded.") }
     let types = rows.map { $0.count == 2 ? "pair" : ($0[0].toggle != nil ? "switch" : ($0[0].target == nil ? "label" : "action")) }
@@ -191,7 +292,10 @@ private func measureText(
           self.post(.control(target,value ? "true" : "false"))
         }
       } else if let target = item.target, let row = native as? ExactActionRow {
-        row.label.setAttributedText(NSAttributedString(string:item.isField && item.title.isEmpty ? name : item.title,
+        // Native chrome back uses a concise visual label. Keep the exact action
+        // accessible name and live scene target; never introduce a second route.
+        let display = item.navigationBack ? "Back" : (item.isField && item.title.isEmpty ? name : item.title)
+        row.label.setAttributedText(NSAttributedString(string:display,
           attributes:[.font:UIFont.preferredFont(forTextStyle:.subheadline)]))
         row.icon.setImage(item.icon.isEmpty ? nil : UIImage(systemName:item.icon))
         row.icon.setHidden(item.icon.isEmpty)
@@ -200,11 +304,12 @@ private func measureText(
           row.icon.setTintColor(UIColor(red:CGFloat((packed >> 24) & 255)/255,green:CGFloat((packed >> 16) & 255)/255,blue:CGFloat((packed >> 8) & 255)/255,alpha:CGFloat(packed & 255)/255))
         } else { row.icon.setTintColor(nil) }
         let textWidth = WKInterfaceDevice.current().screenBounds.width - (item.icon.isEmpty ? 20 : 42)
-        let rowBody = NSAttributedString(string:item.title,attributes:[.font:UIFont.preferredFont(forTextStyle:.subheadline)])
+        let rowBody = NSAttributedString(string:display,attributes:[.font:UIFont.preferredFont(forTextStyle:.subheadline)])
         let framesetter = CTFramesetterCreateWithAttributedString(rowBody)
         let rowSize = CTFramesetterSuggestFrameSizeWithConstraints(framesetter,CFRange(),nil,
           CGSize(width:textWidth,height:.greatestFiniteMagnitude),nil)
-        row.group.setHeight(max(40,ceil(rowSize.height)+14))
+        row.group.setHeight(item.navigationBack ? 44 : max(40,ceil(rowSize.height)+14))
+        row.group.setBackgroundColor(item.navigationBack ? .clear : nil)
         row.label.setVerticalAlignment(.center)
         row.icon.setVerticalAlignment(.center)
         row.group.setAccessibilityLabel(name)
@@ -248,6 +353,7 @@ private func measureText(
     }
     frame = next
     status.setHidden(true)
+    table.setHidden(false)
   }
 }
 

@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub struct Held {
     pub(crate) scene: Snapshot,
+    #[cfg(all(target_os = "watchos", exact_native, exact_canvas_images, not(exact_core_no_std)))]
+    pub(crate) watch_projection: Vec<u8>,
     grid: exact_scene::PixelGrid,
     stack: UnsafeCell<Vec<u32>>,
     order: UnsafeCell<Vec<u32>>,
