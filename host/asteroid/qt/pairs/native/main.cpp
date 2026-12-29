@@ -790,10 +790,10 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
             });
         } else scheduleCapture();
     });
-    bool waiting=false;
+    bool waiting=false, nativeDragInProgress=false;
     std::function<void()> driveExact;
     driveExact=[&]{
-        if(waiting || captureScheduled || bridge.nativeMotionActive() || !bridge.presentationAcknowledged()) return;
+        if(waiting || captureScheduled || nativeDragInProgress || bridge.nativeMotionActive() || !bridge.presentationAcknowledged()) return;
         if(nextAction<actions.size()){
             auto label=actions[nextAction];
             if(label.startsWith("wait:")){
@@ -820,12 +820,43 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                 if(++scrollBottomAttempts>5){qCritical()<<"native kinetic scroll failed to reach requested edge"<<offset<<maximum;app.exit(27);return;}
                 const QPoint a(r[0].toInt()+r[2].toInt()/2,r[1].toInt()+r[3].toInt()*(toBottom?0.86:0.16));
                 const QPoint b(a.x(),r[1].toInt()+r[3].toInt()*(toBottom?0.16:0.86));
+                const bool paced=qgetenv("EXACT_WATCH_CONTOUR_PROFILE")=="1";
+                nativeDragInProgress=paced;
                 QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,a,10);
                 const int steps=normal?18:6,stepDelay=normal?20:12;
                 QElapsedTimer dragClock;dragClock.start();
-                for(int i=1;i<=steps;++i) QTest::mouseMove(&view,a+(b-a)*i/steps,stepDelay);
-                QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,b,10);
-                qInfo()<<"actual native scroll drag"<<a<<b<<"pace"<<(normal?"normal":"fast")<<"actual_ms"<<dragClock.elapsed();
+                qint64 previousMs=0;
+                for(int i=1;i<=steps;++i){
+                    int eventDelta=stepDelay;
+                    if(paced){
+                        // Qt 6 QWindow QTest mouse delay advances simulated
+                        // event timestamps only, not real elapsed time. Let
+                        // the real native event loop run to each monotonic
+                        // deadline (no catch-up burst) and keep timestamps coherent.
+                        const qint64 target=previousMs+stepDelay;
+                        while(true){
+                            const qint64 remaining=target-dragClock.elapsed();
+                            if(remaining<=0)break;
+                            QTest::qWait(int(qMin<qint64>(remaining,5)));
+                        }
+                        const qint64 actualMs=dragClock.elapsed();
+                        eventDelta=int(qMax<qint64>(1,actualMs-previousMs));
+                        previousMs=actualMs;
+                    }
+                    QTest::mouseMove(&view,a+(b-a)*i/steps,eventDelta);
+                    if(paced){
+                        auto *portItem=findVisualItem(view.rootObject(),QStringLiteral("native-scroll-port"));
+                        if(!portItem){qCritical()<<"paced native pointer gesture lost scroll viewport";app.exit(31);return;}
+                        qInfo()<<"actual paced native pointer sample"<<i<<"elapsed_ms"<<dragClock.elapsed()
+                            <<"event_delta_ms"<<eventDelta<<"content_y"<<portItem->property("contentY").toDouble();
+                    }
+                }
+                QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,b,paced?int(qMax<qint64>(1,dragClock.elapsed()-previousMs)):10);
+                const auto actualMs=dragClock.elapsed();
+                if(paced && actualMs<qint64(steps)*stepDelay){qCritical()<<"native pointer gesture elapsed less than requested real pace";app.exit(31);return;}
+                nativeDragInProgress=false;
+                qInfo()<<"actual native scroll drag"<<a<<b<<"pace"<<(normal?"normal":"fast")<<"actual_ms"<<actualMs;
+                if(paced)QTimer::singleShot(0,&app,[&]{driveExact();});
                 return;
             }
             if(label=="swipe:left"||label=="swipe:right"){
