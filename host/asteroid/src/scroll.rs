@@ -833,11 +833,57 @@ mod tests{
                 let at_end=session.stage_native_scroll_scene().unwrap();
                 assert!(!session.native_passive_shape_active());
                 assert_eq!(at_end.target.port,port.port);
-                let other=visible_full_rows(&at_end).into_iter().find_map(|r|match &r.item{
-                    NativeListItem::Action(a)if a.label=="Other"=>Some(a.target),_=>None
+                assert_eq!(f64::from(at_end.target.offset),end);
+                assert_eq!(at_end.target.content_height,port.content_height);
+                let (other_row,other)=at_end.rows.iter().find_map(|r|match &r.item{
+                    NativeListItem::Action(a)if a.label=="Other"=>Some((r,a.target)),_=>None
                 }).unwrap();
+                assert!(other_row.scrolling);
+                // The diagnostic showed an actual full final row on a fractional
+                // scroll extent. Combining snapped row geometry with a raw logical
+                // offset made the old test oracle miss this row by 0.3125px.
+                assert_eq!((other_row.rect.y+other_row.rect.h)as f32
+                    -(at_end.target.offset+at_end.target.port.h as f32),0.3125);
+                assert!(!visible_full_rows(&at_end).iter().any(|r|matches!(&r.item,NativeListItem::Action(a)if a.target==other)));
+                let snapshot=session.host.snapshot();
+                let (px,py,pw,ph)=snapshot.window_frame(port.node).unwrap();
+                assert_eq!(Rect::snap(px,py,pw,ph),at_end.target.port);
+                let (x,y,w,h)=snapshot.window_frame(other.node).unwrap();
+                let actual_y=y-at_end.target.offset;
+                assert!(x>=px&&x+w<=px+pw&&actual_y>=py&&actual_y+h<=py+ph,
+                    "unsnapped row must fit the actual raw logical scroll port");
+                let expected=Rect::snap(x,y-at_end.target.offset.round(),w,h);
+                let (pending,painted)=session.pending_native_list.as_ref().unwrap();
+                let guard=session.pending_scroll_guard.as_ref().unwrap();
+                assert_eq!(*pending,at_end.model.scene);
+                assert_eq!(guard.scene,at_end.model.scene);
+                let shown=painted.controls.iter().find(|c|c.node==other.node).unwrap();
+                assert_eq!(shown.rect,expected);
+                assert_eq!(shown.rect.intersect(at_end.target.port),shown.rect);
+                assert_eq!(shown.rect.intersect(shown.clip),shown.rect);
+                assert!(!shown.pointer_ignored&&session.safe_native_rect(shown.rect));
+                assert!(guard.visible.contains(&other.node));
+
+                // Do not turn the old rounding error into permissive overlap.
+                // The immediately preceding visible edge row is only partially
+                // painted and must not be actionable, even in the safe region.
+                let partial=at_end.rows.iter().find_map(|r|match &r.item{
+                    NativeListItem::Action(a)if a.label=="Entry 11"=>Some(a.target),_=>None
+                }).unwrap();
+                let clipped=painted.controls.iter().find(|c|c.node==partial.node).unwrap();
+                let intersection=clipped.rect.intersect(clipped.clip);
+                assert!(!intersection.is_empty());
+                assert_ne!(intersection,clipped.rect);
+                assert!(session.safe_native_rect(clipped.rect));
+                assert!(!guard.visible.contains(&partial.node));
+                println!("mixed fractional end {end}, rounded row {:?}, actual clip {:?}, partial intersection {:?}; original token {:?}, new token {:?}",
+                    shown.rect,shown.clip,intersection,token,at_end.model.scene);
+                // A pure scroll can retain the same engine revision; the
+                // independent native activation/presentation epoch is the
+                // subsequent motion gate, not claimed by this settled test.
                 assert_eq!(session.native_action(other,NativeActionRequest::Press).unwrap(),NativeActionResult::RejectedStale);
                 session.acknowledge_native_list(at_end.model.scene).unwrap();
+                assert_eq!(session.native_action(partial,NativeActionRequest::Press).unwrap(),NativeActionResult::RejectedUnavailable);
                 assert_eq!(session.native_action(other,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
                 let selected=session.stage_native_scroll_scene().unwrap();
                 assert!(selected.model.items.iter().any(|i|matches!(i,NativeListItem::Text{label,..}if label=="Selected 99")));
