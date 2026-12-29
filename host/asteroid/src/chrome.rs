@@ -7,29 +7,50 @@ use crate::{SafeSpan,WatchRegion};
 
 /// An integer logical-pixel rectangle with exclusive right/bottom.
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub struct NativeChromeRect { pub x:u32,pub y:u32,pub w:u32,pub h:u32 }
+pub struct NativeChromeRect {
+    /// Left logical coordinate.
+    pub x:u32,
+    /// Top logical coordinate.
+    pub y:u32,
+    /// Width in logical pixels.
+    pub w:u32,
+    /// Height in logical pixels.
+    pub h:u32,
+}
 
 /// Measured native dimensions. All sizes include actual native text bounds
 /// or control hit bounds, not the smaller visual glyph. Explicit title
 /// absence is distinct from an unmeasured or empty title.
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct NativeChromeRequest {
+    /// Optional measured title width and height.
     pub title:Option<[u32;2]>,
+    /// Number of leading actions.
     pub leading:u32,
+    /// Number of trailing actions.
     pub trailing:u32,
+    /// Actual minimum control width and height, including the hit bounds.
     pub target:[u32;2],
+    /// Minimum horizontal space between action targets.
     pub horizontal_gap:u32,
+    /// Minimum separation between title, action chord and body.
     pub vertical_gap:u32,
+    /// Horizontal safety padding at the silhouette and occlusions.
     pub in_band_padding:u32,
+    /// Minimum useful width required by the body content.
     pub minimum_body_width:u32,
+    /// Minimum useful height required by the body content.
     pub minimum_body_height:u32,
 }
 
+/// Safe chrome geometry returned to the shared layout.
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct NativeChromeBands {
+    /// Actual passive title reserve, absent if not requested.
     pub title:Option<NativeChromeRect>,
     /// Each logical action rectangle is in declared left-to-right order.
     pub leading:Vec<NativeChromeRect>,
+    /// Trailing action rectangles in declared left-to-right order.
     pub trailing:Vec<NativeChromeRect>,
     /// The body normal layout must start no earlier than this boundary.
     pub body_top:u32,
