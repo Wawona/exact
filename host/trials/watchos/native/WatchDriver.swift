@@ -39,12 +39,14 @@ private struct WatchWire: Decodable {
   let toolbar: [WatchItem]?
   let toolbarOwner: UInt32?
   let toolbarRole: String?
+  let contourOwner: UInt32?
   let error: String?
 }
 
 struct WatchFrame: Sendable {
   let rows: [[WatchItem]]
   let toolbar: [WatchItem]
+  let contourOwner: UInt32?
   let ack: ExactSceneAcknowledgement
   let title: String?
   let visit: UInt64
@@ -203,10 +205,11 @@ private final class Session {
       generation: header.generation)
     var count = 0
     let metrics=ExactWatchMetrics(viewport_width:size.width,content_width:size.contentWidth,leading_margin:size.leadingMargin,trailing_margin:size.trailingMargin,action_font:size.actionFont,caption_font:size.captionFont)
-    guard let bytes=exact_watch_projection(snapshot,metrics,measure,&count), count>0,count<=512*1024 else{throw WatchRefusal("Invalid native watch projection bytes.")}
+    guard let bytes=exact_watch_projection(snapshot,raw,metrics,measure,&count), count>0,count<=512*1024 else{throw WatchRefusal("Invalid native watch projection bytes.")}
     let wire = try JSONDecoder().decode(WatchWire.self,from:Data(bytes:bytes,count:count))
     if let error = wire.error { throw WatchRefusal(error) }
     guard let rows=wire.rows, let toolbar=wire.toolbar,
+      wire.contourOwner.map({$0>0}) ?? true,
       rows.count<=128,
       rows.allSatisfy({(1...2).contains($0.count) && $0.allSatisfy{["label","press","text","toggle","select"].contains($0.action) && !$0.layout.chromeFallback} && ($0.count==1 || $0.allSatisfy{$0.action=="press"})}),
       toolbar.isEmpty ? (wire.toolbarOwner==nil && wire.toolbarRole==nil) :
@@ -231,6 +234,6 @@ private final class Session {
     #if EXACT_WATCH_TEST_RECEIPT && targetEnvironment(simulator)
     try? Data(bytes:bytes,count:count).write(to:FileManager.default.temporaryDirectory.appendingPathComponent("watch-projection.json"),options:.atomic)
     #endif
-    return WatchFrame(rows:admitted,toolbar:admittedToolbar,ack:ack,title:wire.title,visit:wire.visit ?? 0,route:wire.route ?? 0)
+    return WatchFrame(rows:admitted,toolbar:admittedToolbar,contourOwner:wire.contourOwner,ack:ack,title:wire.title,visit:wire.visit ?? 0,route:wire.route ?? 0)
   }
 }

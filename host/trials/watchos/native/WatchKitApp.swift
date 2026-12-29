@@ -234,6 +234,7 @@ private func measureText(
   override func didAppear() {
     super.didAppear()
     navigation?.appeared(self)
+    applyStockContour(frame?.contourOwner)
   }
   override func awake(withContext context: Any?) {
     super.awake(withContext:context)
@@ -326,6 +327,31 @@ private func measureText(
     toolbarGroup.setHidden(false)
   }
 
+  // Public WatchKit alone owns edge curving and scroll/Crown interaction.
+  // Rust supplies the admitted list owner. No host geometry approximation.
+  private func applyStockContour(_ owner: UInt32?) {
+    if #available(watchOS 5.1, *) {
+      let reducedMotion=WKAccessibilityIsReduceMotionEnabled()
+      let enabled = owner != nil && !reducedMotion
+      table.curvesAtTop = enabled
+      table.curvesAtBottom = enabled
+      #if EXACT_WATCH_TEST_RECEIPT && targetEnvironment(simulator)
+      // Observe public native properties after the assignment; no test-only
+      // policy switch, fake geometry or synthetic scroll event.
+      let native:[String:Any] = [
+        "owner":owner.map{NSNumber(value:$0) as Any} ?? NSNull(),
+        "reduceMotion":reducedMotion,
+        "curvesAtTop":table.curvesAtTop,
+        "curvesAtBottom":table.curvesAtBottom,
+        "sceneRevision":frame.map{NSNumber(value:$0.ack.revision) as Any} ?? NSNull(),
+        "route":frame.map{NSNumber(value:$0.route) as Any} ?? NSNull()
+      ]
+      if let bytes=try? JSONSerialization.data(withJSONObject:native,options:[.sortedKeys]){
+        try? bytes.write(to:FileManager.default.temporaryDirectory.appendingPathComponent("watch-native-contour.json"),options:.atomic)
+      }
+      #endif
+    }
+  }
   fileprivate func render(_ next: WatchFrame,stockBack:Bool) throws {
     setTitle(next.title ?? "")
     hideToolbar()
@@ -433,6 +459,7 @@ private func measureText(
       } else { throw WatchRefusal("Native row template mismatch at \(index).") }
     }
     frame = next
+    applyStockContour(next.contourOwner)
     try applyToolbar(next)
     status.setHidden(true)
     table.setHidden(false)

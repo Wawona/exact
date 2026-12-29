@@ -560,7 +560,8 @@ impl<'a> Projection<'a> {
         }
         Ok(())
     }
-    fn finish(mut self, metrics: WatchMetrics, measure: Measure) -> Result<Value, String> {
+    fn finish(mut self, metrics: WatchMetrics, measure: Measure,
+        mut adaptive_list: impl FnMut(u32) -> bool) -> Result<Value, String> {
         for &root in self.scene.roots() {
             self.visit(root, 0)?;
         }
@@ -779,6 +780,21 @@ impl<'a> Projection<'a> {
         if rows.len() > MAX_ROWS {
             return Err("Watch row limit".into());
         }
+        // WKInterfaceTable owns one stock contour policy for the complete
+        // table. Admit it only when every emitted table item has the same
+        // nearest authored list owner; never morph unrelated mixed controls.
+        let contour_owner = common_list_owner(rows.iter().flat_map(|(_, group)| group.iter().map(|r| r.id)), |id| {
+            let mut ancestor = self.scene.parent(id);
+            for _ in 0..MAX_DEPTH {
+                let owner = ancestor?;
+                if self.hidden(owner) { return None; }
+                if self.scene.role(owner) == Some(Role::List) {
+                    return Some(owner);
+                }
+                ancestor = self.scene.parent(owner);
+            }
+            None
+        }).filter(|owner| adaptive_list(*owner));
         let title = chrome_title
             .or(self.heading)
             .or(self.list_title)
@@ -793,7 +809,7 @@ impl<'a> Projection<'a> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(
-            json!({"title":title,"visit":route.map(|(e,_)|e.visit).unwrap_or(0),"route":route.map(|(e,_)|e.route).unwrap_or(0),"toolbar":toolbar,"toolbarOwner":toolbar_owner,"toolbarRole":toolbar_role,"rows":native_rows,
+            json!({"title":title,"visit":route.map(|(e,_)|e.visit).unwrap_or(0),"route":route.map(|(e,_)|e.route).unwrap_or(0),"toolbar":toolbar,"toolbarOwner":toolbar_owner,"toolbarRole":toolbar_role,"rows":native_rows,"contourOwner":contour_owner,
             "metrics":{"viewportWidth":metrics.viewport_width,"contentWidth":metrics.content_width,"leadingMargin":metrics.leading_margin,"trailingMargin":metrics.trailing_margin,"safeWidth":metrics.usable_width()?,"actionFont":metrics.action_font,"captionFont":metrics.caption_font}}),
         )
     }
@@ -834,13 +850,29 @@ fn parse_chrome(mut bytes: &str) -> Result<[&str; 3], String> {
     }
     Ok(fields)
 }
+/// Stock table contour is an all-or-nothing native capability. Empty,
+/// unrelated, mixed-list, or non-adaptive rows must retain ordinary paint.
+fn common_list_owner(rows: impl IntoIterator<Item = u32>, mut nearest: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
+    let mut selected = None;
+    for row in rows {
+        let owner = nearest(row)?;
+        if selected.is_some_and(|previous| previous != owner) {
+            return None;
+        }
+        selected = Some(owner);
+    }
+    selected
+}
+
 /// Read once per accepted revision; borrowed until next projection or consumer free.
 /// No state or app identifiers enter this adapter, only the applied Exact scene.
 /// # Safety
-/// Consumer is live/exclusive; count is writable. Host copies before next mutation.
+/// Consumer and session are live/exclusive and belong to the same turn;
+/// count is writable. Host copies before next mutation.
 #[no_mangle]
 pub unsafe extern "C" fn exact_watch_projection(
     raw: *mut c_void,
+    session: *mut c_void,
     metrics: WatchMetrics,
     measure: Measure,
     count: *mut usize,
@@ -853,8 +885,11 @@ pub unsafe extern "C" fn exact_watch_projection(
         list_title: None,
         ids: Vec::new(),
     };
+    let header = held.scene.header;
+    let mut live = session.cast::<crate::Session>().as_mut();
     let value = p
-        .finish(metrics, measure)
+        .finish(metrics, measure, |id| live.as_deref_mut().and_then(|s| s.engine().ok())
+            .is_some_and(|e| e.engine.mounted_adaptive_list(header, id)))
         .unwrap_or_else(|e| json!({"error":e}));
     held.watch_projection = serde_json::to_vec(&value).unwrap_or_default();
     if held.watch_projection.len() > MAX_BYTES {
@@ -867,6 +902,14 @@ pub unsafe extern "C" fn exact_watch_projection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_contour_requires_one_actual_owner() {
+        assert_eq!(common_list_owner([1, 2], |_| Some(8)), Some(8));
+        assert_eq!(common_list_owner([1, 2], |id| Some(id)), None);
+        assert_eq!(common_list_owner([1, 2], |id| (id == 1).then_some(8)), None);
+        assert_eq!(common_list_owner([], |_| Some(8)), None);
+    }
 
     fn command(id: u32, chrome: Option<ChromeLane>, icon: &str) -> Row {
         Row {

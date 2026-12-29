@@ -309,6 +309,39 @@ where
         Some(self.view.scene.snapshot().header)
     }
 
+    /// Resolve an explicitly authored adaptive list from the current mounted
+    /// scene's declaration. A stale frame, computed/ambiguous declaration or
+    /// non-list owner must not enable platform contour policy.
+    ///
+    /// This is an observational query only: no layout or state changes.
+    #[cfg(target_os = "watchos")]
+    pub fn mounted_adaptive_list(&self, header: exact_scene::Header, node: u32) -> bool {
+        use exact_core_plan::{node_bindings, BindingKey};
+        use exact_core_plan::vocab::PropId;
+        let Some(current) = self.current_image_frame() else { return false; };
+        if current.session != header.session || current.revision != header.revision
+            || current.generation != header.generation
+        {
+            return false;
+        }
+        if self.view.scene.snapshot().role(node) != Some(exact_scene::Role::List) {
+            return false;
+        }
+        let Some((session, slot)) = self.mounted_node(node) else { return false; };
+        let Some((_, site)) = self.view.sites.site(session.core(), slot) else { return false; };
+        if site.declaration == exact_core_plan::lists::VIEW {
+            return false;
+        }
+        // ListStyle is a compile-time grouped-list semantic. Do not guess
+        // from geometry, Role::List alone, names, or a platform ID.
+        let decl = self.plan.node(exact_plan::NodesId(site.declaration));
+        let mut bindings = node_bindings(&self.plan, &decl)
+            .filter(|binding| binding.is_prop(PropId::ListStyle));
+        let Some(binding) = bindings.next() else { return false; };
+        bindings.next().is_none()
+            && binding.direct_text(&self.plan) == Some("adaptive-elliptical")
+    }
+
     /// Snapshot all currently mounted `Image` and `Svg`/`SvgPart` side rows for hosts that
     /// project companion image/vector tables.
     pub fn image_and_vector_rows(&self) -> Result<ImageRows, String> {
