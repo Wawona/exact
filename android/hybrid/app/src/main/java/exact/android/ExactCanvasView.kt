@@ -1145,6 +1145,30 @@ class ExactCanvasView(
         velocityTracker = null
     }
 
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        // A watch's crown/bezel is native rotary input, not a pointer drag.
+        // Do not intercept phone mouse scrolling or a focused native child.
+        if (context.isWearDevice() && isFocused &&
+            event.actionMasked == MotionEvent.ACTION_SCROLL &&
+            event.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER) &&
+            !dragging && velocityTracker == null
+        ) {
+            val delta = event.getAxisValue(MotionEvent.AXIS_SCROLL)
+            val factor = ViewConfiguration.get(context).scaledVerticalScrollFactor
+            // Focus belongs to this canvas. Resolve the visible central scroll
+            // owners; clipped/inert/removed nodes are rejected by the hit chain.
+            val hit = hitTest(width / (2f * density), height / (2f * density))
+            for (node in hit.verticalScrollOwners(scene)) {
+                val maximum = if (LIST_PLACEMENT) scene.placements.gestureMaxY(node) else node.maxScrollY
+                val next = rotaryWearOffset(node.scrollY, maximum, delta, factor, density) ?: continue
+                stopScroll()
+                applyScrollStep(node, ScrollStepResult(node.scrollX, next))
+                return true
+            }
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean = handleTouch(event, null)
 
     private fun claimedByGesture(event: MotionEvent): Boolean {

@@ -1,7 +1,5 @@
 package exact.android
 
-import android.content.pm.PackageManager
-import android.content.res.Configuration
 import exact.android.power.WakeActivity
 
 internal const val EXACT_PAGE = true
@@ -16,19 +14,13 @@ open class PageActivity : WakeActivity() {
     private var started = false
     private lateinit var publish: (focused: Boolean, hidden: Boolean) -> Unit
 
-    private fun isWatchDevice(): Boolean {
-        val uiMode = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
-        return uiMode == Configuration.UI_MODE_TYPE_WATCH ||
-            packageManager.hasSystemFeature(PackageManager.FEATURE_WATCH)
-    }
-
     internal fun bindPage(
         owner: OwnerGate,
         handleProvider: () -> Long,
         elapsedMs: () -> Long,
         onChanged: () -> Unit,
     ) {
-        val watch = isWatchDevice()
+        val watch = isWearDevice()
         publish = { focused, hidden ->
             owner.post {
                 if (owner.isClosed()) return@post

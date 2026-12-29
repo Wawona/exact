@@ -1552,6 +1552,7 @@ dependencies = [
  "exact-vector",
  "libc",
  "ring",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2 0.10.9",

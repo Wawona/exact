@@ -1,0 +1,10 @@
+module:
+  view wear-material-screen:
+    prop mode: string
+    prop headline: string
+    prop actionLabel: string = ""
+    prop cardTitle: string = ""
+    prop cardBody: string = ""
+    prop itemLabel: string = ""
+    event edgePressed()
+    event selected(value: string)

@@ -21,6 +21,7 @@ internal class ExactWindowInsets(
     val density: Float,
     private val onResize: (WindowSample) -> Unit,
 ) {
+    private val wearDevice = activity.isWearDevice()
     private var top = 0f
     private var right = 0f
     private var bottom = 0f
@@ -89,7 +90,13 @@ internal class ExactWindowInsets(
 
     private fun sample(width: Float, height: Float, previous: WindowSample? = null): WindowSample {
         val font = windowFont(activity.resources.displayMetrics, previous)
-        return WindowSample(width, height, font, top, right, bottom, left, keyboard)
+        val round = wearDevice && activity.resources.configuration.isScreenRound
+        val shapeInset = roundWearInset(round, width, height, density)
+        // System bars and reported cutout safe insets remain authoritative on each edge.
+        return WindowSample(
+            width, height, font, maxOf(top, shapeInset), maxOf(right, shapeInset),
+            maxOf(bottom, shapeInset), maxOf(left, shapeInset), keyboard,
+        )
     }
 
     fun pad(root: View, sample: WindowSample, background: Int) {
