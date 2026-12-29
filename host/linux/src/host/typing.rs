@@ -473,7 +473,11 @@ where
         } else if back || name == "Escape" {
             // Escape is an open dialog's. Back at the first screen has no step to take,
             // and a window stays open: only a keypad's Back asks the system to leave.
-            if !repeat && (back || !self.companion.open_modals.is_empty()) {
+            if !repeat
+                && (back
+                    || !self.companion.open_modals.is_empty()
+                    || self.navigation.sheet.is_some())
+            {
                 self.back()?;
             }
         } else if let Some(field) = field(self).filter(|_| held.types()) {

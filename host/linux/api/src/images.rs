@@ -700,3 +700,55 @@ pub fn png_pixels(
     reader.finish().map_err(|e| e.to_string())?;
     Ok((reader.info().width, reader.info().height, pixels))
 }
+
+/// Prefer the GTK theme for these roles. Other portable symbols use their baked paths.
+pub fn symbol(source: &str) -> Option<&'static str> {
+    Some(match source.strip_prefix("symbol:")? {
+        "star-fill" => "starred-symbolic",
+        "alert" => "dialog-warning-symbolic",
+        "add" => "list-add-symbolic",
+        "remove" => "list-remove-symbolic",
+        "search" => "edit-find-symbolic",
+        "close" => "window-close-symbolic",
+        "back" => "go-previous-symbolic",
+        "forward" => "go-next-symbolic",
+        "up-chevron" => "go-up-symbolic",
+        "down-chevron" | "chevron-down" => "go-down-symbolic",
+        "pin" => "view-pin-symbolic",
+        "delete" => "user-trash-symbolic",
+        "edit" => "document-edit-symbolic",
+        "save" => "document-save-symbolic",
+        "settings" => "emblem-system-symbolic",
+        "refresh" => "view-refresh-symbolic",
+        "home" => "go-home-symbolic",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod symbol_tests {
+    use super::*;
+
+    #[test]
+    fn vertical_chevrons_keep_stock_mapping_and_unmatched_roles_use_portable_paths() {
+        assert_eq!(symbol("symbol:up-chevron"), Some("go-up-symbolic"));
+        assert_eq!(symbol("symbol:chevron-down"), Some("go-down-symbolic"));
+        assert_eq!(symbol("symbol:down-chevron"), Some("go-down-symbolic"));
+        assert_eq!(symbol("symbol:pin"), Some("view-pin-symbolic"));
+        for role in ["pin-slash", "tag", "tags-all"] {
+            // Do not substitute a positive pin or unrelated stock emblem for unpin/tag.
+            assert!(symbol(&format!("symbol:{role}")).is_none());
+            assert!(exact_schema::symbol_path(role).is_some());
+        }
+        let mut images = Images::default();
+        for role in ["pin-slash", "pin", "tag", "tags-all", "chevron-down"] {
+            images.require(&format!("symbol:{role}"), true).unwrap();
+        }
+        for role in ["pin-slash", "tag", "tags-all"] {
+            assert!(images.files.contains_key(&format!("symbol:{role}")), "{role}");
+            assert!(!artwork::glyph(role).unwrap().is_empty(), "{role}");
+        }
+        assert!(!images.files.contains_key("symbol:chevron-down"));
+        assert!(!images.files.contains_key("symbol:pin"));
+    }
+}

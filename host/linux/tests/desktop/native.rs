@@ -305,3 +305,80 @@ impl Native {
         button.imp().caption.borrow().as_ref().unwrap().1.clone()
     }
 }
+
+#[test]
+fn seeded_current_description_does_not_conflate_selection() {
+    let mut meta = exact_core_engine::TerminalNodeMeta::default();
+    assert_eq!(worker::current_description(&meta), None);
+    for (word, expected) in [
+        ("true", Some("Current item")),
+        ("page", Some("Current page")),
+        ("step", Some("Current step")),
+        ("location", Some("Current location")),
+        ("date", Some("Current date")),
+        ("time", Some("Current time")),
+        ("future-token", Some("Current item")),
+        ("false", None),
+        ("", None),
+        ("undefined", None),
+    ] {
+        meta.aria_current = Some(word.into());
+        assert_eq!(worker::current_description(&meta), expected, "{word}");
+    }
+}
+
+#[gtk4::test]
+#[ignore = "requires a GTK display"]
+fn seeded_current_description_clears_the_same_native_control() {
+    let button = Button::new();
+    let widget: &Widget = button.upcast_ref();
+    let mut meta = exact_core_engine::TerminalNodeMeta::default();
+    let mut described = false;
+    content::set_name(widget.upcast_ref(), "Home");
+    meta.aria_current = Some("page".into());
+    content::set_description(widget, Role::Button, "Home", &meta, &mut described);
+    assert!(gtk4::test_accessible_has_property(
+        widget,
+        gtk4::AccessibleProperty::Description
+    ));
+    assert!(!gtk4::test_accessible_has_state(
+        widget,
+        gtk4::AccessibleState::Selected
+    ));
+    assert!(!gtk4::test_accessible_has_state(
+        widget,
+        gtk4::AccessibleState::Pressed
+    ));
+    meta.aria_current = Some("false".into());
+    content::set_description(widget, Role::Button, "Home", &meta, &mut described);
+    assert!(!gtk4::test_accessible_has_property(
+        widget,
+        gtk4::AccessibleProperty::Description
+    ));
+    assert!(gtk4::test_accessible_has_property(
+        widget,
+        gtk4::AccessibleProperty::Label
+    ));
+}
+
+#[gtk4::test]
+#[ignore = "requires a GTK display"]
+fn seeded_native_button_looks_reset_stock_classes_without_inventing_pressed_state() {
+    use api::NativeButtonLook::*;
+    let button = Button::new();
+    content::set_button_look(&button, Prominent, false, false);
+    assert!(button.has_frame());
+    assert!(button.has_css_class("suggested-action"));
+    assert!(!gtk4::test_accessible_has_state(&button, gtk4::AccessibleState::Selected));
+    assert!(!gtk4::test_accessible_has_state(&button, gtk4::AccessibleState::Pressed));
+    content::set_button_look(&button, Flat, false, false);
+    assert!(!button.has_frame());
+    assert!(!button.has_css_class("suggested-action"));
+    content::set_button_look(&button, Default, false, false);
+    assert!(button.has_frame());
+    assert!(!button.has_css_class("suggested-action"));
+    content::set_button_look(&button, Prominent, false, true);
+    assert!(!button.has_css_class("suggested-action"));
+    content::set_button_look(&button, Default, true, false);
+    assert!(button.has_css_class("suggested-action"));
+}

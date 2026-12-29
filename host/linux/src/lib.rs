@@ -54,6 +54,8 @@ mod ndjson;
 #[cfg(feature = "loopback-stream")]
 pub use exact_core_link::PostStream;
 pub mod remote;
+#[cfg(all(target_os = "linux", feature = "root-settings"))]
+mod settings;
 #[cfg(all(target_os = "linux", feature = "sends"))]
 mod sends;
 #[cfg(target_os = "linux")]

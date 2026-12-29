@@ -236,3 +236,66 @@ export const heading: TypeScriptSources["heading"] = preview;"#,
     .unwrap();
     assert!(build().err().unwrap().contains("app.ts"));
 }
+
+#[test]
+fn seeded_linux_native_view_keeps_its_checked_app_worker() {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fixture =
+        super::Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/shop/modules/item-entry");
+    let local = root.join("modules/item-entry");
+    fs::create_dir_all(local.join("linux")).unwrap();
+    for name in ["module.contract", "linux/lib.rs"] {
+        fs::copy(fixture.join(name), local.join(name)).unwrap();
+    }
+    fs::write(root.join("app.json"), r#"{"app":{"id":"local.provider.fixture","name":"Fixture"},"packages":["local/item-entry"]}"#).unwrap();
+    fs::write(
+        root.join("app.contract"),
+        r#"use item-entry from "local/item-entry"
+component App:
+  resource caption = heading("Wawona") as shape string else empty()
+  view:
+    column:
+      text caption
+      item-entry prompt=caption
+"#,
+    )
+    .unwrap();
+    let script = root.join("app.ts");
+    fs::write(
+        &script,
+        "export const heading = (name: string): string => name.trim();",
+    )
+    .unwrap();
+    let build = || super::compile(root, false, None);
+    if exact_js_ts_build::Tools::resolve().is_err() {
+        assert!(build().err().unwrap().contains("EXACT_TS_TOOLS_DIR"));
+        return;
+    }
+    fs::write(root.join("store.rs"), "// Another host's store.").unwrap();
+    assert!(build().err().unwrap().contains("Declare host.linux.store"));
+    fs::write(root.join("app.json"), r#"{"app":{"id":"local.provider.fixture","name":"Fixture"},"packages":["local/item-entry"],"host":{"linux":{"store":false}}}"#).unwrap();
+    let (app, plan, _) = build().unwrap();
+    assert_eq!(
+        app.provider(&plan),
+        exact_linux_api::Provider::ScriptProviders
+    );
+    let data = exact_linux_api::encode(&app, &plan).unwrap();
+    let digest: [u8; 32] = Sha256::digest(&data).into();
+    let (decoded, _) = exact_linux_api::providers::decode_script(&data, digest).unwrap();
+    assert!(matches!(
+        decoded.payload,
+        Some(exact_linux_api::Payload::ProviderScript(_, _))
+    ));
+    let mut corrupted = data;
+    *corrupted.last_mut().unwrap() ^= 1;
+    assert!(exact_linux_api::providers::decode_script(&corrupted, digest).is_err());
+    fs::write(
+        script,
+        "export const heading = (name: string): string => name.length;",
+    )
+    .unwrap();
+    assert!(build().is_err());
+}

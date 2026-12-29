@@ -501,7 +501,11 @@ pub(crate) fn paint_with<const HARDWARE: bool>(
             view, &mut out, root, whole, false, navigation, native, &mut batch, sample, previous,
         );
     }
-    let dialogs = open_dialogs(view.companion).map(|id| (id, None));
+    let dialogs = navigation
+        .sheet
+        .into_iter()
+        .chain(open_dialogs(view.companion))
+        .map(|id| (id, None));
     let stack = view.menus.map_or(&[][..], |m| &m.stack);
     let menus = stack.iter().map(|m| (m.root.node, Some(m)));
     for (id, menu) in dialogs.chain(menus) {
@@ -589,8 +593,9 @@ fn node<'scene, const HARDWARE: bool>(
     };
     let meta = view.companion.nodes.get(&id);
     let menu = meta.is_some_and(|m| m.popover.is_some()) && view.companion.menu_root(id);
-    let dialog = meta.is_some_and(|m| m.semantic_tag.as_deref() == Some("dialog"));
-    if navigation.covered(snapshot, id) || (!top_root && (dialog || menu)) {
+    let dialog = navigation.sheet == Some(id)
+        || meta.is_some_and(|m| m.semantic_tag.as_deref() == Some("dialog"));
+    if navigation.paint_covered(snapshot, id) || (!top_root && (dialog || menu)) {
         return;
     }
     out.visited += 1;

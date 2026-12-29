@@ -644,6 +644,7 @@ fn worker_frames(
         drain_on_close: options.drain_on_close,
         system: Default::default(),
         entry: Default::default(),
+        settings: None,
         #[cfg(feature = "commands")]
         commands: options.commands.is_some(),
         #[cfg(feature = "commands")]
@@ -1480,4 +1481,35 @@ fn seeded_virtual_list_reserves_the_mounted_control_pairs() {
     let before = controls.capacity();
     reserve_list(&mut controls, usize::MAX);
     assert_eq!(controls.capacity(), before);
+}
+
+#[test]
+fn seeded_route_sheet_projects_native_modal_controls() {
+    let plan = contract::compile(include_str!("../route-modal.contract")).unwrap();
+    let mut host: Host = Host::boot(plan, "/", (), (), (667, 400)).unwrap();
+    host.frame().unwrap();
+    let add = host.find("add").unwrap();
+    host.press(add).unwrap();
+    host.frame().unwrap();
+    let cancel = host.find("cancel").unwrap();
+    let (_, controls, dialog) = project::<false>(
+        &mut Vec::new(),
+        &host.surface(),
+        None,
+        &Visits::default(),
+        true,
+        &HashMap::new(),
+        Pictures::default(),
+        #[cfg(feature = "world-trial")]
+        &mut Receipt::default(),
+    )
+    .unwrap();
+    let modal = dialog.expect("route must use the native modal container");
+    assert!(modal.route);
+    assert!(controls
+        .iter()
+        .any(|c| c.target.node == cancel && c.modal && c.enabled));
+    assert!(controls
+        .iter()
+        .all(|c| c.target.node != add || (!c.modal && !c.enabled)));
 }

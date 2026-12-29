@@ -224,3 +224,14 @@ fn seeded_dialog_retains_native_presentation() {
         assert!(!supports(&plan(dialog)));
     }
 }
+
+#[test]
+fn seeded_stock_button_styles_select_gtk_presenter() {
+    let plan = contract::compile(
+        r#"component App:
+  view:
+    button "Commit" buttonStyle="bordered-prominent"
+"#,
+    ).unwrap();
+    assert!(!supports(&plan));
+}

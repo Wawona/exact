@@ -713,6 +713,30 @@ fn seeded_appearance_requires_spacing_and_live_pointer_state() {
         .any(|s| s.margin[3] == 6 * 64));
 }
 
+// The provider's actual native scene configuration must preserve authored
+// dynamic document titles, not merely admit the Head node in the CLI.
+#[test]
+fn seeded_native_provider_document_title_tracks_state() {
+    let source = r#"component App:
+  state title = "Machines"
+  action settings:
+    title = "Settings"
+  view:
+    column:
+      head title=title
+      button "Settings" press=settings testId="change"
+"#;
+    let plan = contract::compile(source).unwrap();
+    let mut host: exact_linux::Host = exact_linux::Host::boot_product(
+        plan, "/", (), (), (360, 240), exact_linux_api::desktop_links(),
+    ).unwrap();
+    host.frame().unwrap();
+    assert_eq!(host.title(), Some("Machines"));
+    host.press(host.find("change").unwrap()).unwrap();
+    host.frame().unwrap();
+    assert_eq!(host.title(), Some("Settings"));
+}
+
 #[test]
 fn seeded_document_tracks_title_and_same_route_links() {
     let (root, plan) = app("web-fixture");
@@ -1473,4 +1497,46 @@ fn seeded_photograph_has_the_same_rotated_pixels_offline_and_online() {
     assert!(raster(&webp).is_err());
     assert!(raster(b"unrecognized").is_err());
     assert!(raster(&vec![0; 8 * 1024 * 1024 + 1]).is_err());
+}
+
+#[test]
+fn seeded_route_presentation_admits_only_implemented_values() {
+    let (dir, _) = app("hello");
+    let source = include_str!("route-modal.contract");
+    let plan = contract::compile(source).unwrap();
+    assert!(describe(&dir, &plan, false).is_ok());
+    let unsupported =
+        contract::compile(&source.replace("navigationSplit=\"none\"", "navigationSplit=260"))
+            .unwrap();
+    assert!(describe(&dir, &unsupported, false).is_err());
+}
+
+#[test]
+fn seeded_grouped_switch_keeps_gtk_stock_size_not_the_mac_metric() {
+    let (dir, _) = app("hello");
+    let source = r#"
+component App
+  state enabled = true
+  view
+    list listStyle="inset-grouped"
+      section
+        row
+          text "Enabled"
+          input type="checkbox" switch checked=enabled aria-label="Enabled"
+"#;
+    let plan = contract::compile(source).unwrap();
+    assert!(plan
+        .bindings
+        .iter()
+        .any(|binding| exact_core_plan::implicit_control_size(&binding)));
+    assert!(describe(&dir, &plan, false).is_ok());
+    let authored = contract::compile(
+        r#"
+component App
+  view
+    button "Go" appearance="auto" -exact-control-size="small"
+"#,
+    )
+    .unwrap();
+    assert!(describe(&dir, &authored, false).is_err());
 }

@@ -72,6 +72,14 @@ pub fn resolve(
         }
         return Ok(None);
     };
+    // An app may select its checked script worker on Linux while retaining a
+    // store.rs for another host. Never make this an implicit fallback.
+    if setting == &serde_json::Value::Bool(false) {
+        if !root.join("app.ts").is_file() {
+            return Err("host.linux.store=false requires app.ts".into());
+        }
+        return Ok(None);
+    }
     let request: Request =
         serde_json::from_value(setting.clone()).map_err(|e| format!("host.linux.store: {e}"))?;
     let bytes = fs::read(path).map_err(|e| format!("store.rs: {e}. {UPDATE}"))?;

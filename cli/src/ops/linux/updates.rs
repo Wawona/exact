@@ -16,11 +16,15 @@ pub(super) enum Setting {
 }
 
 pub(super) fn setting(root: &Path) -> Result<Option<Setting>, String> {
-    contract::Manifest::read(root)?
+    let setting = contract::Manifest::read(root)?
         .json
         .pointer("/host/linux/updates")
         .map(|value| Setting::deserialize(value).map_err(|e| format!("host.linux.updates: {e}")))
-        .transpose()
+        .transpose()?;
+    if setting.is_some() && providers::native_libraries_declared(root)? {
+        return Err("Signed updates do not yet admit app-owned Linux native library bundles".into());
+    }
+    Ok(setting)
 }
 
 pub(super) struct Package {

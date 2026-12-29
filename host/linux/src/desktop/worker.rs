@@ -70,6 +70,69 @@ pub(super) struct Control {
     pub style: Option<exact_scene::TextStyle>,
 }
 
+// GTK and AccessKit do not expose an aria-current enum. Describe the
+// authored current item without changing selection, activation or focus.
+pub(super) fn current_description(
+    meta: &exact_core_engine::TerminalNodeMeta,
+) -> Option<&'static str> {
+    match meta.aria_current.as_deref() {
+        Some("page") => Some("Current page"),
+        Some("step") => Some("Current step"),
+        Some("location") => Some("Current location"),
+        Some("date") => Some("Current date"),
+        Some("time") => Some("Current time"),
+        None | Some("" | "false" | "undefined") => None,
+        Some(_) => Some("Current item"),
+    }
+}
+
+// Media rows already carry the authoritative one-based semantic tint role
+// (also consumed by the Apple scene bridge). Do not assume text ColourRoles
+// exist on image nodes, or replace a native host accent with a fallback ink.
+fn symbol_role_ink(row: &exact_core_engine::ImageNodeRow, palette: paint::Palette) -> Option<u32> {
+    row.tint_role
+        .and_then(|role| exact_scene::ColourRole::of(role.into()))
+        .and_then(|role| palette.role(role))
+}
+
+#[cfg(all(test, exact_native))]
+#[test]
+fn seeded_symbol_foreground_resolves_actual_authored_accent_role() {
+    let plan = contract::compile(r#"component App:
+  state n = 0
+  action advance:
+    n = n + 1
+  view:
+    column:
+      image "symbol:add" testId="selected-icon" width=16 height=16 color="AccentColorText"
+      button appearance="none" press=advance display="flex" align-items="center" gap=6 padding="7px 16px" border-radius=999 background-color="AccentColor":
+        image "symbol:play-fill" alt="" testId="start-icon" width=11 height=11 color="AccentColorText" -exact-tint-color="AccentColorText" flex-shrink=0
+        text color="AccentColorText" "Start Bridge"
+      button aria-label="Native start" buttonStyle="bordered-prominent" press=advance:
+        image "symbol:play-fill" testId="native-start-icon" font-size="-exact-title3" -exact-tint-color="AccentColorText"
+"#).unwrap();
+    let mut host: crate::Host = crate::Host::boot(plan, "/", (), (), (320, 240)).unwrap();
+    host.frame().unwrap();
+    let (images, _) = host.engine().image_and_vector_rows().unwrap();
+    for id in ["selected-icon", "start-icon", "native-start-icon"] {
+        let node = host.find(id).unwrap();
+        let row = images.iter().find(|row| row.node == node).expect("actual authored image row");
+        eprintln!("{id}: node={} kind={} raw_role={:?} tint={:?}", row.node, row.kind, row.tint_role, row.tint);
+    }
+    for id in ["selected-icon", "start-icon", "native-start-icon"] {
+        let node = host.find(id).unwrap();
+        let row = images.iter().find(|row| row.node == node).expect("actual authored image row");
+        assert_eq!(row.tint_role.and_then(|role| exact_scene::ColourRole::of(role.into())),
+            Some(exact_scene::ColourRole::AccentColorText), "{id}: kind={} raw_role={:?} tint={:?}", row.kind, row.tint_role, row.tint);
+        let dark = paint::Palette { accent: Some([0x066bdfff; 2]), ..Default::default() };
+        let light = paint::Palette { accent: Some([0x71a6ffff; 2]), ..Default::default() };
+        assert_eq!(symbol_role_ink(row, dark), dark.role(exact_scene::ColourRole::AccentColorText));
+        assert_eq!(symbol_role_ink(row, light), light.role(exact_scene::ColourRole::AccentColorText));
+        assert_eq!(symbol_role_ink(row, dark), Some(0xffffffff));
+        assert_eq!(symbol_role_ink(row, light), Some(0x000000ff));
+    }
+}
+
 fn material(palette: paint::Palette, meta: &exact_core_engine::TerminalNodeMeta) -> Option<u32> {
     let base = match meta.background_material.as_deref()? {
         "glass" if palette.dark => 0x202024aa,
@@ -81,6 +144,7 @@ fn material(palette: paint::Palette, meta: &exact_core_engine::TerminalNodeMeta)
 }
 
 pub(super) struct Modal {
+    pub route: bool,
     pub material: Option<u32>,
     pub radius: f32,
     pub title: String,
@@ -122,6 +186,7 @@ pub(super) struct Frame {
     #[cfg(feature = "commands")]
     pub epoch: u64,
     pub title: Option<String>,
+    pub chrome: Vec<chrome::ActionItem>,
     pub url: String,
     pub live: Vec<(Target, bool, String)>,
     // None retains the presented ground. One native-endian RGB24 word fills the viewport.
@@ -225,16 +290,20 @@ fn project<const MOTION: bool>(
             api::check_dataset_for::<MOTION>(data, meta.has_gesture)?;
         }
     }
-    let symbol_ink = images
+    let symbol_rows = images
         .iter()
         .filter(|row| row.kind == 2)
-        .filter_map(|row| Some((row.node, row.tint?)))
+        .map(|row| (row.node, row))
         .collect::<HashMap<_, _>>();
-    let top = companion.open_modals.last().and_then(|id| {
-        companion.nodes.iter().find_map(|(&node, m)| {
-            (m.id.as_ref() == Some(id) || m.test_id.as_ref() == Some(id)).then_some(node)
+    let top = companion
+        .open_modals
+        .last()
+        .and_then(|id| {
+            companion.nodes.iter().find_map(|(&node, m)| {
+                (m.id.as_ref() == Some(id) || m.test_id.as_ref() == Some(id)).then_some(node)
+            })
         })
-    });
+        .or(host.nav.sheet);
     let mut dialog = None;
     let mut in_dialog = false;
     let mut controls = Vec::new();
@@ -289,10 +358,11 @@ fn project<const MOTION: bool>(
             .row::<Authored>(node)
             .map(|(r, _)| *r)
             .unwrap_or_default();
-        if meta.semantic_tag.as_deref() == Some("dialog") {
+        if host.nav.sheet == Some(node) || meta.semantic_tag.as_deref() == Some("dialog") {
             in_dialog = true;
             if top == Some(node) {
                 dialog = Some(Modal {
+                    route: host.nav.sheet == Some(node),
                     material: material(palette, &meta),
                     radius: scene
                         .row::<exact_scene::Paint>(node)
@@ -599,9 +669,9 @@ fn project<const MOTION: bool>(
             .row::<exact_scene::Font>(style_node)
             .map(|(r, _)| r.size);
         let style_palette = palette.enter(companion, style_node);
-        let ink = symbol_ink
-            .get(&style_node)
-            .map(|pair| style_palette.pick(*pair))
+        let ink = symbol_rows.get(&style_node)
+            .and_then(|row| symbol_role_ink(row, style_palette)
+                .or_else(|| row.tint.map(|pair| style_palette.pick(pair))))
             .or_else(|| style_palette.text_ink(scene, style_node))
             .or_else(|| palette.text_ink(scene, node));
         let style = scene
@@ -753,6 +823,7 @@ pub(super) struct Channels {
     pub drain_on_close: bool,
     pub system: appearance::System,
     pub entry: LaunchUrl,
+    pub settings: Option<crate::settings::Scope>,
     #[cfg(feature = "commands")]
     pub commands: bool,
     #[cfg(feature = "commands")]
@@ -788,6 +859,7 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
         scale: _,
         drain_on_close,
         entry: _,
+        settings: _,
         mut system,
         input,
         events,
@@ -962,9 +1034,15 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
             }
             let surface = host.surface();
             let scope = (
-                surface.nav.visit,
+                surface.nav.page_visit,
                 surface.nav.panels.clone(),
-                surface.view.companion.open_modals.last().cloned(),
+                (surface.nav.sheet.is_some() || !surface.view.companion.open_modals.is_empty())
+                    .then(|| {
+                        (
+                            surface.nav.sheet.map(|_| surface.nav.visit),
+                            surface.view.companion.open_modals.last().cloned(),
+                        )
+                    }),
                 #[cfg(all(feature = "commands", feature = "origin"))]
                 surface.collection_modal,
             );
@@ -1039,7 +1117,10 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                             item.node.width.round() as i32,
                             item.node.height.round() as i32,
                         );
-                        drawings.insert(row.node, vector::Graphic::symbol(record, row.tint, size));
+                        let scope = palette.at(scene, surface.view.companion, Some(row.node));
+                        let tint = symbol_role_ink(row, scope)
+                            .map(|ink| [ink; 2]).or(row.tint);
+                        drawings.insert(row.node, vector::Graphic::symbol(record, tint, size));
                     }
                 }
                 let outcomes = cache.outcomes(scene, rows, &drawings);
@@ -1108,6 +1189,7 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                     parts,
                     url: surface.engine.url(),
                     title: surface.title(),
+                    chrome: chrome::read(&surface, active),
                     live: live.changes(&controls),
                     layers: layers::Stack::read(&surface, active),
                     background: if fills.is_empty() {
@@ -1404,7 +1486,8 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                     activated = true;
                     continue;
                 }
-                Action::Press(t) if matches!(shown(*t), Some(Kind::Button | Kind::Pressable)) => {
+                Action::Press(t) if matches!(shown(*t), Some(Kind::Button | Kind::Pressable))
+                    || chrome::accepted(&surface, *t, active) => {
                     if input::intercept_press(&surface, *t, host) {
                         continue;
                     }

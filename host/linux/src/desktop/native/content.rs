@@ -11,6 +11,63 @@ pub(super) fn set_flags(w: &gtk4::Accessible, hidden: bool, busy: bool) {
     unsafe { ffi::gtk_accessible_update_state_value(w.as_ptr(), 2, keys.as_mut_ptr(), flags) }
 }
 
+// GTK 4.14 collapses distinct roles in its AT-SPI bridge. Preserve those
+// annotations when projecting the current item, then clear the authored
+// description on deselection so a recycled control cannot remain current.
+pub(super) fn set_description(
+    widget: &Widget,
+    role: Role,
+    name: &str,
+    meta: &exact_core_engine::TerminalNodeMeta,
+    described: &mut bool,
+) {
+    let role = match role {
+        Role::Region if name.trim().is_empty() => None,
+        Role::Columnheader => Some("column header"),
+        Role::Contentinfo => Some("content info"),
+        Role::Main
+        | Role::Navigation
+        | Role::Banner
+        | Role::Complementary
+        | Role::Code
+        | Role::Region
+        | Role::Feed => Some(role.name()),
+        _ => None,
+    };
+    match (role, worker::current_description(meta)) {
+        (Some(role), Some(current)) => {
+            widget.update_property(&[Property::Description(&format!("{role}. {current}"))]);
+        }
+        (Some(description), None) | (None, Some(description)) => {
+            widget.update_property(&[Property::Description(description)]);
+        }
+        (None, None) => {
+            if *described {
+                widget.reset_property(gtk4::AccessibleProperty::Description);
+            }
+            *described = false;
+            return;
+        }
+    }
+    *described = true;
+}
+
+// Keep native appearance independent of real pressed or selected state.
+pub(super) fn set_button_look(
+    button: &Button,
+    look: api::NativeButtonLook,
+    active: bool,
+    destructive: bool,
+) {
+    use api::NativeButtonLook::*;
+    button.set_has_frame(look != Flat);
+    if active || (look == Prominent && !destructive) {
+        button.add_css_class("suggested-action");
+    } else {
+        button.remove_css_class("suggested-action");
+    }
+}
+
 pub(super) fn label_value(name: &str) -> glib::Value {
     match name {
         "" => glib::Value::from_static_str(glib::gstr!("")),
@@ -24,6 +81,56 @@ pub(super) fn set_name(w: &gtk4::Accessible, name: &str) {
     // SAFETY: The widget, label key and its string GValue stay live for
     // this synchronous GTK call. A single property needs no vectors.
     unsafe { ffi::gtk_accessible_update_property_value(w.as_ptr(), 1, &mut label, value.as_ptr()) }
+}
+
+/// Use GTK's own entry icons for a search field, preserving its IME and edit
+/// pipeline. GTK toggles the clear icon from the actual edited value rather
+/// than from the last scene revision.
+pub(super) fn prepare_entry(field: &Entry) {
+    use gtk4::EntryIconPosition::{Primary, Secondary};
+    field.set_width_chars(1);
+    field.connect_icon_release(|field, position| {
+        if position == Secondary
+            && field.is_editable()
+            && field.is_sensitive()
+            && field.icon_name(Primary).as_deref() == Some("edit-find-symbolic")
+        {
+            field.set_text("");
+        }
+    });
+    field.connect_changed(|field| update_clear_icon(field));
+}
+
+pub(super) fn configure_entry(field: &Entry, c: &Control) {
+    use gtk4::EntryIconPosition::Primary;
+    field.set_placeholder_text(c.meta.placeholder.as_deref());
+    let search = (c.role == Role::Searchbox
+        || c.meta.preferences.as_ref().is_some_and(|p| p.search))
+        && !c.meta.secure;
+    let role = if search { Ar::SearchBox } else { Ar::TextBox };
+    if field.accessible_role() != role {
+        field.set_accessible_role(role);
+    }
+    let icon = search.then_some("edit-find-symbolic");
+    if field.icon_name(Primary).as_deref() != icon {
+        field.set_icon_from_icon_name(Primary, icon);
+        field.set_icon_activatable(Primary, false);
+    }
+    update_clear_icon(field);
+}
+
+fn update_clear_icon(field: &Entry) {
+    use gtk4::EntryIconPosition::{Primary, Secondary};
+    let show = field.icon_name(Primary).as_deref() == Some("edit-find-symbolic")
+        && field.is_editable()
+        && field.is_sensitive()
+        && !field.text().is_empty();
+    let icon = show.then_some("edit-clear-symbolic");
+    if field.icon_name(Secondary).as_deref() != icon {
+        field.set_icon_from_icon_name(Secondary, icon);
+        field.set_icon_activatable(Secondary, show);
+        field.set_icon_tooltip_text(Secondary, show.then_some("Clear search"));
+    }
 }
 
 // Clearing a selection releases PRIMARY on X11. A delayed loss of

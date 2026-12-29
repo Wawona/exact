@@ -13,6 +13,7 @@ pub use script::run as run_script;
 pub mod activity;
 mod appearance;
 mod backend;
+mod chrome;
 #[cfg(feature = "camera")]
 pub mod camera;
 #[cfg(all(feature = "canvas-trial", exact_canvas_draw))]
@@ -198,6 +199,7 @@ struct WindowState {
     mounts: native::Mounts,
     return_to: Option<glib::WeakRef<Widget>>,
     back: Option<Button>,
+    toolbar: chrome::Toolbar,
     visit: Rc<Cell<Option<u64>>>,
     serial: Rc<Cell<u64>>,
     widgets: Widgets,
@@ -355,6 +357,7 @@ impl WindowState {
             }
             None => (),
         }
+        self.toolbar.sync(&self.window, frame.chrome, &self.input);
         self.visit.set(frame.back);
         if let Some(back) = &self.back {
             back.set_visible(frame.back.is_some());
@@ -384,10 +387,17 @@ impl WindowState {
             ));
             self.card_background.apply(card, css);
             card.set_label(
-                (!modal.title.is_empty() && modal.material.is_none())
+                (!modal.route && !modal.title.is_empty() && modal.material.is_none())
                     .then_some(modal.title.as_str()),
             );
             card.update_property(&[Property::Modal(true), Property::Label(&modal.title)]);
+            // Route panes already describe their content bounds. Do not add dialog
+            // padding or a duplicate header around a Contract-authored route.
+            let margin = if modal.route { 0 } else { 12 };
+            dialog.content.set_margin_top(margin);
+            dialog.content.set_margin_bottom(margin);
+            dialog.content.set_margin_start(margin);
+            dialog.content.set_margin_end(margin);
             dialog.content.set_size_request(modal.rect.w, modal.rect.h);
         }
         let mut extent = (320, 360);
@@ -764,71 +774,11 @@ fn queries(provider: api::Provider) -> Result<(), String> {
 }
 
 #[cfg(feature = "providers")]
-pub fn run_providers(
-    identity: [u8; 32],
-    release: &[u8],
-    packages: Vec<crate::providers::Package>,
-    factories: &[views::Bindings],
-) -> Result<(), String> {
-    let provider = api::Provider::Providers;
-    let Some((bundle, dev, entry)) = package_for::<false>(provider)? else {
-        return Ok(());
-    };
-    let (app, plan) = bundle.decode(|data| api::providers::decode(data, identity))?;
-    entry.check(&plan)?;
-    if dev && !app.dev {
-        return Err("wrong Linux module launch mode".into());
-    }
-    let catalogue = vector::decode(&app)?;
-    let release: exact_module_schema::local::Release =
-        serde_json::from_slice(release).map_err(|e| e.to_string())?;
-    if release.surface.artifact_id != app.id {
-        return Err("Linux module application identity changed".into());
-    }
-    let schemas = packages.iter().map(|p| &p.schema).collect::<Vec<_>>();
-    let grants = exact_module_door::SessionGrants {
-        capabilities: release.linux_capabilities(&schemas)?,
-        ..Default::default()
-    };
-    let mut calls =
-        crate::providers::Services::start(&plan, packages, grants, data_dir(&app).ok().as_deref())?;
-    let views = views::Registry::bind(&plan, &calls, factories)?;
-    if cfg!(feature = "clipboard") != exact_core_plan::clipboard_writer_required(&plan) {
-        return Err("Linux clipboard writer and application disagree".into());
-    }
-    let editors = editor::Inbox::connect(&mut calls, factories, &views)?;
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--verify")) {
-        return Ok(());
-    }
-    use api::providers::Transport;
-    let options = Options {
-        views,
-        editors,
-        entry,
-        dev,
-        ..Default::default()
-    };
-    match api::providers::transport(&app, &plan) {
-        Transport::Offline => {
-            let start = worker::work::<false, _, _>(plan, false, catalogue, move |_| {
-                Ok((app.images, calls, ()))
-            });
-            window(app.name, options, start)
-        }
-        #[cfg(feature = "reads")]
-        Transport::Reads => {
-            let start = worker::work::<false, _, _>(plan, false, catalogue, move |_| {
-                let reads = crate::reads::Reads::open()?;
-                Ok((app.images, calls, reads))
-            });
-            window(app.name, options, start)
-        }
-        #[cfg(feature = "sends")]
-        Transport::Sends => with_sends(app, plan, calls, catalogue, options),
-        #[cfg(not(feature = "sends"))]
-        _ => Err("Linux module presenter lacks the required HTTP transport".into()),
-    }
-}
+mod linked_providers;
+#[cfg(feature = "providers")]
+pub use linked_providers::run_providers;
+#[cfg(all(feature = "providers", feature = "script"))]
+pub use linked_providers::run_script_providers;
 
 pub fn run<const MOTION: bool, H: Http + 'static>(
     provider: api::Provider,
@@ -898,6 +848,7 @@ struct Options {
     #[cfg(feature = "transfers")]
     photos: api::photos::Photos,
     entry: LaunchUrl,
+    settings: Option<crate::settings::Scope>,
     system_titlebar: bool,
     skip_theme_row: bool,
     #[cfg(feature = "signed-updates")]
@@ -967,6 +918,7 @@ impl Options {
         Self {
             entry,
             dev,
+            settings: Some(crate::settings::Scope::new(app.id.clone(), dev)),
             #[cfg(feature = "transfers")]
             photos: app.images.photos.clone(),
             system_titlebar: entry::system_titlebar(plan),
@@ -1176,6 +1128,7 @@ async fn session(
         drain_on_close: options.drain_on_close,
         system,
         entry: options.entry,
+        settings: options.settings,
         #[cfg(feature = "commands")]
         commands: commands.is_some(),
         #[cfg(feature = "commands")]
@@ -1219,6 +1172,7 @@ async fn session(
         mounts: Default::default(),
         return_to: None,
         back,
+        toolbar: Default::default(),
         visit,
         serial: Rc::default(),
         widgets: HashMap::new(),

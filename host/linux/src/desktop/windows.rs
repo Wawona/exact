@@ -346,6 +346,7 @@ where
                     member: Some(member),
                     commands: Some(commands::Policy::read(&plan)),
                     dev: dev && id == 1,
+                    settings: Some(crate::settings::Scope::new(app.id.clone(), dev)),
                     ..Default::default()
                 };
                 options.motion::<MOTION>(&plan);

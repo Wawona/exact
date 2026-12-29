@@ -1,7 +1,7 @@
 //! Visibility of the applied scene. A newer router value can be waiting on the frame clock.
 use crate::paint::Palette;
 use exact_core_engine::TerminalCompanion;
-use exact_scene::{PaintOrder, Snapshot};
+use exact_scene::{PaintOrder, Presentation, Snapshot};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -11,6 +11,10 @@ pub(crate) struct Navigation {
     transparent: BTreeSet<u32>,
     pub expand: Vec<(u32, i32)>,
     pub visit: u64,
+    /// The active route sheet and its underlying ordinary visit.
+    pub sheet: Option<u32>,
+    pub page_visit: u64,
+    backdrop: BTreeSet<u32>,
     pub back: bool,
     pub panels: Vec<(u32, u32)>,
 }
@@ -42,6 +46,33 @@ impl Navigation {
             }
         }
         result.visit = stack.last().map_or(0, |entry| entry.visit);
+        result.page_visit = result.visit;
+        // Use the engine's retained route entries, not a second route stack.
+        // A pushed descendant of a sheet still belongs to that modal group.
+        if let Some(top) = stack
+            .last()
+            .filter(|entry| entry.node != 0 && entry.modal_group != 0)
+        {
+            if stack.iter().any(|entry| {
+                entry.modal_group == top.modal_group
+                    && entry.presentation == Presentation::Sheet as u32
+            }) {
+                result.sheet = Some(top.node);
+                let ordinary: Vec<_> = stack
+                    .iter()
+                    .copied()
+                    .filter(|entry| entry.modal_group == 0)
+                    .collect();
+                result.page_visit = ordinary.last().map_or(0, |entry| entry.visit);
+                let covered = Snapshot::covered_entry_roots(ordinary.iter().copied());
+                result.backdrop.extend(
+                    ordinary
+                        .iter()
+                        .filter(|entry| entry.node != 0 && !covered.contains(&entry.node))
+                        .map(|entry| entry.node),
+                );
+            }
+        }
         if selected.is_some() {
             result.hidden.extend(Snapshot::covered_entry_roots(stack));
         } else {
@@ -157,9 +188,22 @@ impl Navigation {
         self.transparent.contains(&node)
     }
 
-    pub fn covered(&self, scene: &Snapshot, node: u32) -> bool {
+    /// A sheet keeps the underlying committed route visible, but never interactive.
+    pub fn paint_covered(&self, scene: &Snapshot, node: u32) -> bool {
         !self.hidden.is_empty()
             && std::iter::successors(Some(node), |&id| scene.parent(id))
-                .any(|id| self.hidden.contains(&id))
+                .any(|id| self.hidden.contains(&id) && !self.backdrop.contains(&id))
+    }
+
+    pub fn covered(&self, scene: &Snapshot, node: u32) -> bool {
+        self.covered_except(scene, node, None)
+    }
+
+    // Only the native header root can be crossed by an admitted chrome
+    // action; every other covered route or opaque panel still blocks it.
+    pub fn covered_except(&self, scene: &Snapshot, node: u32, header: Option<u32>) -> bool {
+        !self.hidden.is_empty()
+            && std::iter::successors(Some(node), |&id| scene.parent(id))
+                .any(|id| Some(id) != header && self.hidden.contains(&id))
     }
 }

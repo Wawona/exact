@@ -50,6 +50,7 @@ pub(super) fn run(
         drain_on_close: options.drain_on_close,
         system: Default::default(),
         entry: options.entry,
+        settings: options.settings,
         #[cfg(feature = "commands")]
         commands: false,
         #[cfg(feature = "commands")]
@@ -277,6 +278,12 @@ fn supports(p: &exact_plan::Plan) -> bool {
         && p.timers.is_empty()
         && p.keyframes.is_empty()
         && !entry::may_show_dialog(p)
+        // Native button looks are presented by GTK until the direct painter
+        // has equivalent verified semantics.
+        && !p.nodes.iter().any(|n| n.bindings.iter().any(|id| {
+            let b = p.binding(id);
+            b.kind == exact_plan::BindingKind::Prop && b.id == PropId::ButtonStyle as u16
+        }))
         && p.nodes.iter().all(|n| {
             if n.node_type == NodeType::TextInput as u8 {
                 // Only ordinary single-line editors may share surrounding text.
