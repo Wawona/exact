@@ -10,6 +10,7 @@ Item {
     required property var rowModel
     required property var scrollModel
     required property var scrollPort
+    property bool nativeScrollSettling: false
     required property var pageIndicators
     required property var gesture
     required property var backgrounds
@@ -359,11 +360,11 @@ Item {
         }
         Repeater { model: root.scrollModel; delegate: nativeCell }
         function syncOffset() {
-            if (visible && !moving && Math.abs(contentY-root.scrollPort.offset)>0.01)
+            if (visible && !moving && !root.nativeScrollSettling && Math.abs(contentY-root.scrollPort.offset)>0.01)
                 contentY=root.scrollPort.offset
         }
         Component.onCompleted: syncOffset()
-        Connections { target:root; function onScrollPortChanged(){nativeScroll.syncOffset()} }
+        Connections { target:root; function onScrollPortChanged(){nativeScroll.syncOffset()} function onNativeScrollSettlingChanged(){nativeScroll.syncOffset()} }
         onMovementStarted: root.scrollMotionBegin()
         onContentYChanged: {
             // The native toolkit lends the real motion sample. Geometry and

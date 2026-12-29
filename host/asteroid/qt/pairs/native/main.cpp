@@ -67,6 +67,7 @@ class PairBridge : public QObject {
     Q_PROPERTY(QAbstractItemModel* rowModel READ rowModel CONSTANT)
     Q_PROPERTY(QAbstractItemModel* scrollModel READ scrollModel CONSTANT)
     Q_PROPERTY(QVariantMap scrollPort READ scrollPort NOTIFY changed)
+    Q_PROPERTY(bool scrollSettling READ scrollSettling NOTIFY changed)
     Q_PROPERTY(QVariantList pageIndicators READ pageIndicators NOTIFY changed)
     Q_PROPERTY(QVariantMap gesture READ gesture NOTIFY changed)
     Q_PROPERTY(bool grid READ grid NOTIFY changed)
@@ -83,7 +84,8 @@ public:
         });
     }
     bool presentationAcknowledged() const { return ready() && !wakeInFlight && !actionInFlight && acknowledgedSerial==sceneSerial; }
-    bool nativeMotionActive() const { return scrollHeld; }
+    bool nativeMotionActive() const { return scrollHeld || scrollSettlementPending; }
+    bool scrollSettling() const { return nativeMotionActive(); }
     QString token() const { return currentToken; }
     QString documentTitle() const { return currentTitle; }
     QVariantList rows() const { return currentRows; }
@@ -161,6 +163,7 @@ public:
             return;
         }
         if(!final && !queuedAction.isEmpty())++contourCoalesced;
+        if(final && currentScroll.value("contour").toBool()) { scrollSettlementPending=true; emit changed(); }
         queuedIdentity=identity;
         queuedAction={{"type","scroll"},{"node",node},{"generation",generation},{"offset",offset},{"motion_sample",!final},{"contour",currentScroll.value("contour").toBool()}};
         flushAction();
@@ -212,6 +215,7 @@ public:
         request["token"]=currentToken;
         actionInFlight=true;
         if(request.value("motion_sample").toBool())++contourSamplesSent;
+        else if(request.value("type")=="scroll" && request.value("contour").toBool())finalScrollInFlight=true;
         send(request);
     }
     Q_INVOKABLE void press(const QString &token, double node, double generation) {
@@ -348,6 +352,7 @@ public:
                 wakeTimer.stop();
                 wakeInFlight=false;
                 actionInFlight=false;
+                if(finalScrollInFlight){finalScrollInFlight=false;scrollSettlementPending=false;}
                 currentToken=v.value("token").toString();
                 currentTitle=v.value("title").toString();
                 wakeAfter=v.value("wake_after_ms").isDouble()?v.value("wake_after_ms").toInt():-1;
@@ -359,7 +364,9 @@ public:
                 }
                 rowsStable.replace(fixed);
                 scrollRowsStable.replace(scrolling);
+                const bool oldContour=currentScroll.value("contour").toBool();const auto oldPort=currentScroll.value("node");const auto oldGeneration=currentScroll.value("generation");
                 currentScroll=v.value("scroll").toObject().toVariantMap();
+                if(oldContour&&(!currentScroll.value("contour").toBool()||oldPort!=currentScroll.value("node")||oldGeneration!=currentScroll.value("generation")))qInfo()<<"native contour owner retired"<<oldPort.toInt()<<oldGeneration.toInt();
                 if(currentScroll.value("contour").toBool() && contourReceipts<64){
                     QJsonArray widths;
                     for(auto entry:scrolling){
@@ -369,7 +376,7 @@ public:
                                 {"x",rect[0].toDouble()},{"y",rect[1].toDouble()},{"width",rect[2].toDouble()},{"height",rect[3].toDouble()}});
                     }
                     const auto receipt=QJsonObject{{"token",currentToken},{"offset",currentScroll.value("offset").toDouble()},
-                        {"native_motion",scrollHeld},{"sent",contourSamplesSent},{"coalesced",contourCoalesced},{"rows",widths}};
+                        {"native_motion",scrollHeld},{"sent",contourSamplesSent},{"coalesced",contourCoalesced},{"port_node",currentScroll.value("node").toInt()},{"port_generation",currentScroll.value("generation").toInt()},{"port",QJsonArray::fromVariantList(currentScroll.value("rect").toList())},{"content_height",currentScroll.value("content_height").toDouble()},{"rows",widths}};
                     qInfo().noquote()<<"actual shared contour motion receipt"<<QJsonDocument(receipt).toJson(QJsonDocument::Compact);
                     ++contourReceipts;
                 }
@@ -416,6 +423,7 @@ private:
     quint64 sceneSerial=0, sentSerial=0, acknowledgedSerial=0;
     int wakeAfter=-1;
     bool wakeInFlight=false, actionInFlight=false, contactHeld=false, scrollHeld=false;
+    bool scrollSettlementPending=false,finalScrollInFlight=false;
     QJsonObject queuedAction;
     QVariantMap queuedIdentity;
     NativeRowModel rowsStable,scrollRowsStable;
@@ -814,6 +822,20 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
             qInfo()<<"native document title"<<view.title();
         }
         if(grid){
+            // A genuine kinetic scroll may be ahead of the just-acknowledged
+            // Rust sample. Validate native row projection against actual
+            // native contentY during motion; the final settled frame must
+            // strictly agree with the shared offset as before.
+            const auto scrollOffset=[&](const QVariantMap &port)->double{
+                if(bridge.nativeMotionActive()){
+                    auto *nativePort=findVisualItem(view.rootObject(),QStringLiteral("native-scroll-port"));
+                    if(!nativePort){qCritical()<<"native motion lost its scroll viewport";app.exit(27);return -1.;}
+                    return nativePort->property("contentY").toDouble();
+                }
+                return port.value("offset").toDouble();
+            };
+            if(bridge.nativeMotionActive()&&bridge.scrollPort().value("contour").toBool())
+                qInfo()<<"actual native kinetic offset"<<scrollOffset(bridge.scrollPort())<<"acknowledged shared sample"<<bridge.scrollPort().value("offset").toDouble();
             unsigned actions=0, accessible=0;
             for(const auto &candidate:bridge.rows()){
                 const auto row=candidate.toMap();
@@ -826,7 +848,7 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                     if(row.value("scrolling").toBool()){
                         const auto port=bridge.scrollPort();const auto pr=port.value("rect").toList();
                         if(pr.size()!=4){app.exit(26);return;}
-                        x+=pr[0].toDouble();y+=pr[1].toDouble()-port.value("offset").toDouble();
+                        x+=pr[0].toDouble();y+=pr[1].toDouble()-scrollOffset(port);
                         visible=visible.intersected(QRectF(pr[0].toDouble(),pr[1].toDouble(),pr[2].toDouble(),pr[3].toDouble()));
                     }
                     if(bounds.isEmpty()||qAbs(bounds.x()-x)>0.1||qAbs(bounds.y()-y)>0.1
@@ -867,7 +889,7 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                     if(row.value("scrolling").toBool()){
                         const auto port=bridge.scrollPort();const auto clip=port.value("rect").toList();
                         if(clip.size()!=4){app.exit(26);return;}
-                        x+=clip[0].toDouble();y+=clip[1].toDouble()-port.value("offset").toDouble();
+                        x+=clip[0].toDouble();y+=clip[1].toDouble()-scrollOffset(port);
                     }
                     auto *iface=QAccessible::queryAccessibleInterface(icon);
                     if(bounds.isEmpty()||qAbs(bounds.x()-x)>0.1||qAbs(bounds.y()-y)>0.1
@@ -903,7 +925,7 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                     const auto port=bridge.scrollPort(); const auto pr=port.value("rect").toList();
                     if(pr.size()!=4){app.exit(27);return;}
                     expectedX+=pr[0].toDouble();
-                    expectedY+=pr[1].toDouble()-port.value("offset").toDouble();
+                    expectedY+=pr[1].toDouble()-scrollOffset(port);
                 }
                 if(qAbs(native.x()-expectedX)>0.1 || qAbs(native.y()-expectedY)>0.1 || qAbs(native.width()-r[2].toDouble())>0.1 || qAbs(native.height()-r[3].toDouble())>0.1 || native.width()<40 || native.height()<32){
                     qCritical()<<"native key geometry differs from the safe shared scene"<<name<<native<<r;app.exit(20);return;

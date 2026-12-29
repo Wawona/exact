@@ -82,6 +82,7 @@ Application {
             rowModel: pairBridge.rowModel
             scrollModel: pairBridge.scrollModel
             scrollPort: pairBridge.scrollPort
+            nativeScrollSettling: pairBridge.scrollSettling
             pageIndicators: pairBridge.pageIndicators
             gesture: pairBridge.gesture
             backgrounds: pairBridge.backgrounds
