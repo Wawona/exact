@@ -872,11 +872,17 @@ extension SessionView {
           item.preferredSearchBarPlacement = placement
         }
         let actions = current.compactMap { $0 as? ProjectedBarButton }.filter { $0.compactPrimary == nil }
-        let action = compactSidebarRequest(c) == nil && actions.count == 1 && actions[0].image != nil ? actions.first : nil
+        // Filtering can remove the collapse control. A prominent action
+        // must not migrate into the search toolbar and reappear twice.
+        let action = compactSidebarRequest(c) == nil && actions.count == 1
+          && actions[0].image != nil && actions[0].style != .prominent ? actions.first : nil
+        if let search = item.searchController, !search.isActive {
+          search.hidesNavigationBarDuringPresentation = !actions.contains { $0.style == .prominent }
+        }
         if let action {
           item.rightBarButtonItems = current.filter { $0 !== action }
         }
-        if !owned || action != nil {
+        if !owned || action != nil || (previous.count > 1 && !actions.isEmpty) {
           var items = [item.searchBarPlacementBarButtonItem]
           if let action {
             items.append(.flexibleSpace())
@@ -888,6 +894,7 @@ extension SessionView {
       } else if owned {
         c.setToolbarItems(nil, animated: false)
         nav.setToolbarHidden(true, animated: false)
+        item.searchController?.hidesNavigationBarDuringPresentation = true
         item.searchBarPlacementAllowsToolbarIntegration = false
         item.preferredSearchBarPlacement = .stacked
         if let prior = previous.last as? ProjectedBarButton,
