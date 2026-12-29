@@ -29,8 +29,14 @@ import UIKit
     }
     content = next
     saved = next.map { ($0.backgroundColor, $0.isOpaque) }
-    next?.backgroundColor = .clear
-    next?.isOpaque = false
+    if #available(iOS 26.0, *) {
+      next?.backgroundColor = .clear
+      next?.isOpaque = false
+    } else {
+      // Sibling stacks lack the split controller's sidebar material. UIKit 18
+      // resolves a selected sidebar cell to systemBackground in light mode.
+      next?.backgroundColor = .systemGroupedBackground
+    }
   }
 
   func select(_ row: UIView?) {

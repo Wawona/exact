@@ -446,7 +446,8 @@ func prepareHeaderSearch(
         nav.topViewController === controller, !nav.isNavigationBarHidden,
         controller.navigationItem.searchController === search, !search.isActive,
         let chrome: ExactSceneChrome = host.snapshot?.row(route, .chrome),
-        chrome.large == 1, chrome.scroll != 0,
+        chrome.large == 1, controller.navigationItem.largeTitleDisplayMode == .always,
+        chrome.scroll != 0,
         let scroll = host.views[chrome.scroll] as? UIScrollView,
         !scroll.isTracking, !scroll.isDecelerating,
         abs(scroll.contentOffset.y + scroll.adjustedContentInset.top) < 0.5
