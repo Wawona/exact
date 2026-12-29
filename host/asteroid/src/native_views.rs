@@ -175,22 +175,21 @@ component App:
   action closeSettings:
     nav = back(nav)
   view:
-    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)":
-      main navigationKey=`${top(nav).id}` navigationBack="back" position="relative" width="100%" flex=1 min-height=0:
-        for e in stack(nav) key=e.id:
-          if e.name == "machines":
-            column navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0:
-              scroll width="100%" flex=1 min-height=0:
-                button "Settings" press=openSettings width="100%" height=40
-          elif e.name == "settings":
-            column navigationKey=`${e.id}` navigationBar="auto" navigationScroll="settings-body" position="absolute" inset=0:
-              header width="100%" height=40 display="flex" align-items="center":
-                button press=closeSettings aria-label="Close Settings" width=80 height=40:
-                  text "Done"
-              scroll id="settings-body" width="100%" flex=1 min-height=0:
-                text "Settings" width="100%" height=26
-                for n in [0,1,2,3,4] key=n:
-                  text `${n}` width="100%" height=36
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%" display="flex" flex-direction="column" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)":
+      for e in stack(nav) key=e.id:
+        if e.name == "machines":
+          column navigationKey=`${e.id}` navigationBar="none" navigationSplit="none" width="100%" flex=1 min-height=0:
+            scroll width="100%" flex=1 min-height=0:
+              button "Settings" press=openSettings width="100%" height=40
+        elif e.name == "settings":
+          column navigationKey=`${e.id}` navigationBar="auto" navigationSplit="none" navigationScroll="settings-body" width="100%" flex=1 min-height=0:
+            header width="100%" height=40 display="flex" align-items="center":
+              button press=closeSettings aria-label="Close Settings" width=80 height=40:
+                text "Done"
+            scroll id="settings-body" width="100%" flex=1 min-height=0:
+              text "Settings" width="100%" height=26
+              for n in [0,1,2,3,4] key=n:
+                text `${n}` width="100%" height=36
 "#;
         fn action(model: &crate::NativeListModel, label: &str) -> NativeActionTarget {
             model.items.iter().find_map(|item| match item {
