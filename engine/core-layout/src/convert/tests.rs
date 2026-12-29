@@ -396,7 +396,7 @@ fn native_adaptive_effective_style_real_solver_geometry_rolls_back_together(){
             t.set_style_value(card,p,Some(StyleOperand::Implied(StyleValue::Keyword(2))))?;
         }
         for p in [StylePropId::BORDER_WIDTH_TOP,StylePropId::BORDER_WIDTH_RIGHT,StylePropId::BORDER_WIDTH_BOTTOM,StylePropId::BORDER_WIDTH_LEFT]{
-            t.set_style_value(card,p,implied(1))?;
+            t.set_style_value(card,p,Some(StyleOperand::Implied(StyleValue::Factor(1f32.to_bits()))))?;
         }
         let row=t.layout_node("",Some(card),LayoutKind::Container,Constraints::default(),StyleSite::default())?;
         t.set_style_value(row,StylePropId::HEIGHT,implied(40))?;

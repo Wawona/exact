@@ -1886,6 +1886,7 @@ dependencies = [
  "exact-linux",
  "exact-motion",
  "exact-plan",
+ "exact-scene",
  "serde_json",
 ]
 

@@ -19,6 +19,7 @@ exact-linux = { path = "../linux", features = ["native-actions"] }
 
 [dev-dependencies]
 contract = { path = "../../contract/cli" }
+exact-scene = { path = "../../scene" }
 
 [features]
 native-views = ["exact-linux/native-view-actions"]

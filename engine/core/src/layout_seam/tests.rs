@@ -1272,7 +1272,7 @@ fn native_adaptive_effective_border_is_published_and_journaled_without_editing_c
             t.set_style_value(id,p,Some(StyleOperand::Implied(StyleValue::Keyword(2))))?;
         }
         for p in [StylePropId::BORDER_WIDTH_TOP,StylePropId::BORDER_WIDTH_RIGHT,StylePropId::BORDER_WIDTH_BOTTOM,StylePropId::BORDER_WIDTH_LEFT]{
-            t.set_style_value(id,p,Some(StyleOperand::Implied(StyleValue::Length(64))))?;
+            t.set_style_value(id,p,Some(StyleOperand::Implied(StyleValue::Factor(1f32.to_bits()))))?;
         }
         Ok(())
     }).unwrap();
@@ -1302,7 +1302,7 @@ fn native_adaptive_effective_border_is_published_and_journaled_without_editing_c
     // An explicitly authored new width retires the stale effective revision;
     // a subsequent provider cannot erase the explicitly written border.
     s.turn(|t|t.present_native_adaptive_metrics(&[(id,Some(patch))])).unwrap();
-    s.turn(|t|t.set_style_value(id,StylePropId::BORDER_WIDTH_LEFT,Some(StyleOperand::Value(StyleValue::Length(128))))).unwrap();
+    s.turn(|t|t.set_style_value(id,StylePropId::BORDER_WIDTH_LEFT,Some(StyleOperand::Value(StyleValue::Factor(2f32.to_bits()))))).unwrap();
     assert_eq!(s.layout.style(id).unwrap().painted_border(),[1.,1.,1.,2.]);
     assert_eq!(s.layout.extended(id).unwrap().border.widths.map(f32::from_bits),[1.,1.,1.,2.]);
     assert!(s.turn(|t|t.present_native_adaptive_metrics(&[(id,Some(patch))])).is_err());
