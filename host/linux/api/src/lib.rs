@@ -1182,6 +1182,7 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
                         | GroupedAction
                         | GroupedRowSeparator
                         | ListStyle
+                        | ContourChrome
                         | KeyboardDismissMode
                         | EstimatedItemHeight
                         | Virtualized
@@ -1190,6 +1191,18 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
                         | ReachMargin
                 ) {
                     return Err(format!("unsupported Linux property {prop:?}"));
+                }
+                if prop == ListStyle
+                    && exact_core_plan::direct(p.code(b.expr), exact_plan::Opcode::Str)
+                        .is_some_and(|id| p.str(exact_plan::StrId(id)) == "elliptical")
+                {
+                    return Err("Linux host does not support listStyle=\"elliptical\"".into());
+                }
+                if prop == ContourChrome
+                    && !exact_core_plan::direct(p.code(b.expr), exact_plan::Opcode::Str)
+                        .is_some_and(|id| p.str(exact_plan::StrId(id)).starts_with("adaptive-"))
+                {
+                    return Err("Linux host does not support strict contourChrome".into());
                 }
                 if matches!(prop, Href | Command | SemanticTag) {
                     let Some(id) = exact_core_plan::direct(p.code(b.expr), exact_plan::Opcode::Str)

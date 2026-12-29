@@ -12,7 +12,7 @@ pub(crate) fn has_local_color(plan: &Plan, site: usize) -> bool {
             || row.kind == BindingKind::Prop && row.id == PropId::GroupedAction as u16
     }) || crate::mode::ancestry(plan, crate::mode::parent(plan, &node)).any(|id| {
         literal(plan, id.0 as usize, PropId::ListStyle)
-            .is_some_and(|style| matches!(style.as_str(), "grouped" | "inset-grouped"))
+            .is_some_and(|style| matches!(style.as_str(), "grouped" | "inset-grouped" | "elliptical" | "adaptive-elliptical"))
     })
 }
 

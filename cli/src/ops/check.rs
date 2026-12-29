@@ -565,6 +565,36 @@ pub(super) fn check_source(
             }
             findings.push(admit::host_finding(message, key, hint, ranges));
         };
+        if matches!(host, "macos" | "android")
+            && plan.bindings.iter().any(|b| {
+                b.kind == exact_plan::BindingKind::Prop
+                    && b.id == exact_schema::PropId::ListStyle as u16
+                    && exact_core_plan::direct(plan.code(b.expr), exact_plan::Opcode::Str)
+                        .is_some_and(|id| plan.str(exact_plan::StrId(id)) == "elliptical")
+            })
+        {
+            refuse(
+                format!("{host} host admission does not yet implement listStyle=\"elliptical\"."),
+                Some(format!("host.{host}.unpresented-list-style.elliptical")),
+                Some("use listStyle=\"inset-grouped\" until native elliptical contour support lands".into()),
+                Default::default(),
+            );
+        }
+        if matches!(host, "macos" | "android")
+            && plan.bindings.iter().any(|b| {
+                b.kind == exact_plan::BindingKind::Prop
+                    && b.id == exact_schema::PropId::ContourChrome as u16
+                    && !exact_core_plan::direct(plan.code(b.expr), exact_plan::Opcode::Str)
+                        .is_some_and(|id| plan.str(exact_plan::StrId(id)).starts_with("adaptive-"))
+            })
+        {
+            refuse(
+                format!("{host} host admission does not yet implement contourChrome."),
+                Some(format!("host.{host}.unpresented-prop.contour-chrome")),
+                Some("use contourChrome=\"adaptive-*\" for ordinary native fallback, or remove contourChrome until native contour chrome support lands".into()),
+                Default::default(),
+            );
+        }
         if host == "linux" {
             if !is_origin {
                 match super::linux::check(map, &plan) {

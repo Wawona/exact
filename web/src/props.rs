@@ -242,6 +242,7 @@ pub(crate) const fn disposition(id: PropId) -> Disposition {
         P::Destructive => Attribute("data-destructive", Printer::Boolean, Target::HtmlButton),
         P::GroupedRowSeparator => GroupedRow(crate::grouped::ROW),
         P::ListStyle => Attribute(crate::grouped::LIST, Printer::String, Target::Any),
+        P::ContourChrome => Attribute(crate::grouped::CHROME, Printer::String, Target::Any),
         P::GroupedAction => Inert("the compiler's sheet places and colours the action as a button row"),
         P::ContextPopover => Attribute("data-exact-context", Printer::String, Target::Any),
         P::ContextPreview => Behaviour("contextPreview needs a context-menu preview controller; use authored dialog content"),

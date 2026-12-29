@@ -44,8 +44,8 @@ pub(crate) fn declaration_arms(ex: &Expanded) -> HashSet<(u32, u8)> {
     out
 }
 
-/// `listStyle`'s names (D2), UIKit's three list appearances.
-pub(crate) const STYLES: &[&str] = &["inset-grouped", "grouped", "plain"];
+/// `listStyle`'s names (D2), UIKit's list appearances plus elliptical and adaptive-elliptical wear contours.
+pub(crate) const STYLES: &[&str] = &["inset-grouped", "grouped", "plain", "elliptical", "adaptive-elliptical"];
 
 /// The colours the sheet writes that are one role on every platform (LLP
 /// 1095 D2, LLP 1115 §3, LLP 1115.000 D3.1): its labels. The ones a
@@ -651,7 +651,8 @@ fn section(
     }];
     // An inset card's edge where the platform draws one (the web's, on the
     // page's own ground), and a grouped card's at its top and bottom.
-    if style == "inset-grouped" && !cardless {
+    // Elliptical lists draw per-row contour backdrops, not a clipped section card.
+    if matches!(style, "inset-grouped" | "adaptive-elliptical") && !cardless {
         let edge = [
             ("border-width", "card-edge-width"),
             ("border-style", "card-edge-style"),
@@ -673,7 +674,7 @@ fn section(
     // where it has one shape for both (the Mac's form), its inset and its
     // corners are the inset list's, and are no row elsewhere.
     let (edge, corner) = match style {
-        "inset-grouped" => (Some("card-inset"), Some("card-radius")),
+        "inset-grouped" | "elliptical" | "adaptive-elliptical" => (Some("card-inset"), Some("card-radius")),
         "grouped" => (Some("edge-inset"), Some("edge-radius")),
         _ => (None, None),
     };
@@ -684,7 +685,7 @@ fn section(
         ]);
     }
     // No card, no card corners to clip a header image to; their curve is the platform's (the Mac's continuous).
-    if let Some(corner) = corner.filter(|_| !cardless) {
+    if let Some(corner) = corner.filter(|_| !cardless && style != "elliptical") {
         let shape = m("corner-shape", "card-corner-shape", span);
         group.extend([m("border-radius", corner, span), shape]);
     }
@@ -695,7 +696,9 @@ fn section(
     if !cardless {
         group.push(m("row-gap", "separator-gap", span));
     }
-    group.push(s("overflow", "hidden", span));
+    if style != "elliptical" {
+        group.push(s("overflow", "hidden", span));
+    }
     // The card casts the shadow; the section also contains its header and footer.
     if !shadows.is_empty() {
         group.extend(shadow::card(attrs, &authored));

@@ -547,6 +547,35 @@ fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
     for (idx, node) in plan.nodes.iter().enumerate() {
         let node_id = NodesId(idx as u32);
         let role_binding = last_prop(plan, &node, PropId::AccessibilityRole);
+        if let Some(style_binding) = last_prop(plan, &node, PropId::ListStyle) {
+            if single_constant_word(plan, &style_binding).as_deref() == Some("elliptical") {
+                if !inactive_site(plan, node_id) {
+                    refusals.push(IosAdmissionRefusal {
+                        range: None,
+                        key: Some("host.ios.unpresented-list-style.elliptical".into()),
+                        message: "UIKit host admission does not yet implement listStyle=\"elliptical\".".into(),
+                        guidance: Some("use listStyle=\"inset-grouped\" on iOS/macOS until native elliptical contour support lands".into()),
+                        nodes: vec![node_id],
+                        binding: None,
+                    });
+                }
+            }
+        }
+        if let Some(chrome_binding) = last_prop(plan, &node, PropId::ContourChrome) {
+            let word = single_constant_word(plan, &chrome_binding);
+            if !word.as_deref().is_some_and(|w| w.starts_with("adaptive-"))
+                && !inactive_site(plan, node_id)
+            {
+                refusals.push(IosAdmissionRefusal {
+                    range: None,
+                    key: Some("host.ios.unpresented-prop.contour-chrome".into()),
+                    message: "UIKit host admission does not yet implement contourChrome.".into(),
+                    guidance: Some("use contourChrome=\"adaptive-*\" for ordinary native fallback, or remove contourChrome on iOS until native contour chrome support lands".into()),
+                    nodes: vec![node_id],
+                    binding: None,
+                });
+            }
+        }
         let mut refuse = |key: String, message: String, guidance: &str| {
             if inactive_site(plan, node_id) {
                 return;
