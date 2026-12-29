@@ -346,3 +346,11 @@ import UIKit
   paint.background_light = 0
   paint.background_dark = 0
 }
+
+#if os(iOS) && IMAGES && ACCESSIBILITY
+  @MainActor func nativeListProjection(_ host: SessionView, _ id: UInt32) -> UIView? {
+    guard let list = host.groupedLines.sidebars.sections[id],
+      let card = host.views[id], list.collection.superview === card else { return nil }
+    return list.collection
+  }
+#endif
