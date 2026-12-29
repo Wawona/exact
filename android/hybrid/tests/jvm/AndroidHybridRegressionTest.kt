@@ -1,5 +1,6 @@
 package exact.android
 
+import android.view.accessibility.AccessibilityNodeInfo
 import exact.android.images.ImageCacheKey
 import exact.android.images.ImageStore
 import java.io.IOException
@@ -108,6 +109,7 @@ object AndroidHybridRegressionTest {
         testNativeViewAndVideoGeometryProjectionParity()
         testDialogSheetDetentsAndGrabber()
         testGrowingFieldSizing()
+        testSearchFieldProjection()
         Wave3AccessibilityTest.runAll()
         println("AndroidHybridRegressionTest passed")
     }
@@ -1467,4 +1469,206 @@ object AndroidHybridRegressionTest {
         requireHybridEquals(0f, out[1], "zero lines height")
         requireHybridEquals(0f, out[2], "zero lines baseline")
     }
+}
+
+internal fun testSearchFieldProjection() {
+    val imeOnlyTraits = (7 shl 3) or (4 shl 6) // keyboard=search, returnkey=search, NO SEARCH_BIT
+    val searchTraits = SEARCH_BIT or (7 shl 3) or (4 shl 6)
+    val overriddenSearchTraits = SEARCH_BIT or (2 shl 3) or (1 shl 6) // numeric keyboard, done returnkey
+    val secureSearchTraits = (1 shl 17) or SEARCH_BIT or (4 shl 6)
+
+    // Public SDK action constants, not guessed bit values. Framework modern
+    // actions use android.R.id; reflect the actual compile SDK's full table.
+    val standardLegacyIds = AccessibilityNodeInfo::class.java.fields
+        .filter { it.name.startsWith("ACTION_") && it.type == Int::class.javaPrimitiveType }
+        .map { it.getInt(null) }
+    val standardResourceIds = android.R.id::class.java.fields
+        .filter { it.name.startsWith("accessibilityAction") && it.type == Int::class.javaPrimitiveType }
+        .map { it.getInt(null) }
+    requireHybridEquals(true, standardLegacyIds.isNotEmpty(), "actual SDK legacy action IDs enumerated")
+    requireHybridEquals(true, standardResourceIds.isNotEmpty(), "actual SDK resource action IDs enumerated")
+    requireHybridEquals(false, EXACT_SEARCH_CLEAR_ACTION_ID in standardLegacyIds + standardResourceIds, "clear action does not replace any standard action")
+    requireHybridEquals(0x7f, EXACT_SEARCH_CLEAR_ACTION_ID ushr 24, "clear action uses private application namespace")
+    requireHybridEquals(0, (EXACT_SEARCH_CLEAR_ACTION_ID ushr 16) and 0xff, "reserved synthetic type, not aapt resource")
+
+    // 1. Ordinary text field with IME-search hints MUST NOT display search chrome.
+    requireHybridEquals(
+        SearchChrome(showMagnifier = false, showClear = false),
+        resolveSearchChrome(imeOnlyTraits, false, false, false, true, false, false, false),
+        "IME_ACTION_SEARCH without SEARCH_BIT does not show search chrome",
+    )
+
+    // 2. Explicit search field shows magnifier when empty, and magnifier + clear when non-empty.
+    requireHybridEquals(
+        SearchChrome(showMagnifier = true, showClear = false),
+        resolveSearchChrome(searchTraits, false, false, false, false, false, false, false),
+        "empty explicit search shows magnifier only",
+    )
+    requireHybridEquals(
+        SearchChrome(showMagnifier = true, showClear = true),
+        resolveSearchChrome(searchTraits, false, false, false, true, false, false, false),
+        "populated explicit search shows magnifier and clear",
+    )
+
+    // 3. Explicit search retains chrome when keyboard/return key are overridden.
+    requireHybridEquals(
+        SearchChrome(showMagnifier = true, showClear = true),
+        resolveSearchChrome(overriddenSearchTraits, false, false, false, true, false, false, false),
+        "explicit search keeps chrome through inputmode/enterkeyhint overrides",
+    )
+
+    // 4. Bare, multiline, secure suppress search chrome; disabled, readonly, axHidden suppress clear.
+    requireHybridEquals(SearchChrome(false, false), resolveSearchChrome(searchTraits, true, false, false, true, false, false, false), "FIELDBARE suppresses chrome")
+    requireHybridEquals(SearchChrome(false, false), resolveSearchChrome(searchTraits, false, true, false, true, false, false, false), "multiline suppresses chrome")
+    requireHybridEquals(SearchChrome(false, false), resolveSearchChrome(secureSearchTraits, false, false, true, true, false, false, false), "secure suppresses chrome")
+    requireHybridEquals(SearchChrome(true, false), resolveSearchChrome(searchTraits, false, false, false, true, true, false, false), "disabled hides clear")
+    requireHybridEquals(SearchChrome(true, false), resolveSearchChrome(searchTraits, false, false, false, true, false, true, false), "readonly hides clear")
+    requireHybridEquals(SearchChrome(true, false), resolveSearchChrome(searchTraits, false, false, false, true, false, false, true), "axHidden hides clear")
+
+    // 5. Geometry-aware layout protects >=48dp caret width and expands clear target from spare width only.
+    val wide = resolveSearchChromeLayout(SearchChrome(true, true), 320, 48, 10, 10, 24, 24, 6, 48)
+    requireHybridEquals(SearchChromeLayout(true, true, 48, 8), wide, "wide search keeps both icons and 48dp clear target")
+    val narrow = resolveSearchChromeLayout(SearchChrome(true, true), 90, 48, 10, 10, 24, 24, 6, 48)
+    requireHybridEquals(SearchChromeLayout(false, false, 0), narrow, "narrow search protects caret space")
+    val medium = resolveSearchChromeLayout(SearchChrome(true, true), 138, 48, 10, 10, 24, 24, 6, 48)
+    requireHybridEquals(SearchChromeLayout(true, true, 48, 8), medium, "medium search reserves whole 48dp compound target")
+    val insufficient = resolveSearchChromeLayout(SearchChrome(true, true), 130, 48, 10, 10, 24, 24, 6, 48)
+    requireHybridEquals(SearchChromeLayout(true, false, 0), insufficient, "insufficient spare width keeps accessibility-only clear")
+    val natural = resolveSearchChromeLayout(SearchChrome(true, true), 320, 48, 10, 18, 24, 24, 6, 48)
+    requireHybridEquals(SearchChromeLayout(true, true, 48, 0), natural, "native padding already reserves full target")
+    val preLayout = resolveSearchChromeLayout(SearchChrome(true, true), 0, 0, 10, 10, 24, 24, 6, 48)
+    requireHybridEquals(SearchChromeLayout(false, false, 0), preLayout, "pre-layout defers visual chrome; semantic eligibility separate")
+    val short = resolveSearchChromeLayout(SearchChrome(true, true), 320, 20, 10, 10, 24, 24, 6, 48)
+    requireHybridEquals(SearchChromeLayout(true, false, 0), short, "short field hides visual clear")
+    val almost = resolveSearchChromeLayout(SearchChrome(true, true), 320, 47, 10, 10, 24, 24, 6, 48)
+    requireHybridEquals(SearchChromeLayout(true, false, 0), almost, "47dp field cannot advertise visual 48dp target")
+    val missing = resolveSearchChromeLayout(SearchChrome(true, true), 320, 48, 10, 10, 24, 0, 6, 48)
+    requireHybridEquals(SearchChromeLayout(true, false, 0), missing, "missing clear drawable is accessibility-only")
+
+    // Real clipped viewport geometry: field itself is 48dp+, but the
+    // visible portion of its trailing slot is not always a safe target.
+    requireHybridEquals(true, hasVisibleClearTarget(300, 56, 56, false, 48, 0, 0, 292, 56), "partial trailing clip still leaves exactly 48dp")
+    requireHybridEquals(false, hasVisibleClearTarget(300, 56, 56, false, 48, 0, 0, 291, 56), "LTR clip leaves 47dp width")
+    requireHybridEquals(false, hasVisibleClearTarget(300, 56, 56, true, 48, 9, 0, 300, 56), "RTL clip leaves 47dp width")
+    requireHybridEquals(true, hasVisibleClearTarget(300, 56, 56, true, 48, 8, 4, 300, 52), "RTL partial clip leaves exactly 48dp each axis")
+    requireHybridEquals(false, hasVisibleClearTarget(300, 56, 56, false, 48, 0, 5, 300, 52), "clipped row leaves 47dp height")
+    requireHybridEquals(false, hasVisibleClearTarget(300, 56, 56, false, 48, 0, 0, 232, 56), "whole target occluded")
+    requireHybridEquals(false, hasVisibleClearTarget(300, 56, 301, false, 48), "impossible target cannot claim touch")
+
+    // 6. Owned touch stream state machine: full ownership from DOWN through UP/CANCEL.
+    run {
+        val t = SearchClearTouch()
+        val down = SearchClearTouch.ACTION_DOWN
+        val up = SearchClearTouch.ACTION_UP
+        val move = SearchClearTouch.ACTION_MOVE
+        val cancel = SearchClearTouch.ACTION_CANCEL
+        val pDown = SearchClearTouch.ACTION_POINTER_DOWN
+        val pUp = SearchClearTouch.ACTION_POINTER_UP
+
+        // Ordinary non-owned tap passes straight to EditText.
+        requireHybridEquals(ClearTouchOutcome.PASS, t.step(down, 0, 1, true, 50f, 20f, true, false, true, 8), "non-hit DOWN passes")
+        requireHybridEquals(false, t.isOwning, "non-hit DOWN does not own stream")
+
+        // Valid tap: DOWN -> MOVE inside slop -> UP => CLEAR.
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(down, 7, 1, true, 280f, 20f, true, true, true, 8), "owned DOWN consumes")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(move, 7, 1, true, 284f, 23f, true, true, true, 8), "in-slop MOVE stays consumed")
+        requireHybridEquals(ClearTouchOutcome.CLEAR, t.step(up, 7, 1, true, 284f, 23f, true, true, true, 8), "valid UP fires clear")
+        requireHybridEquals(false, t.isOwning, "UP releases ownership")
+
+        // Move beyond slop X then return inside hit: stays consumed, never clears, never leaks to super.
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(down, 1, 1, true, 280f, 20f, true, true, true, 8), "slop-X DOWN")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(move, 1, 1, true, 290f, 20f, true, true, true, 8), "slop-X MOVE consumed")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(move, 1, 1, true, 280f, 20f, true, true, true, 8), "return MOVE still consumed")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(up, 1, 1, true, 280f, 20f, true, true, true, 8), "disarmed UP never clears or leaks")
+
+        // Move beyond slop Y cancels tap while keeping ownership.
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(down, 2, 1, true, 280f, 20f, true, true, true, 8), "slop-Y DOWN")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(move, 2, 1, true, 280f, 30f, true, true, true, 8), "slop-Y MOVE consumed")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(up, 2, 1, true, 280f, 20f, true, true, true, 8), "slop-Y UP never clears")
+
+        // Clip / disabled / missing pointer mid-gesture cancels tap and keeps ownership.
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(down, 3, 1, true, 280f, 20f, true, true, true, 8), "clip DOWN")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(move, 3, 1, true, 280f, 20f, true, true, false, 8), "outside clip MOVE")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(up, 3, 1, true, 280f, 20f, true, true, true, 8), "clip-cancelled UP never clears")
+
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(down, 4, 1, true, 280f, 20f, true, true, true, 8), "disable DOWN")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(move, 4, 1, true, 280f, 20f, false, true, true, 8), "disabled mid-gesture MOVE")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(up, 4, 1, true, 280f, 20f, true, true, true, 8), "disabled-cancelled UP never clears")
+
+        // Immediate terminal events after state change must remain consumed;
+        // no intermediate MOVE is required for disarm.
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(down, 12, 1, true, 280f, 20f, true, true, true, 8), "disable-UP DOWN")
+        t.disarm()
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(up, 12, 1, true, 280f, 20f, false, true, true, 8), "disabled direct UP consumed")
+        requireHybridEquals(false, t.isOwning, "disabled direct UP releases")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(down, 13, 1, true, 280f, 20f, true, true, true, 8), "hide-CANCEL DOWN")
+        t.disarm()
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(cancel, 13, 1, true, 280f, 20f, false, false, false, 8), "hidden direct CANCEL consumed")
+        requireHybridEquals(false, t.isOwning, "hidden direct CANCEL releases")
+
+        // Missing pointer index cancels tap without crashing.
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(down, 6, 1, true, 280f, 20f, true, true, true, 8), "missing-ptr DOWN")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(move, 6, 1, false, 280f, 20f, true, true, true, 8), "missing-ptr MOVE cancels")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(up, 6, 1, true, 280f, 20f, true, true, true, 8), "missing-ptr UP never clears")
+
+        // Reconfiguration can remove the clear icon, then restore it before
+        // the terminal event. The old stream remains owned, disarmed and consumed.
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(down, 8, 1, true, 280f, 20f, true, true, true, 8), "removed-icon DOWN")
+        t.disarm()
+        requireHybridEquals(true, t.isOwning, "hidden icon still owns stream")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(up, 8, 1, true, 280f, 20f, true, true, true, 8), "icon restored before UP cannot clear or leak")
+        requireHybridEquals(false, t.isOwning, "hidden-icon UP releases owner")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(down, 9, 1, true, 280f, 20f, true, true, true, 8), "old stream DOWN")
+        t.disarm()
+        requireHybridEquals(ClearTouchOutcome.PASS, t.step(down, 10, 1, true, 100f, 20f, true, false, true, 8), "fresh caret DOWN starts new stream")
+        requireHybridEquals(false, t.isOwning, "fresh caret DOWN is not owned")
+
+        // Scroll handoff CANCEL resets cleanly; subsequent UP passes without clearing.
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(down, 5, 1, true, 280f, 20f, true, true, true, 8), "cancel DOWN")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(cancel, 5, 1, true, 280f, 20f, true, true, true, 8), "CANCEL consumes and resets")
+        requireHybridEquals(false, t.isOwning, "CANCEL releases ownership")
+        requireHybridEquals(ClearTouchOutcome.PASS, t.step(up, 5, 1, true, 280f, 20f, true, true, true, 8), "UP after CANCEL is not owned")
+
+        // Multi-pointer: second finger disarms; wrong pointer ID cannot fire clear.
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(down, 10, 1, true, 280f, 20f, true, true, true, 8), "multi DOWN p10")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(pDown, 11, 2, true, 100f, 20f, true, false, true, 8), "second finger disarms")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(pUp, 11, 2, true, 100f, 20f, true, false, true, 8), "second finger UP consumed")
+        requireHybridEquals(ClearTouchOutcome.CONSUME, t.step(up, 10, 1, true, 280f, 20f, true, true, true, 8), "original UP after multi-pointer never clears")
+    }
+
+    // 7. Clear dispatch respects empty, change-only, and active IME batch composition.
+    requireHybridEquals(ClearDispatchMode.NONE, resolveClearDispatchMode(false, false, false), "empty clear is no-op")
+    requireHybridEquals(ClearDispatchMode.CHANGE_DRAFT, resolveClearDispatchMode(true, true, false), "change-only clear updates draft")
+    requireHybridEquals(ClearDispatchMode.DEFER_TO_COMPOSITION_END, resolveClearDispatchMode(true, false, true), "IME batch clear defers dispatch to composition end")
+    requireHybridEquals(ClearDispatchMode.LIVE_NOW, resolveClearDispatchMode(true, false, false), "idle live clear dispatches through TextWatcher")
+
+    // 8. Only the fully reserved compound slot is touchable; no implicit slop
+    // expansion into the native caret area, and symmetric RTL half-open edges.
+    requireHybridEquals(true, isInEndDrawableHit(300, 32, 280f, false, 48), "LTR clear icon hit")
+    requireHybridEquals(true, isInEndDrawableHit(300, 32, 252f, false, 48), "LTR reserved leading edge")
+    requireHybridEquals(false, isInEndDrawableHit(300, 32, 251f, false, 48), "LTR caret next to target is not stolen")
+    requireHybridEquals(false, isInEndDrawableHit(300, 32, 300f, false, 48), "LTR outside right edge")
+    requireHybridEquals(true, isInEndDrawableHit(300, 32, 20f, true, 48), "RTL end is left")
+    requireHybridEquals(false, isInEndDrawableHit(300, 32, 48f, true, 48), "RTL caret next to target is not stolen")
+    requireHybridEquals(false, isInEndDrawableHit(300, 32, 280f, true, 48), "RTL magnifier not clear")
+    requireHybridEquals(false, isInEndDrawableHit(0, 32, 0f, false, 48), "zero width view misses")
+    requireHybridEquals(false, isInEndDrawableHit(300, 0, 290f, false, 48), "zero width drawable misses")
+    requireHybridEquals(false, isInEndDrawableHit(300, 32, 290f, false, 0), "invalid geometry never claims touch")
+    requireHybridEquals(false, isInEndDrawableHit(300, 32, 290f, false, 301), "oversized span never claims touch")
+
+    // 9. Wire decode preserves SEARCH_BIT across FieldHints tag 1 and keeps IME-only distinct.
+    fun decodeHints(traits: Int): FieldHints {
+        val buf = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(1.toByte())
+        buf.putInt(traits)
+        buf.putInt(0xFF64748B.toInt())
+        buf.flip()
+        val tag = buf.get().toInt() and 0xFF
+        return buf.readFieldHints(tag)
+    }
+    val decodedSearch = decodeHints(searchTraits)
+    val decodedImeOnly = decodeHints(imeOnlyTraits)
+    requireHybridEquals(true, (decodedSearch.traits and SEARCH_BIT) != 0, "tag 1 preserves SEARCH_BIT")
+    requireHybridEquals(false, (decodedImeOnly.traits and SEARCH_BIT) != 0, "tag 1 keeps IME-only distinct")
+    requireHybridEquals(4, (decodedImeOnly.traits ushr 6) and 0x7, "tag 1 preserves IME_ACTION_SEARCH returnkey")
 }

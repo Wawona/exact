@@ -17,6 +17,7 @@ use exact_scene::Snapshot;
 /// - bit  `17`     (1 bit):  `secure` (`0..=1`)
 /// - bit  `18`     (1 bit):  `placeholder_coloured` (`0..=1`)
 /// - bit  `19`     (1 bit):  `content_sizing` (`0..=1`)
+/// - bit  `20`     (1 bit):  `search` (`0..=1`)
 pub const CAP_MASK: u32 = 0x7;
 pub const KEYBOARD_SHIFT: u32 = 3;
 pub const KEYBOARD_MASK: u32 = 0x7;
@@ -29,6 +30,7 @@ pub const SPELLING_OFF_BIT: u32 = 1 << 16;
 pub const SECURE_BIT: u32 = 1 << 17;
 pub const PLACEHOLDER_COLOURED_BIT: u32 = 1 << 18;
 pub const CONTENT_SIZING_BIT: u32 = 1 << 19;
+pub const SEARCH_BIT: u32 = 1 << 20;
 
 /// Unpacked editor traits carried over `delta_buf` (`MASK_META_STR`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,6 +44,7 @@ pub struct DecodedFieldHints {
     pub secure: bool,
     pub placeholder_coloured: bool,
     pub content_sizing: bool,
+    pub search: bool,
     pub placeholder_color: u32,
 }
 
@@ -58,6 +61,7 @@ pub const fn pack_traits(
     secure: bool,
     placeholder_coloured: bool,
     content_sizing: bool,
+    search: bool,
 ) -> u32 {
     (capitalization & CAP_MASK)
         | ((keyboard & KEYBOARD_MASK) << KEYBOARD_SHIFT)
@@ -68,6 +72,7 @@ pub const fn pack_traits(
         | (secure as u32 * SECURE_BIT)
         | (placeholder_coloured as u32 * PLACEHOLDER_COLOURED_BIT)
         | (content_sizing as u32 * CONTENT_SIZING_BIT)
+        | (search as u32 * SEARCH_BIT)
 }
 
 /// Unpack a `packed_traits` word and resolved ARGB placeholder colour.
@@ -83,6 +88,7 @@ pub const fn unpack_traits(packed: u32, placeholder_color: u32) -> DecodedFieldH
         secure: packed & SECURE_BIT != 0,
         placeholder_coloured: packed & PLACEHOLDER_COLOURED_BIT != 0,
         content_sizing: packed & CONTENT_SIZING_BIT != 0,
+        search: packed & SEARCH_BIT != 0,
         placeholder_color,
     }
 }
@@ -181,6 +187,7 @@ pub fn encode_field_hints(
                     h.secure != 0,
                     coloured,
                     cfg!(exact_field_sizing) && h.content_sizing != 0,
+                    h.search != 0,
                 );
                 let argb = if coloured {
                     rgba_to_argb(if dark { h.dark } else { h.light })
@@ -312,11 +319,21 @@ impl FieldReconcileState {
 
 #[cfg(test)]
 mod field_unit_tests {
+    #[test]
+    fn native_search_contract_fixture_admits_android_canvas() {
+        use exact_core_plan::{AdmissionHost, StyleColumn};
+        let plan = contract::compile(include_str!("../tests/android-search-field.contract"))
+            .expect("compile native search fixture");
+        let admitted = exact_core_link::dynamic(StyleColumn::Web)
+            .admit_on(AdmissionHost::AndroidCanvas, &plan, |_, _| {})
+            .expect("inspect AndroidCanvas admission");
+        assert!(admitted.missing.is_empty(), "fixture admission: {:?}", admitted.missing);
+    }
     use super::*;
 
     #[test]
     fn packed_traits_round_trip_and_preserve_transparent_colour() {
-        let packed = pack_traits(3, 7, 5, 38, true, true, true, true, true);
+        let packed = pack_traits(3, 7, 5, 38, true, true, true, true, true, true);
         let decoded = unpack_traits(packed, 0x0000_0000);
         assert_eq!(
             decoded,
@@ -330,13 +347,19 @@ mod field_unit_tests {
                 secure: true,
                 placeholder_coloured: true,
                 content_sizing: true,
+                search: true,
                 placeholder_color: 0,
             }
         );
-        let fixed = pack_traits(0, 0, 0, 0, false, false, false, false, false);
-        let growing = pack_traits(0, 0, 0, 0, false, false, false, false, true);
-        assert_eq!((fixed, growing), (0, 1 << 19));
+        let fixed = pack_traits(0, 0, 0, 0, false, false, false, false, false, false);
+        let growing = pack_traits(0, 0, 0, 0, false, false, false, false, true, false);
+        let search = pack_traits(0, 0, 0, 0, false, false, false, false, false, true);
+        let ime_only = pack_traits(0, 7, 4, 0, false, false, false, false, false, false);
+        assert_eq!((fixed, growing, search), (0, 1 << 19, 1 << 20));
         assert!(!unpack_traits(fixed, 0).content_sizing);
+        assert!(!unpack_traits(fixed, 0).search);
+        assert!(unpack_traits(search, 0).search);
+        assert!(!unpack_traits(ime_only, 0).search);
     }
 
     #[test]

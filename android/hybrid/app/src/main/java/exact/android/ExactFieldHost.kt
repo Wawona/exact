@@ -3,6 +3,7 @@ package exact.android
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -87,6 +88,10 @@ internal class ExactFieldHost(
 
     internal open class ExactEditText(context: Context) : EditText(context) {
         var onCompositionChanged: (() -> Unit)? = null
+        var hasSearchClear: Boolean = false
+        var onClearSearch: (() -> Boolean)? = null
+        internal var clearTouchWidthPx: Int = 0
+        internal val clearTouch = SearchClearTouch()
         // A later focus request replaces any earlier one for this editor.
         var pendingWindowFocus: Runnable? = null
         var axHidden: Boolean = false
@@ -128,6 +133,16 @@ internal class ExactFieldHost(
                 (event.x < clip.left || event.x >= clip.right || event.y < clip.top || event.y >= clip.bottom)
             ) return false
             return super.dispatchTouchEvent(event)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean = when (handleSearchClearTouch(event)) {
+            ClearTouchOutcome.PASS -> super.onTouchEvent(event)
+            ClearTouchOutcome.CONSUME -> true
+            ClearTouchOutcome.CLEAR -> {
+                // A clear control is not a click on the editor/caret.
+                if (onClearSearch?.invoke() == true) playSoundEffect(android.view.SoundEffectConstants.CLICK)
+                true
+            }
         }
 
         private var connection: FieldConnection? = null
@@ -264,6 +279,18 @@ internal class ExactFieldHost(
         var changeDraftDirty: Boolean = false
         var changeDraftOriginal: String = ""
         var deferredInputTypeHints: Int? = null
+        var searchEligible: Boolean = false
+        var searchClearEligible: Boolean = false
+        var searchMagnifier: Boolean = false
+        var searchClear: Boolean = false
+        var searchIconColor: Int = 0
+        var searchClearInsetPx: Int = 0
+        var searchClearRtl: Boolean = false
+        var searchMagnifierDrawable: Drawable? = null
+        var searchClearDrawable: Drawable? = null
+        var searchPreviousDrawables: Array<Drawable?>? = null
+        var searchPreviousDrawablePadding: Int = 0
+        var searchAxActionOwned: Boolean = false
 
         override fun invoke(generation: Int, accepted: Boolean, engineQueued: Boolean) {
             if (this.generation != generation) return
@@ -575,6 +602,7 @@ internal class ExactFieldHost(
                 ) {
                     super.onInitializeAccessibilityNodeInfo(host, info)
                     val current = bindings[id]
+                    if (current != null && current.view === host) current.searchAxActionOwned = false
                     if (isAxSuppressed(host)) {
                         info.isImportantForAccessibility = false
                         info.isVisibleToUser = false
@@ -606,6 +634,14 @@ internal class ExactFieldHost(
                         }
                     }
                     if (current?.isInvalid == true) info.isContentInvalid = true
+                    if (current?.searchClearEligible == true && current.view === host &&
+                        !current.isDisabled && !current.isReadonly &&
+                        info.isVisibleToUser && info.isEnabled &&
+                        info.actionList.none { it.id == EXACT_SEARCH_CLEAR_ACTION_ID }
+                    ) {
+                        info.addAction(AccessibilityNodeInfo.AccessibilityAction(EXACT_SEARCH_CLEAR_ACTION_ID, "Clear search"))
+                        current.searchAxActionOwned = true
+                    }
                     if (Build.VERSION.SDK_INT >= 36) {
                         val exp = current?.expandedState ?: AccessibilityNodeInfo.EXPANDED_STATE_UNDEFINED
                         if (exp != AccessibilityNodeInfo.EXPANDED_STATE_UNDEFINED) {
@@ -647,6 +683,18 @@ internal class ExactFieldHost(
                     if (bindings[id]?.isReadonly == true && isReadonlyBlockedAction(action)) {
                         return false
                     }
+                    if (action == EXACT_SEARCH_CLEAR_ACTION_ID) {
+                        val current = bindings[id]
+                        if (current == null || current.view !== host) return super.performAccessibilityAction(host, action, args)
+                        // Revalidate the current node: another delegate/provider may now
+                        // own the same ID, and an old advertisement is not authority.
+                        val nodeInfo = host.createAccessibilityNodeInfo()
+                        val owns = current.searchAxActionOwned &&
+                            nodeInfo.actionList.any { it.id == action && it.label?.toString() == "Clear search" }
+                        nodeInfo.recycle()
+                        if (!owns) return super.performAccessibilityAction(host, action, args)
+                        return current.view.onClearSearch?.invoke() == true
+                    }
                     return super.performAccessibilityAction(host, action, args)
                 }
             }
@@ -673,6 +721,13 @@ internal class ExactFieldHost(
 
     private fun installListeners(id: Int, binding: FieldBinding) {
         val edit = binding.view
+        edit.onClearSearch = { clearSearchField(id, binding) }
+        edit.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            if (bindings[id] === binding) {
+                if (r - l != oldR - oldL || b - t != oldB - oldT) edit.clearTouch.disarm()
+                updateSearchClear(binding)
+            }
+        }
         if (rootLayout is FieldScrollLayout && canvasView != null) rootLayout.watch(edit, id, scene, canvasView)
         edit.onCompositionChanged = {
             if (!isComposing(edit)) {
@@ -726,6 +781,7 @@ internal class ExactFieldHost(
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 if (binding.suppressWatch) return
+                updateSearchClear(binding)
                 val value = s ?: ""
                 if (binding.changeOnlyMode) {
                     binding.changeDraftDirty = !android.text.TextUtils.equals(value, binding.changeDraftOriginal)
@@ -969,6 +1025,7 @@ internal class ExactFieldHost(
             binding.hintColor = hColor
             edit.setHintTextColor(hColor)
         }
+        syncSearchChrome(binding, node, axHidden, hColor, density)
         val bg = resolveFieldBackground(node, darkMode)
         val hasAuthorBg = (node.bgColor ushr 24) != 0
         val rad = if (node.radiusTL > 0f) node.radiusTL * density else if (!node.isFieldBare) 12f * density else 0f
@@ -1011,6 +1068,44 @@ internal class ExactFieldHost(
                 edit.setPadding(hPad, vPad, hPad, vPad)
             }
         }
+    }
+
+    private fun clearSearchField(id: Int, binding: FieldBinding): Boolean {
+        if (!isSurfaceActive() || bindings[id] !== binding || binding.suppressWatch) return false
+        val target = scene.nodes[id] ?: return false
+        if (target.generation != binding.generation || target.inert || target.isDisabled ||
+            target.isReadonlyField || target.isCovered || target.opacity <= 0f ||
+            scene.isEffectivelyAxHidden(id) || binding.isDisabled || binding.isReadonly ||
+            binding.isAxHidden || !binding.view.isAttachedToWindow || !binding.view.isShown ||
+            binding.view.backPreview || binding.view.viewportClip?.isEmpty == true
+        ) {
+            return false
+        }
+        val traits = target.fieldHints?.traits ?: 0
+        val chrome = resolveSearchChrome(
+            traits, target.isFieldBare, target.isFieldMultiline, (traits and SECURE_BIT) != 0,
+            (binding.view.text?.length ?: 0) > 0, target.isDisabled, target.isReadonlyField, binding.isAxHidden,
+        )
+        if (!chrome.showClear || !binding.searchClearEligible) return false
+        val edit = binding.view
+        val mode = resolveClearDispatchMode((edit.text?.length ?: 0) > 0, binding.changeOnlyMode, edit.inImeBatchEdit)
+        if (mode == ClearDispatchMode.NONE) return false
+        val prevSuppress = binding.suppressWatch
+        if (mode == ClearDispatchMode.CHANGE_DRAFT || mode == ClearDispatchMode.DEFER_TO_COMPOSITION_END) {
+            binding.suppressWatch = true
+        }
+        try {
+            edit.clearComposingText()
+            // Preserve the current Editable during a native IME batch.
+            edit.text?.clear()
+        } finally {
+            binding.suppressWatch = prevSuppress
+        }
+        if (mode == ClearDispatchMode.CHANGE_DRAFT) {
+            binding.changeDraftDirty = !android.text.TextUtils.equals("", binding.changeDraftOriginal)
+        }
+        updateSearchClear(binding)
+        return true
     }
 
     private fun syncTextarea(binding: FieldBinding, node: SceneNode, density: Float) {
@@ -1255,6 +1350,7 @@ internal class ExactFieldHost(
         } finally {
             binding.suppressWatch = false
         }
+        updateSearchClear(binding)
     }
 
     fun focusedField(): SavedFieldFocus? {
@@ -1357,6 +1453,10 @@ internal class ExactFieldHost(
             }
             edit.pendingWindowFocus = null
             edit.onCompositionChanged = null
+            edit.hasSearchClear = false
+            edit.clearTouchWidthPx = 0
+            edit.clearTouch.reset()
+            edit.onClearSearch = null
             if (binding.isSecure) {
                 if (edit.isFocused && binding.changeOnlyMode && binding.changeDraftDirty &&
                     scene.nodes[id]?.generation == binding.generation
