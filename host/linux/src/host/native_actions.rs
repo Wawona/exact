@@ -172,6 +172,9 @@ where
     /// Actual semantic heading, independent of toolkit text style.
     pub fn native_heading(&self,node:u32)->bool{self.snapshot.role(node)==Some(Role::Heading)}
 
+    pub fn native_page_heading(&self,node:u32)->bool{self.native_projection_visible(node,false)
+        && self.engine.terminal_native_page_heading(&self.snapshot,&self.companion,node)}
+
     /// Whether this owner is a native role-drawn button, rather than a
     /// composite pressable. Only such an owner may delegate an atomic single
     /// icon with no child layout to its stock toolkit control.

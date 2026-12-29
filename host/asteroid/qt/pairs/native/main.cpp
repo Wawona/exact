@@ -491,6 +491,54 @@ static QQuickItem *findVisualItem(QQuickItem *root,const QString &name) {
     }
     return nullptr;
 }
+// Find the genuine text item owned by the stock PageHeader. The header's
+// public text alias is not itself text geometry, and we never substitute
+// a separately painted title or infer a title from a route.
+static QQuickItem *findStockHeaderText(QQuickItem *root,const QString &text){
+    if(!root||!root->isVisible())return nullptr;
+    if(root->property("text").toString()==text&&root->property("font").canConvert<QFont>()
+        && root->property("contentWidth").isValid())return root;
+    for(auto *child:root->childItems())if(auto *found=findStockHeaderText(child,text))return found;
+    return nullptr;
+}
+// Validate native passive paint before acknowledging the displayed Rust
+// scene. The admitted semantic title reserve stays exact; actual stock font
+// and shell must fit without borrowing active body space.
+static bool verifyStockPageHeader(QQuickItem *root,const QVariantMap &row,const QVariantMap &scrollPort,int viewWidth,int viewHeight){
+    auto *reserve=findVisualItem(root,QStringLiteral("native-text-")+row.value("node").toString());
+    const auto r=row.value("rect").toList();
+    if(!reserve||r.size()!=4)return false;
+    const auto bounds=reserve->mapRectToScene(QRectF(0,0,reserve->width(),reserve->height()));
+    if(bounds.isEmpty()||qAbs(bounds.x()-r[0].toDouble())>0.1||qAbs(bounds.y()-r[1].toDouble())>0.1
+        ||qAbs(bounds.width()-r[2].toDouble())>0.1||qAbs(bounds.height()-r[3].toDouble())>0.1)return false;
+    const auto text=row.value("label").toString();
+    auto *header=findVisualItem(reserve,QStringLiteral("native-stock-header-")+row.value("node").toString());
+    auto *title=findStockHeaderText(header,text);
+    const auto ax=header?QAccessible::queryAccessibleInterface(header):nullptr;
+    const auto port=scrollPort.value("rect").toList();
+    if(!title||!header||!reserve->property("nativeStockPageHeader").toBool()
+        ||!QString::fromLatin1(header->metaObject()->className()).contains("PageHeader")
+        ||!ax||ax->role()!=QAccessible::Heading||ax->text(QAccessible::Name)!=text
+        ||port.size()!=4||!QRectF(0,0,viewWidth,viewHeight).contains(bounds)){
+        qCritical()<<"stock native PageHeader semantic/AX admission failed"<<text;return false;
+    }
+    const QFont font=title->property("font").value<QFont>();
+    const QFontMetricsF metrics(font);
+    const auto actual=title->mapRectToScene(QRectF(0,0,title->width(),title->height()));
+    const auto shell=header->mapRectToScene(QRectF(0,0,header->width(),header->height()));
+    const double glyphW=qMax(metrics.horizontalAdvance(text),title->property("contentWidth").toDouble());
+    const double glyphH=qMax(metrics.height(),title->property("contentHeight").toDouble());
+    const QRectF glyph(actual.center().x()-glyphW/2,actual.center().y()-glyphH/2,glyphW,glyphH);
+    if(font.pixelSize()<=0||title->property("truncated").toBool()
+        ||!bounds.adjusted(-0.5,-0.5,0.5,0.5).contains(glyph)
+        ||qAbs(actual.center().x()-viewWidth/2.)>1.0
+        ||shell.bottom()>port[1].toDouble()+0.5){
+        qCritical()<<"actual stock PageHeader glyph or shell outside admitted reserve"<<text<<glyph<<bounds<<shell;return false;
+    }
+    qInfo()<<"native stock PageHeader fits"<<text<<bounds<<"glyph"<<glyph<<"shell"<<shell
+        <<"font"<<font.styleName()<<font.pixelSize()<<"body top"<<port[1].toDouble();
+    return true;
+}
 // Inspect the independently fetched upstream calculator's actual key objects;
 // no upstream code or state is embedded in this runner.
 static QQuickItem *findOriginalKey(QQuickItem *root,const QString &operation) {
@@ -655,11 +703,11 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
             const auto distance=[](QColor a,QColor b){
                 return qAbs(a.red()-b.red())+qAbs(a.green()-b.green())+qAbs(a.blue()-b.blue());
             };
-            const auto probe=[&](QQuickItem *label,const QVariantMap &row){
+            const auto probe=[&](QQuickItem *label,const QVariantMap &row,const QRect &reserve=QRect()){
                 if(!label||!label->isVisible())return;
                 const auto foreground=label->property("color").value<QColor>();
                 if(!foreground.isValid())return;
-                const auto area=label->mapRectToScene(QRectF(0,0,label->width(),label->height())).toAlignedRect();
+                const auto area=reserve.isEmpty()?label->mapRectToScene(QRectF(0,0,label->width(),label->height())).toAlignedRect():reserve;
                 QRect visible=image.rect();
                 if(row.value("scrolling").toBool()){
                     const auto port=bridge.scrollPort().value("rect").toList();
@@ -697,7 +745,12 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
             for(const auto &candidate:bridge.rows()){
                 const auto row=candidate.toMap();
                 if(row.value("kind").toString()=="text"){
-                    probe(findVisualItem(view.rootObject(),QStringLiteral("native-text-")+row.value("node").toString()),row);
+                    auto *reserve=findVisualItem(view.rootObject(),QStringLiteral("native-text-")+row.value("node").toString());
+                    if(row.value("native_page_header").toBool()&&reserve){
+                        auto *header=findVisualItem(reserve,QStringLiteral("native-stock-header-")+row.value("node").toString());
+                        auto *title=findStockHeaderText(header,row.value("label").toString());
+                        probe(title,row,reserve->mapRectToScene(QRectF(0,0,reserve->width(),reserve->height())).toAlignedRect());
+                    }else probe(reserve,row);
                 }else{
                     for(const auto &entry:row.value("runs").toList()){
                         const auto run=entry.toMap();
@@ -756,6 +809,9 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                     int ready=verifyVector(QStringLiteral("native-icon-")+glyph.value("node").toString());
                     if(ready<0){qCritical()<<"native canonical row icon decode refused";app.exit(26);return;}
                     if(!ready)return;
+                }
+                if(row.value("native_page_header").toBool()&&!verifyStockPageHeader(view.rootObject(),row,bridge.scrollPort(),view.width(),view.height())){
+                    qCritical()<<"native chrome paint admission failed before acknowledgement";app.exit(26);return;
                 }
                 if(row.value("kind").toString()!="native-view")continue;
                 auto *mount=findVisualItem(view.rootObject(),QStringLiteral("native-view-")+row.value("node").toString());
@@ -936,6 +992,10 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                         ||qAbs(bounds.width()-r[2].toDouble())>0.1||qAbs(bounds.height()-r[3].toDouble())>0.1){
                         qCritical()<<"native passive readout geometry mismatch"<<row.value("label").toString()<<bounds<<r;app.exit(26);return;
                     }
+                    if(row.value("native_page_header").toBool()){
+                        if(!verifyStockPageHeader(view.rootObject(),row,bridge.scrollPort(),view.width(),view.height())){app.exit(26);return;}
+                        continue;
+                    }
                     if(visible.contains(bounds)){
                         const auto font=label->property("font").value<QFont>();
                         const auto measured=row.value("font_size").toDouble();
@@ -1098,6 +1158,31 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
             }
             qInfo()<<"native safe projected key rects"<<actions<<"accessible button names"<<accessible;
             if(accessible!=actions){qCritical()<<"native accessible buttons missing or misnamed";app.exit(20);return;}
+            if(qgetenv("EXACT_WATCH_NATIVE_CHROME_TRIAL")=="1"){
+                const auto port=bridge.scrollPort();const auto pr=port.value("rect").toList();
+                auto *portItem=findVisualItem(view.rootObject(),QStringLiteral("native-scroll-port"));
+                if(!portItem||pr.size()!=4){qCritical()<<"native chrome did not admit a real body port";app.exit(26);return;}
+                const auto body=portItem->mapRectToScene(QRectF(0,0,portItem->width(),portItem->height()));
+                if(qAbs(body.x()-pr[0].toDouble())>0.1||qAbs(body.y()-pr[1].toDouble())>0.1
+                    ||qAbs(body.width()-pr[2].toDouble())>0.1||qAbs(body.height()-pr[3].toDouble())>0.1){
+                    qCritical()<<"native chrome actual body differs from Rust geometry"<<body<<pr;app.exit(26);return;
+                }
+                unsigned fullRows=0;double fullRowsArea=0,minimumRowWidth=0;
+                for(const auto &entry:bridge.rows()){
+                    const auto row=entry.toMap();
+                    if(!row.value("scrolling").toBool()||row.value("control_kind").toString()!="list-row")continue;
+                    auto *item=findVisualItem(view.rootObject(),QStringLiteral("native-action-")+row.value("node").toString());
+                    if(!item)continue;
+                    const auto rect=item->mapRectToScene(QRectF(0,0,item->width(),item->height()));
+                    if(!body.adjusted(-0.1,-0.1,0.1,0.1).contains(rect))continue;
+                    ++fullRows;fullRowsArea+=rect.width()*rect.height();
+                    minimumRowWidth=minimumRowWidth==0?rect.width():qMin(minimumRowWidth,rect.width());
+                }
+                const QJsonObject receipt{{"x",body.x()},{"y",body.y()},{"width",body.width()},{"height",body.height()},
+                    {"full_rows",int(fullRows)},{"full_rows_area",fullRowsArea},{"min_full_row_width",minimumRowWidth},
+                    {"offset",port.value("offset").toDouble()}};
+                qInfo().noquote()<<"native chrome body receipt"<<QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Compact));
+            }
         }
         if(reservationLab && !reservationVerified){
             const auto actual=view.rootObject()->property("nativeGestureBoundary").toInt();

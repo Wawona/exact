@@ -52,7 +52,7 @@ Item {
             y: rowData.rect[1]
             width: rowData.rect[2]
             height: rowData.rect[3]
-            sourceComponent: rowData.kind === "text" ? readout : (rowData.kind === "icon" ? (rowData.svg ? passiveVector : passiveIcon) : (rowData.kind === "native-view" ? provider :
+            sourceComponent: rowData.kind === "text" ? (rowData.native_page_header ? pageTitle : readout) : (rowData.kind === "icon" ? (rowData.svg ? passiveVector : passiveIcon) : (rowData.kind === "native-view" ? provider :
                 (rowData.icons && rowData.icons.length === 1 && rowData.icons[0].slot === "atomic" ? atomicKey :
                 (rowData.control_kind === "list-row" ? listKey : key))))
             Component {
@@ -94,6 +94,33 @@ Item {
                         target: fixture.item
                         function onViewRequested(token,node,generation,event,args) {
                             root.viewRequested(token,node,generation,event,args)
+                        }
+                    }
+                }
+            }
+            Component {
+                id: pageTitle
+                // The shared scene box is a title reserve. The real stock
+                // PageHeader is passive paint around it, not another layout
+                // or navigation root. Its physical shell spans the screen;
+                // the native probe requires the actual glyph to fit the
+                // Rust reserve before admitting the displayed scene.
+                Item {
+                    id: titleReserve
+                    objectName: "native-text-" + cell.rowData.node
+                    readonly property bool nativeStockPageHeader: true
+                    Accessible.ignored: true
+                    Item {
+                        x: -cell.rowData.rect[0]
+                        width: root.width
+                        y: (titleReserve.height - stockHeader.height) / 2
+                        height: stockHeader.height
+                        PageHeader {
+                            id: stockHeader
+                            objectName: "native-stock-header-" + cell.rowData.node
+                            text: cell.rowData.label
+                            Accessible.role: Accessible.Heading
+                            Accessible.name: text
                         }
                     }
                 }

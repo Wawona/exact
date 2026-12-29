@@ -22,6 +22,7 @@ impl<C: Calls> Calls for WatchBandCalls<C> {
         match name {
             "watchControlBands" => answer.give(project(&region, args)),
             "watchPreferredControlBands" => answer.give(project_preferred(&region, args)),
+            "watchNativeChromeBands" => answer.give(project_chrome(&region, args)),
             _ => { drop(region); self.downstream.call(name, args, answer); }
         }
     }
@@ -57,4 +58,30 @@ fn record(region: &WatchRegion, bands: Vec<ControlBand>) -> Value {
     Value::record(vec![Value::Bool(curved), Value::Bool(round), Value::list(bands.into_iter().map(|b| Value::record(vec![
         number(b.top), number(b.bottom), number(b.span.left), number(b.span.right),
     ])).collect())])
+}
+
+
+// The caller supplies measured title reserve and control/body minima. No
+// native action names, routes, text, or state belong to this geometry source.
+fn project_chrome(region:&WatchRegion,args:&[Value])->Result<Value,String>{
+    let [Value::Record(fields)]=args else{return Err("watchNativeChromeBands expects one typed request".into())};
+    let [tw,th,leading,trailing,bw,bh,hgap,vgap,padding,body_w,body_h]=fields.as_slice()
+        else{return Err("invalid native chrome request fields".into())};
+    let measured=|v:&Value|integer(v).ok_or("invalid native chrome dimension");
+    let(tw,th)=(measured(tw)?,measured(th)?);
+    let title=match(tw,th){(0,0)=>None,(0,_)|(_,0)=>return Err("incomplete native title reserve".into()),_=>Some([tw,th])};
+    let r=crate::NativeChromeRequest{
+        title,leading:measured(leading)?,trailing:measured(trailing)?,
+        target:[measured(bw)?,measured(bh)?],horizontal_gap:measured(hgap)?,
+        vertical_gap:measured(vgap)?,in_band_padding:measured(padding)?,
+        minimum_body_width:measured(body_w)?,minimum_body_height:measured(body_h)?,
+    };
+    let bands=region.fit_native_chrome_bands(r).ok_or("no safe native chrome bands")?;
+    let rect=|b:crate::NativeChromeRect|Value::record(vec![number(b.x),number(b.y),number(b.w),number(b.h)]);
+    Ok(Value::record(vec![
+        Value::list(bands.title.into_iter().map(rect).collect()),
+        Value::list(bands.leading.into_iter().map(rect).collect()),
+        Value::list(bands.trailing.into_iter().map(rect).collect()),
+        number(bands.body_top),
+    ]))
 }

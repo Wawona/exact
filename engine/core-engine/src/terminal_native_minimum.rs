@@ -24,6 +24,20 @@ pub struct ContourBinding {
 
 impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
     CoreEngine<DATA,EDITS,ROUTES,SELECT> where Self:DataPath {
+    /// A native PageHeader is an opt-in authored adaptive heading, not any
+    /// arbitrary label in the application. A single direct heading has one
+    /// occurrence; layout and accessible text remain from the Rust scene.
+    pub fn terminal_native_page_heading(&self,scene:&Snapshot,companion:&TerminalCompanion,node:u32)->bool{
+        if scene.role(node)!=Some(exact_scene::Role::Heading)||companion.mounted(scene,node).is_none(){return false;}
+        let Some(parent)=scene.parent(node) else{return false};
+        let Some(owner)=scene.item(parent) else{return false};
+        if owner.children.iter().filter(|&&id|scene.role(id)==Some(exact_scene::Role::Heading)).count()!=1{return false;}
+        let Some((session,slot))=self.mounted_node(parent) else{return false};
+        let Some((_,site))=self.view.sites.site(session.core(),slot) else{return false};
+        let decl=self.plan.node(exact_plan::NodesId(site.declaration));
+        node_bindings(&self.plan,&decl).filter(|b|b.is_prop(PropId::ContourChrome)).last().and_then(|b|b.direct_text(&self.plan))==Some("adaptive-header")
+    }
+
     pub fn terminal_native_symbol_button(&self,scene:&Snapshot,companion:&TerminalCompanion,node:u32)->Option<Binding>{
         let control=scene.item(node)?;
         if control.node.flags & flag::PRESSABLE==0||scene.name(node).is_none_or(|name|name.is_empty())

@@ -412,6 +412,54 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
 mod tests{
     use super::*;
     use crate::{NativeActionRequest,WatchRegion,WatchViewport};
+    const CHROME_FIXTURE:&str=include_str!("../qt/pairs/contracts/native-chrome.contract");
+
+    #[test]
+    fn native_chrome_resource_is_actual_contract_scene_and_refuses_invalid_geometry(){
+        for(size,shape)in [("192x192","round"),("240x240","round"),("240x216","flat-tire:24"),("192x192","square")]{
+            let region=WatchRegion::unobstructed(WatchViewport::parse(size,shape).unwrap());
+            let mut s=WatchSession::boot_native_banded(contract::compile(CHROME_FIXTURE).unwrap(),"/",(),(),region.clone(),(40,32)).unwrap();
+            let scene=s.stage_native_scroll_scene().unwrap();
+            let title=scene.rows.iter().find(|r|matches!(&r.item,NativeListItem::Text{label,..}if label=="Devices")).unwrap();
+            let NativeListItem::Text{node,..}=&title.item else{unreachable!()};
+            assert!(s.host().native_page_heading(*node));
+            assert_eq!(title.rect.x+title.rect.w/2,region.viewport().size().0 as i32/2);
+            assert!(!title.scrolling);
+            let fixed=scene.rows.iter().filter(|r|!r.scrolling&&matches!(&r.item,NativeListItem::Action(_))).collect::<Vec<_>>();
+            assert_eq!(fixed.len(),2);
+            assert!(fixed.iter().all(|r|r.rect.w>=40&&r.rect.h>=40));
+            assert!(scene.target.port.h>=80,"chrome must leave two complete rows of usable body");
+            let inset=region.rectangular_content_insets(40,32).unwrap();
+            let baseline=(region.viewport().size().1-inset.top-inset.bottom).saturating_sub(40)/40;
+            let visible=scene.rows.iter().filter(|r|r.scrolling&&matches!(&r.item,NativeListItem::Action(_))
+                &&r.rect.y>=0&&r.rect.y+r.rect.h<=scene.target.port.h).count();
+            assert!(visible>=2 && visible>=baseline as usize,"native title must not reduce full visible row count");
+            assert!(s.acknowledge_native_list(scene.model.scene).is_ok());
+
+            let overlap=CHROME_FIXTURE.replace(r#"left=`${rightRect.x}px`"#,r#"left=`${leftRect.x}px`"#);
+            assert_ne!(overlap,CHROME_FIXTURE);
+            if let Ok(mut s)=WatchSession::boot_native_banded(contract::compile(&overlap).unwrap(),"/",(),(),region.clone(),(40,32)){assert!(s.stage_native_scroll_scene().is_err());}
+
+            let tight=CHROME_FIXTURE.replace("bodyHeight=80","bodyHeight=500");
+            if let Ok(mut s)=WatchSession::boot_native_banded(contract::compile(&tight).unwrap(),"/",(),(),region.clone(),(40,32)){assert!(s.stage_native_scroll_scene().is_err());}
+
+            // The actual authored title is the only semantic native title.
+            // An absent heading is never invented by the host.
+            let absent=CHROME_FIXTURE.lines().filter(|l|!l.contains("id=\"native-header-title\"")).collect::<Vec<_>>().join("\n");
+            let mut s=WatchSession::boot_native_banded(contract::compile(&absent).unwrap(),"/",(),(),region.clone(),(40,32)).unwrap();
+            let scene=s.stage_native_scroll_scene().unwrap();
+            assert!(!scene.rows.iter().any(|r|matches!(&r.item,NativeListItem::Text{node,..}if s.host().native_page_heading(*node))));
+
+            // Duplicate sibling headings invalidate stock header eligibility,
+            // even if one happens to have the same visible text.
+            let ambiguous=CHROME_FIXTURE.replace("          button press=add", "          text \"Other\" role=\"heading\" aria-level=1 width=20 height=20\n          button press=add");
+            let s=WatchSession::boot_native_banded(contract::compile(&ambiguous).unwrap(),"/",(),(),region,(40,32)).unwrap();
+            let model=s.host().project_native_list();
+            assert_eq!(model.items.iter().filter(|r|matches!(r,NativeListItem::Text{label,..}if label=="Devices"||label=="Other")).count(),2);
+            assert!(!model.items.iter().any(|r|matches!(r,NativeListItem::Text{node,..}if s.host().native_page_heading(*node))));
+        }
+    }
+
     const FIXTURE:&str=r#"component App:
   state selected = "none"
   action choose(n: number):

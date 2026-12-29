@@ -245,6 +245,8 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
             let para=meta.and_then(|m|m.paragraph.as_ref());
             let passive=row["kind"]=="text";
             row["heading"]=json!(passive&&s.host().native_heading(node));
+            row["native_page_header"]=json!(std::env::var("EXACT_WATCH_NATIVE_CHROME_TRIAL").as_deref()==Ok("1")
+                &&passive&&!scrolling&&s.host().native_page_heading(node));
             // Native heading and named font ramps may omit the Font row;
             // the resolved paragraph is the actual measurement receipt, never
             // replace a measured text size with toolkit-relative Dims.

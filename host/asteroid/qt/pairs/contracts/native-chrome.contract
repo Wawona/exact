@@ -1,0 +1,41 @@
+// Independent Exact framework fixture, not a product route or separate QML
+// state. A stock native toolkit receives only the Rust scene projection.
+// Fixed title reserve is a fixture offer; actual glyph containment must be
+// tested by the native renderer, not assumed from this declaration.
+type Viewport = { width: number, height: number, safeAreaLeft: number, safeAreaRight: number, safeAreaTop: number, safeAreaBottom: number }
+type Area = { x: number, y: number, w: number, h: number }
+type NativeChromeRequest = { titleWidth: number, titleHeight: number, leading: number, trailing: number, controlWidth: number, controlHeight: number, horizontalGap: number, verticalGap: number, padding: number, bodyWidth: number, bodyHeight: number }
+type NativeChromeBands = { title: Area[], leading: Area[], trailing: Area[], bodyTop: number }
+fn areaAt(rows: Area[]) -> Area = match rows.at(0) { case some(a) => a, case none => Area(x=0,y=0,w=0,h=0) }
+component App:
+  resource viewport = exactViewport() as shape Viewport
+  derive bodyWidth = viewport.width - viewport.safeAreaLeft - viewport.safeAreaRight
+  derive request = NativeChromeRequest(titleWidth=80,titleHeight=24,leading=1,trailing=1,controlWidth=40,controlHeight=40,horizontalGap=4,verticalGap=2,padding=0,bodyWidth=bodyWidth,bodyHeight=80)
+  resource chrome = watchNativeChromeBands(request) as shape NativeChromeBands else empty()
+  state selected = "None"
+  state marker = 0
+  action add:
+    marker = marker + 1
+  action options:
+    selected = "Options"
+  action choose(i: number):
+    selected = `Entry ${i}`
+  derive titleRect = areaAt(chrome.title)
+  derive leftRect = areaAt(chrome.leading)
+  derive rightRect = areaAt(chrome.trailing)
+  derive bodyTop = max(chrome.bodyTop,viewport.safeAreaTop)
+  view:
+    column width="100%" height="100%" position="relative":
+      if chrome.title.length == 1 && chrome.leading.length == 1 && chrome.trailing.length == 1:
+        header width="100%" height=`${bodyTop}px` position="relative" contourChrome="adaptive-header":
+          text "Devices" role="heading" aria-level=1 id="native-header-title" position="absolute" top=`${titleRect.y}px` left=`${titleRect.x}px` width=`${titleRect.w}px` height=`${titleRect.h}px` font-size=16 text-align="center"
+          button press=add aria-label="Add entry" testId="add" position="absolute" top=`${leftRect.y}px` left=`${leftRect.x}px` width=`${leftRect.w}px` height=`${leftRect.h}px`:
+            image "symbol:add" width=15 height=15
+          button press=options aria-label="Options" testId="options" position="absolute" top=`${rightRect.y}px` left=`${rightRect.x}px` width=`${rightRect.w}px` height=`${rightRect.h}px`:
+            image "symbol:more" width=15 height=15
+        scroll width=`${bodyWidth}px` height=`${viewport.height - viewport.safeAreaBottom - bodyTop}px` margin-left=`${viewport.safeAreaLeft}px`:
+          list listStyle="adaptive-elliptical" width="100%":
+            for i in [1,2,3,4,5,6,7,8,9,10] key=i:
+              button press=choose(i) aria-label=`Entry ${i}` width="100%" height=40:
+                text `Entry ${i}`
+          text `${selected} ${marker}` height=30 width="100%"

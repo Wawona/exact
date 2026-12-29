@@ -10,6 +10,7 @@
 
 mod geometry;
 mod region;
+mod chrome;
 mod band_calls;
 mod swipe;
 mod scroll;
@@ -26,6 +27,7 @@ pub use band_calls::WatchBandCalls;
 pub mod qt;
 pub use geometry::{SafeSpan, WatchShape, WatchViewport};
 pub use region::{BandPreference, ControlBand, WatchInsets, WatchOcclusion, WatchRegion};
+pub use chrome::{NativeChromeBands,NativeChromeRect,NativeChromeRequest};
 
 /// Reusable native host text-measurement input and result vocabulary.
 pub use exact_linux::{NativeAxisOffer,NativeTextMeasurement,NativeResolvedTextStyle,NativeTextPlatform,NativeTextMetrics};
@@ -284,7 +286,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             ],
         )?;
         self.region = region;
-        if self.band_region.is_some() { self.host.refresh_native_sources(&["watchControlBands", "watchPreferredControlBands"])?; }
+        if self.band_region.is_some() { self.host.refresh_native_sources(&["watchControlBands", "watchPreferredControlBands", "watchNativeChromeBands"])?; }
         self.frame_safe()?;
         Ok(())
     }
