@@ -3,6 +3,9 @@
 #include <QGuiApplication>
 #include <QQuickView>
 #include <QQuickItem>
+#include <QQuickPaintedItem>
+#include <QPainter>
+#include <QList>
 #include <QScreen>
 #include <QTest>
 #include <QQmlContext>
@@ -167,7 +170,7 @@ public:
     }
     // Qt blocks the GUI during synchronization. Only the identity actually
     // synchronized and subsequently swapped may acknowledge native paint.
-    void synchronizedFrame(QQuickItem *port,bool glyphReady){
+    void synchronizedFrame(QQuickItem *port,bool glyphReady,const QString &glyphDetail,int stockGlyphs){
         if(!strictEpoch())return;
         QMutexLocker lock(&renderEpochLock);
         synchronizedToken=currentToken;synchronizedSerial=sceneSerial;
@@ -176,12 +179,24 @@ public:
         synchronizedContentHeight=port?port->property("contentHeight").toDouble():-1.;
         synchronizedGlyphReady=glyphReady;
         synchronizedViewport=port?port->mapRectToScene(QRectF(0,0,port->width(),port->height())):QRectF{};
+        const QString diagnostic=synchronizedToken+QStringLiteral("|")+glyphDetail+QStringLiteral("|")+QString::number(stockGlyphs);
+        if(!synchronizedToken.isEmpty()&&diagnostic!=strictLastSyncDiagnostic){
+            strictLastSyncDiagnostic=diagnostic;
+            qInfo()<<"strict synchronized actual frame candidate"<<synchronizedToken
+                   <<"viewport"<<synchronizedViewport<<"offset"<<synchronizedOffset
+                   <<"content_height"<<synchronizedContentHeight<<"moving"<<synchronizedMoving
+                   <<"stock_painted_glyphs"<<stockGlyphs<<"ready"<<glyphReady<<glyphDetail;
+        }
     }
     void swappedFrame(){
         QMutexLocker lock(&renderEpochLock);
         // Each synchronization tuple belongs to exactly one swap.
         // A swap without one cannot recycle the previous rendered receipt.
-        if(synchronizedToken.isEmpty()){renderedToken.clear();return;}
+        if(synchronizedToken.isEmpty()){
+            renderedToken.clear();
+            if(!strictReportedMissingSwapTuple){strictReportedMissingSwapTuple=true;qInfo()<<"strict swap without synchronized presentation tuple";}
+            return;
+        }
         renderedToken=synchronizedToken;renderedSerial=synchronizedSerial;
         renderedOffset=synchronizedOffset;renderedMoving=synchronizedMoving;
         renderedContentHeight=synchronizedContentHeight;renderedGlyphReady=synchronizedGlyphReady;
@@ -466,15 +481,28 @@ public:
         send({{"type","view"},{"token",token},{"node",node},{"generation",generation},
               {"event",event},{"args",QJsonArray::fromVariantList(args)}});
     }
+    void reportStrictAckHold(const QString &why) {
+        const QString key=currentToken+QStringLiteral("|")+why;
+        if(key==strictLastAckHold)return;
+        strictLastAckHold=key;
+        qInfo()<<"strict native ACK held"<<currentToken<<why;
+    }
     void acknowledge(const QJsonArray &mounts={}) {
         if (!ready() || sceneSerial == sentSerial) return;
         if(strictEpoch()){
-            if(!effectiveExposure()){syncStrictExposure();return;}
+            if(!effectiveExposure()){
+                reportStrictAckHold("native window not effectively exposed");syncStrictExposure();return;
+            }
             QMutexLocker lock(&renderEpochLock);
             const QString consumedToken=renderedToken;
             renderedToken.clear();
-            if(!strictWindowVisible||(strictContextState!="ready"&&strictContextState!="awaiting")||currentToken==strictTombstone||
-               consumedToken!=currentToken||renderedSerial!=sceneSerial||!renderedGlyphReady)return;
+            QString hold;
+            if(!strictWindowVisible)hold="native exposure state not admitted";
+            else if(strictContextState!="ready"&&strictContextState!="awaiting")hold="strict context is not awaiting/ready: "+strictContextState;
+            else if(currentToken==strictTombstone)hold="superseded presentation token";
+            else if(consumedToken!=currentToken||renderedSerial!=sceneSerial)hold="missing/mismatched actual synchronized swap tuple";
+            else if(!renderedGlyphReady)hold="synchronized native glyph readiness not met";
+            if(!hold.isEmpty()){reportStrictAckHold(hold);return;}
             const auto r=currentScroll.value("rect").toList();
             if(r.size()!=4||!qIsFinite(renderedOffset)||renderedOffset<0||
                qAbs(renderedViewport.x()-r[0].toDouble())>0.1||qAbs(renderedViewport.y()-r[1].toDouble())>0.1||
@@ -861,7 +889,8 @@ private:
     bool strictAwaitScene=false,strictIntermediateScene=false;
     QString currentToken, currentTitle, metricEpoch;
     QMutex renderEpochLock;
-    QString synchronizedToken,renderedToken;
+    QString synchronizedToken,renderedToken,strictLastSyncDiagnostic,strictLastAckHold;
+    bool strictReportedMissingSwapTuple=false;
     quint64 synchronizedSerial=0,renderedSerial=0;
     double synchronizedOffset=-1.,renderedOffset=-1.;
     bool synchronizedMoving=false,renderedMoving=false;
@@ -910,42 +939,116 @@ static QQuickItem *findVisualItem(QQuickItem *root,const QString &name) {
 // Find the genuine text item owned by the stock PageHeader. The header's
 // public text alias is not itself text geometry, and we never substitute
 // a separately painted title or infer a title from a route.
-// Inspect actual native image readiness during the synchronized GUI frame.
-// No later event can retroactively qualify a swapped frame. For stock icon
-// controls require at least one actual Image source/status descendant.
-static bool actualStockImageReady(QQuickItem *item,bool &found){
-    if(!item||!item->isVisible())return true;
-    const QVariant source=item->property("source");
-    const QVariant status=item->property("status");
-    if(source.isValid()&&status.isValid()&&!source.toString().isEmpty()){
-        found=true;
-        const int index=item->metaObject()->indexOfProperty("status");
-        if(index<0)return false;
-        const auto property=item->metaObject()->property(index);
-        const char *state=property.isEnumType()?property.enumerator().valueToKey(status.toInt()):nullptr;
-        if(!state||QByteArray(state)!="Ready")return false;
+// Strict reference fixture: distinguish genuine qml-asteroid Icon
+// (a native QQuickPaintedItem) from a Qt Image canonical vector. The stock
+// Icon class has only name/color properties, not Image.source/status.
+// A bounded readout of its own native paint callback proves its cached
+// raster is nonempty. It is NOT a substitute view, screenshot, or frame ACK.
+static bool exactMetaClass(QObject *item,const char *name){
+    for(auto *m=item?item->metaObject():nullptr;m;m=m->superClass())
+        if(QByteArray(m->className())==name)return true;
+    return false;
+}
+static void collectStockIcons(QQuickItem *item,const QString &asset,QList<QQuickPaintedItem*> &found){
+    if(!item||!item->isVisible())return;
+    if(exactMetaClass(item,"Icon")&&item->property("name").toString()==asset){
+        if(auto *painted=qobject_cast<QQuickPaintedItem*>(item))found.append(painted);
     }
-    for(auto *child:item->childItems())if(!actualStockImageReady(child,found))return false;
+    for(auto *child:item->childItems())collectStockIcons(child,asset,found);
+}
+static bool stockIconRasterReady(QQuickItem *owner,const QString &asset,QString &why){
+    QList<QQuickPaintedItem*> matches;
+    collectStockIcons(owner,asset,matches);
+    if(matches.size()!=1){why=QStringLiteral("expected exactly one actual stock Icon: ")+asset;return false;}
+    auto *native=matches.front();
+    const double w=native->width(),h=native->height();
+    if(!qIsFinite(w)||!qIsFinite(h)||w<=0||h<=0||w>256||h>256){
+        why=QStringLiteral("stock Icon invalid bounded raster geometry: ")+asset;return false;
+    }
+    QImage raster(QSize(qCeil(w),qCeil(h)),QImage::Format_ARGB32_Premultiplied);
+    if(raster.isNull()){why=QStringLiteral("stock Icon raster allocation refused: ")+asset;return false;}
+    raster.fill(Qt::transparent);
+    {
+        QPainter painter(&raster);
+        if(!painter.isActive()){why=QStringLiteral("stock Icon painter unavailable: ")+asset;return false;}
+        // This is the pinned toolkit's public virtual paint(), reading
+        // the same actual cached pixmap as its scene graph paint.
+        native->paint(&painter);
+    }
+    for(int y=0;y<raster.height();++y){
+        const auto *pixels=reinterpret_cast<const QRgb*>(raster.constScanLine(y));
+        for(int x=0;x<raster.width();++x)if(qAlpha(pixels[x])!=0)return true;
+    }
+    why=QStringLiteral("stock Icon actual cached paint empty: ")+asset;
+    return false;
+}
+static bool canonicalImageReady(QQuickItem *item,const QString &asset,QString &why){
+    if(!item||!exactMetaClass(item,"QQuickImage")||
+       item->property("canonicalAssetName").toString()!=asset||
+       item->property("source").toString().isEmpty()||
+       !item->property("nativeGlyphReady").toBool()){
+        why=QStringLiteral("canonical Qt Image source/ready identity refusal: ")+asset;return false;
+    }
+    const int index=item->metaObject()->indexOfProperty("status");
+    if(index<0){why=QStringLiteral("canonical Qt Image has no actual status: ")+asset;return false;}
+    const auto property=item->metaObject()->property(index);
+    const char *state=property.isEnumType()?property.enumerator().valueToKey(item->property("status").toInt()):nullptr;
+    if(!state||QByteArray(state)!="Ready"){
+        why=QStringLiteral("canonical Qt Image status not Ready: ")+asset;return false;
+    }
     return true;
 }
-static bool strictSynchronizedGlyphsReady(QQuickItem *root,const QVariantList &rows){
+static bool strictSynchronizedGlyphsReady(QQuickItem *root,const QVariantList &rows,QString &why,int &stockGlyphs){
+    int admittedGlyphs=0;
+    auto ready=[&](QQuickItem *item,const QVariantMap &icon){
+        if(++admittedGlyphs>256){why=QStringLiteral("native glyph diagnostic bound exceeded");return false;}
+        const QString asset=icon.value("asset").toString();
+        if(asset.isEmpty()){why=QStringLiteral("native glyph asset missing");return false;}
+        if(!icon.value("svg").toString().isEmpty())return canonicalImageReady(item,asset,why);
+        if(!stockIconRasterReady(item,asset,why))return false;
+        ++stockGlyphs;return true;
+    };
     for(const auto &entry:rows){
         const auto row=entry.toMap();
-        const auto glyphs=row.value("icons").toList();
         if(row.value("kind")=="icon"){
             auto *item=findVisualItem(root,QStringLiteral("native-passive-icon-")+row.value("node").toString());
-            bool found=false;
-            if(!item||!actualStockImageReady(item,found)||!found)return false;
+            if(!ready(item,row))return false;
         }
-        for(const auto &entry:glyphs){
+        for(const auto &entry:row.value("icons").toList()){
             const auto icon=entry.toMap();
             const QString name=icon.value("slot")=="atomic"?
                 QStringLiteral("native-action-")+row.value("node").toString():
                 QStringLiteral("native-icon-")+icon.value("node").toString();
-            auto *item=findVisualItem(root,name);bool found=false;
-            if(!item||!actualStockImageReady(item,found)||!found)return false;
-            if(!icon.value("svg").toString().isEmpty()&&!item->property("nativeGlyphReady").toBool())return false;
+            if(!ready(findVisualItem(root,name),icon))return false;
         }
+    }
+    why=QStringLiteral("all admitted native glyph identities and readiness verified");
+    return true;
+}
+// Independently exercise the actual toolkit paint callback with a real
+// native stock glyph, a genuinely missing name and a real empty raster.
+// These detached controls never enter the presentation or app action model.
+static bool strictStockGlyphControls(QQmlEngine *engine){
+    struct Control {QString asset,color;bool expected;};
+    const QList<Control> cases={
+        {QStringLiteral("ios-pin"),QStringLiteral("white"),true},
+        {QStringLiteral("ios-exact-missing-stock-glyph-probe"),QStringLiteral("white"),false},
+        {QStringLiteral("ios-pin"),QStringLiteral("transparent"),false}
+    };
+    for(const auto &c:cases){
+        QQmlComponent component(engine);
+        const QString qml=QStringLiteral(R"QML(import QtQuick
+import org.asteroid.controls
+Icon { width: 16; height: 16; name: "%1"; color: "%2" })QML").arg(c.asset,c.color);
+        component.setData(qml.toUtf8(),QUrl());
+        std::unique_ptr<QObject> object(component.create());
+        auto *item=qobject_cast<QQuickItem*>(object.get());
+        QString why;
+        const bool result=stockIconRasterReady(item,c.asset,why);
+        if(!item||result!=c.expected||(!c.expected&&!why.startsWith("stock Icon actual cached paint empty:"))){
+            qCritical()<<"actual stock Icon readiness independent control failed"<<c.asset<<c.color<<result<<why<<component.errors();return false;
+        }
+        qInfo()<<"actual stock Icon readiness independent control"<<c.asset<<c.color<<"ready"<<result<<why;
     }
     return true;
 }
@@ -1122,6 +1225,7 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
         if(qgetenv("EXACT_WATCH_SCROLL_EPOCH_TRIAL")=="1"){
             QObject::connect(&view,&QQuickView::widthChanged,&bridge,[&bridge]{bridge.invalidateMetrics();});
             QObject::connect(&view,&QQuickView::heightChanged,&bridge,[&bridge]{bridge.invalidateMetrics();});
+            if(qgetenv("EXACT_WATCH_SCROLL_EPOCH_LAB")=="1"&&!strictStockGlyphControls(view.engine()))return 31;
             bridge.observeStrictWindow(&view,[&view]{return findVisualItem(view.rootObject(),QStringLiteral("native-scroll-port"));});
             QObject::connect(&view,&QQuickView::visibilityChanged,&bridge,[&bridge](QWindow::Visibility){
                 bridge.syncStrictExposure();
@@ -1281,8 +1385,10 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
     };
     if(!original&&qgetenv("EXACT_WATCH_SCROLL_EPOCH_TRIAL")=="1"){
         QObject::connect(&view,&QQuickView::beforeSynchronizing,&bridge,[&]{
+            QString glyphDetail;int stockGlyphs=0;
+            const bool glyphReady=strictSynchronizedGlyphsReady(view.rootObject(),bridge.rows(),glyphDetail,stockGlyphs);
             bridge.synchronizedFrame(findVisualItem(view.rootObject(),QStringLiteral("native-scroll-port")),
-                                     strictSynchronizedGlyphsReady(view.rootObject(),bridge.rows()));
+                                     glyphReady,glyphDetail,stockGlyphs);
         },Qt::DirectConnection);
         QObject::connect(&view,&QQuickView::frameSwapped,&bridge,[&]{bridge.swappedFrame();},Qt::DirectConnection);
     }
