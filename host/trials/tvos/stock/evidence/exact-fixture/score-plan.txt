@@ -1,0 +1,2 @@
+trials/tvos/app.contract: 2 slots, 0 derives, 0 resources, 3 actions, 9 nodes, 0 regions, 1711 bytes
+  own plan code by component (shared bodies counted per use): Score: 415 B (1 instance)

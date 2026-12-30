@@ -24,11 +24,11 @@ preserved on Wawona #297.
    - `--target tvos`: **blocked** at local-module admission
      (`contract-module-target-unsupported` for `local/wawona-present`; needs
      `modules/wawona-present/tvos/`). Log:
-     `evidence/exact-fixture/product-tvos-admission.log`.
+     `evidence/exact-fixture/product-tvos-admission.txt`.
    - `--target ios` (same Contract, for compiler surface): **blocked** before a
      shippable plan by authoring errors on the frozen Contract
      (`contourChrome`, `listStyle="adaptive-elliptical"`, plus lower warnings).
-     Log: `evidence/exact-fixture/product-ios-admission.log`.
+     Log: `evidence/exact-fixture/product-ios-admission.txt`.
 3. **Compiler-lowered framework fixture** (product path closed): Exact scorekeeper
    at `trials/tvos/app.contract` on pin `a8d484b0`, linked against
    `exact-apple-session` for `aarch64-apple-tvos-sim`, installed as `Score.app`.
