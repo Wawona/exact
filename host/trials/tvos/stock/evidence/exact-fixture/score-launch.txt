@@ -1,1 +1,1 @@
-org.exact.trial.score: 76091
+org.exact.trial.score: 21528

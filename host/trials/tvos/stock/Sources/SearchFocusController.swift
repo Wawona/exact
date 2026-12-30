@@ -29,9 +29,11 @@ final class SearchHitCell: UITableViewCell {
 
   func apply(name: String, focused: Bool) {
     titleLabelView.text = name
+    // System focus plate draws the white card. A second white fill bled past it.
     titleLabelView.textColor = focused ? .black : .white
-    backgroundColor = focused ? .white : .clear
-    contentView.backgroundColor = focused ? .white : .clear
+    backgroundColor = .clear
+    contentView.backgroundColor = .clear
+    clipsToBounds = true
   }
 
   override func didUpdateFocus(
@@ -60,7 +62,15 @@ final class SearchResultsController: UITableViewController {
 
   init() {
     super.init(style: .plain)
-    filtered = allItems
+    filtered = currentItems()
+  }
+
+  private func currentItems() -> [String] {
+    var names = allItems
+    for row in StockMachineCatalog.shared.rows where !names.contains(row.title) {
+      names.append(row.title)
+    }
+    return names
   }
 
   override func loadView() {
@@ -85,11 +95,12 @@ final class SearchResultsController: UITableViewController {
   }
 
   func applyQuery(_ query: String) {
+    let items = currentItems()
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty {
-      filtered = allItems
+      filtered = items
     } else {
-      filtered = allItems.filter { $0.localizedCaseInsensitiveContains(trimmed) }
+      filtered = items.filter { $0.localizedCaseInsensitiveContains(trimmed) }
     }
     tableView.reloadData()
   }
@@ -121,6 +132,7 @@ final class SearchFocusController: UIViewController, UISearchResultsUpdating, UI
   private var container: UISearchContainerViewController!
   private var searchController: UISearchController!
   private let placeholderOverlay = UILabel()
+  private var resultsTop: NSLayoutConstraint?
 
   override func viewDidLoad() {
     super.viewDidLoad()
@@ -164,11 +176,14 @@ final class SearchFocusController: UIViewController, UISearchResultsUpdating, UI
     addChild(results)
     results.view.translatesAutoresizingMaskIntoConstraints = false
     view.addSubview(results.view)
+    // Stock search keeps the linear keyboard under the field. Results start
+    // below that band so they cannot cover the keys.
+    let top = results.view.topAnchor.constraint(equalTo: view.topAnchor, constant: 390)
+    resultsTop = top
     NSLayoutConstraint.activate([
       results.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
       results.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-      // Below the stock search bar and linear keyboard.
-      results.view.topAnchor.constraint(equalTo: view.topAnchor, constant: 390),
+      top,
       results.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
     ])
     results.didMove(toParent: self)
@@ -182,27 +197,78 @@ final class SearchFocusController: UIViewController, UISearchResultsUpdating, UI
     ])
 
     results.onSelect = { [weak self] name in
-      self?.navigationController?.pushViewController(
-        SelectionDetailController(titleText: name, detail: "Search selection · \(name)"),
-        animated: true
-      )
+      let detail: SelectionDetailController
+      if let machine = StockMachineCatalog.shared.machine(title: name) {
+        detail = SelectionDetailController(machine: machine)
+      } else {
+        detail = SelectionDetailController(titleText: name, detail: name)
+      }
+      self?.navigationController?.pushViewController(detail, animated: true)
     }
   }
 
   override func viewWillAppear(_ animated: Bool) {
     super.viewWillAppear(animated)
-    navigationController?.setNavigationBarHidden(false, animated: animated)
+    // Tab bar already names Search. Drop the second title and the gap under it.
+    navigationController?.setNavigationBarHidden(true, animated: animated)
     StockTVChrome.styleSearchBar(searchController.searchBar)
+    results.applyQuery(searchController.searchBar.text ?? "")
   }
 
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
     StockTVChrome.styleSearchBar(searchController.searchBar)
+    // One check after the keyboard settles. Do not walk the window on layout.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+      self?.pinResultsAfterKeyboardSettles()
+    }
+  }
+
+  private var keyboardWasVisible = false
+
+  /// Keep the keyboard band while keys are showing. After Menu hides them,
+  /// lift the filtered row up under the search field.
+  private func pinResultsAfterKeyboardSettles() {
+    guard isViewLoaded, view.window != nil else { return }
+    let barFrame = searchController.searchBar.convert(searchController.searchBar.bounds, to: view)
+    let next: CGFloat
+    if keyboardKeysVisible() {
+      keyboardWasVisible = true
+      next = 390
+    } else if keyboardWasVisible {
+      next = barFrame.maxY + 16
+    } else {
+      next = 390
+    }
+    if abs((resultsTop?.constant ?? 0) - next) > 0.5 {
+      resultsTop?.constant = next
+    }
+  }
+
+  private func keyboardKeysVisible() -> Bool {
+    guard let window = view.window else { return false }
+    var found = false
+    func walk(_ node: UIView) {
+      if found { return }
+      let frame = node.convert(node.bounds, to: view)
+      let keyLike =
+        frame.height >= 28 && frame.height <= 100 && frame.width >= 28 && frame.width <= 160
+        && frame.minY > 180 && frame.minY < 420
+      if keyLike, !node.isHidden, node.alpha > 0.05 {
+        found = true
+        return
+      }
+      node.subviews.forEach(walk)
+    }
+    walk(window)
+    return found
   }
 
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
     StockTVChrome.styleSearchBar(searchController.searchBar)
+    // Keep results under the stock keyboard band. Walking the window on every
+    // layout moved Search off screen during the remote prove.
     view.bringSubviewToFront(results.view)
   }
 

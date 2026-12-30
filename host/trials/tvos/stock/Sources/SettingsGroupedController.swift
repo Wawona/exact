@@ -41,10 +41,8 @@ final class SettingsGroupedController: UITableViewController {
 
   override func viewWillAppear(_ animated: Bool) {
     super.viewWillAppear(animated)
-    navigationController?.setNavigationBarHidden(false, animated: animated)
-    navigationItem.title = nil
-    navigationItem.titleView = StockTVChrome.compactTitleView("Settings")
-    StockTVChrome.applyNavChrome(navigationController)
+    // Tab bar already names Settings. A second title created the top gap.
+    navigationController?.setNavigationBarHidden(true, animated: animated)
   }
 
   override func numberOfSections(in tableView: UITableView) -> Int {

@@ -68,6 +68,7 @@ shot_for() {
   local name
   case "$step" in
     machines) name=tvos-stock-machines.png ;;
+    machines-tools) name=tvos-stock-machines-tools.png ;;
     selection) name=tvos-stock-selection.png ;;
     settings) name=tvos-stock-settings.png ;;
     search) name=tvos-stock-search.png ;;
@@ -88,7 +89,7 @@ TEST_LOG="$ROOT/build/uitest.log"
 # Host watcher: screenshot when the UI test prints STOCK_STEP.
 (
   seen=""
-  for _ in $(seq 1 800); do
+  for _ in $(seq 1 1600); do
     if [[ -f "$TEST_LOG" ]]; then
       while IFS= read -r step; do
         [[ -z "$step" ]] && continue
@@ -105,12 +106,15 @@ TEST_LOG="$ROOT/build/uitest.log"
 WATCH_PID=$!
 
 set +e
+RESULT_BUNDLE="$ROOT/build/StockRemote.xcresult"
+rm -rf "$RESULT_BUNDLE"
 xcodebuild \
   -project ExactTvOSStock.xcodeproj \
   -scheme ExactTvOSStock \
   -destination "$DEST" \
   -derivedDataPath "$ROOT/build/DerivedData" \
   -configuration Debug \
+  -resultBundlePath "$RESULT_BUNDLE" \
   CODE_SIGNING_ALLOWED=NO \
   test-without-building \
   -only-testing:ExactTvOSStockUITests/StockRemoteTests/testRemoteFocusSelectionFilterBackAndPersistence \
@@ -139,6 +143,22 @@ container="$(xcrun simctl get_app_container "$UDID" "$BUNDLE" data 2>/dev/null |
 if [[ -n "$container" && -f "$container/Documents/ax-focus-launch.json" ]]; then
   cp -f "$container/Documents/ax-focus-launch.json" "$EVIDENCE/ax-focus-launch.json"
 fi
+
+# Receipt: hash the test log and the xcresult. Keep the bundle outside git.
+RECEIPT="$EVIDENCE/uitest-receipt.txt"
+{
+  echo "udid=$UDID"
+  echo "uitest_rc=$TEST_RC"
+  echo "log_sha256=$(shasum -a 256 "$TEST_LOG" | awk '{print $1}')"
+  if [[ -d "$RESULT_BUNDLE" ]]; then
+    echo "xcresult=$RESULT_BUNDLE"
+    echo "xcresult_sha256=$(find "$RESULT_BUNDLE" -type f -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256 | awk '{print $1}')"
+    mkdir -p "$ARTIFACTS"
+    rm -rf "$ARTIFACTS/StockRemote.xcresult"
+    cp -R "$RESULT_BUNDLE" "$ARTIFACTS/StockRemote.xcresult"
+  fi
+} | tee "$RECEIPT"
+cp -f "$RECEIPT" "$ARTIFACTS/uitest-receipt.txt"
 
 echo "udid=$UDID"
 echo "uitest_rc=$TEST_RC"

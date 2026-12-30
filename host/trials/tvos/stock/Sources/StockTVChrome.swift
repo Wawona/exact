@@ -2,17 +2,29 @@ import UIKit
 
 /// Shared TV stock chrome for CAROL-003 contrast / density (Ben visual review).
 enum StockTVChrome {
+  /// One leading inset for toolbar, section labels, cards, and detail.
+  static let listInset: CGFloat = 240
+
   /// tvOS UITableView can become the focused item and swallow Up from the
   /// first controls. Keep cells and toolbar buttons as the only focus targets.
   final class FocusTableView: UITableView {
     override var canBecomeFocused: Bool { false }
   }
-  /// Section headers / secondary chrome on black. Target >=7:1 (≈ white 0.78).
-  static let headerOnBlack = UIColor(white: 0.78, alpha: 1)
-  /// Unfocused subtitle on black (kept light for reading distance).
-  static let secondaryOnBlack = UIColor(white: 0.72, alpha: 1)
-  /// Secondary on the white focus plate.
-  static let secondaryOnFocus = UIColor(white: 0.22, alpha: 1)
+  /// Section headers / secondary chrome. Dark keeps >=7:1; light inverts.
+  static let headerOnBlack = UIColor { trait in
+    trait.userInterfaceStyle == .light
+      ? UIColor(white: 0.28, alpha: 1) : UIColor(white: 0.78, alpha: 1)
+  }
+  /// Unfocused subtitle. Contrast-locked for TV distance, adaptive by style.
+  static let secondaryOnBlack = UIColor { trait in
+    trait.userInterfaceStyle == .light
+      ? UIColor(white: 0.32, alpha: 1) : UIColor(white: 0.72, alpha: 1)
+  }
+  /// Secondary on the focus plate.
+  static let secondaryOnFocus = UIColor { trait in
+    trait.userInterfaceStyle == .light
+      ? UIColor(white: 0.78, alpha: 1) : UIColor(white: 0.22, alpha: 1)
+  }
 
   static func applyNavChrome(_ navigation: UINavigationController?) {
     guard let bar = navigation?.navigationBar else { return }
@@ -47,8 +59,8 @@ enum StockTVChrome {
     label.accessibilityTraits = .header
     wrap.addSubview(label)
     NSLayoutConstraint.activate([
-      label.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 8),
-      label.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -8),
+      label.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: listInset),
+      label.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -listInset),
       label.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -4),
     ])
     return wrap
@@ -98,8 +110,11 @@ enum StockTVChrome {
     tableView.estimatedRowHeight = 56
     tableView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 24, right: 0)
     // Narrow the TV list gutters so rows are not edge-to-edge stadiums.
+    // tvOS adds its own row inset on top of layout margins. 160 lands cards
+    // on the same 240pt gutter as the toolbar and section labels.
     tableView.directionalLayoutMargins = NSDirectionalEdgeInsets(
       top: 0, leading: 160, bottom: 0, trailing: 160)
+    tableView.cellLayoutMarginsFollowReadableWidth = false
   }
 
   static func toolbarButton(title: String, id: String) -> UIButton {

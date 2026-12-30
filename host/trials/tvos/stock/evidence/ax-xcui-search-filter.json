@@ -10,7 +10,6 @@
         "y" : 390
       },
       "id" : "search.hit.lab-box",
-      "isAccessibilityElement" : true,
       "label" : "Lab box",
       "type" : 75
     },
@@ -24,7 +23,6 @@
         "y" : 65
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "Machines",
       "type" : 9
     },
@@ -38,7 +36,6 @@
         "y" : 65
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "Settings",
       "type" : 9
     },
@@ -52,7 +49,6 @@
         "y" : 65
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "Search",
       "type" : 9
     },
@@ -66,7 +62,6 @@
         "y" : 156.84090924263
       },
       "id" : "search.field",
-      "isAccessibilityElement" : true,
       "label" : "Search machines",
       "type" : 45
     },
@@ -80,7 +75,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "Numbers",
       "type" : 20
     },
@@ -94,7 +88,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "SPACE",
       "type" : 20
     },
@@ -108,7 +101,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "a",
       "type" : 20
     },
@@ -122,7 +114,6 @@
         "y" : 253.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "b",
       "type" : 20
     },
@@ -136,7 +127,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "c",
       "type" : 20
     },
@@ -150,7 +140,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "d",
       "type" : 20
     },
@@ -164,7 +153,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "e",
       "type" : 20
     },
@@ -178,7 +166,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "f",
       "type" : 20
     },
@@ -192,7 +179,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "g",
       "type" : 20
     },
@@ -206,7 +192,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "h",
       "type" : 20
     },
@@ -220,7 +205,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "i",
       "type" : 20
     },
@@ -234,7 +218,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "j",
       "type" : 20
     },
@@ -248,7 +231,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "k",
       "type" : 20
     },
@@ -262,7 +244,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "l",
       "type" : 20
     },
@@ -276,7 +257,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "m",
       "type" : 20
     },
@@ -290,7 +270,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "n",
       "type" : 20
     },
@@ -304,7 +283,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "o",
       "type" : 20
     },
@@ -318,7 +296,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "p",
       "type" : 20
     },
@@ -332,7 +309,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "q",
       "type" : 20
     },
@@ -346,7 +322,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "r",
       "type" : 20
     },
@@ -360,7 +335,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "s",
       "type" : 20
     },
@@ -374,7 +348,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "t",
       "type" : 20
     },
@@ -388,7 +361,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "u",
       "type" : 20
     },
@@ -402,7 +374,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "v",
       "type" : 20
     },
@@ -416,7 +387,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "w",
       "type" : 20
     },
@@ -430,7 +400,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "x",
       "type" : 20
     },
@@ -444,7 +413,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "y",
       "type" : 20
     },
@@ -458,7 +426,6 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "z",
       "type" : 20
     },
@@ -472,9 +439,47 @@
         "y" : 261.5
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "delete",
       "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 20,
+        "w" : 24,
+        "x" : 697.5,
+        "y" : 70
+      },
+      "id" : "desktopcomputer",
+      "label" : "Computer",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 21,
+        "w" : 21,
+        "x" : 911.5,
+        "y" : 69.5
+      },
+      "id" : "gearshape",
+      "label" : "Gear shape",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 19.5,
+        "w" : 20.5,
+        "x" : 1107.5,
+        "y" : 70
+      },
+      "id" : "magnifyingglass",
+      "label" : "Search",
+      "type" : 43
     }
   ],
   "focusedFrame" : {

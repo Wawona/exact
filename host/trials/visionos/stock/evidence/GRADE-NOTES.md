@@ -9,7 +9,7 @@
 | Branch | `cursor/tvos-visionos-stock-lab-0b49` |
 | SDK | XRSimulator 27.2 / Xcode 27.2 |
 | Device | Apple Vision Pro `61AE9BD2-D56E-43F2-94E9-613B08E72EA4` |
-| Source | Same four catalog machines as tvOS stock, with tag, session, and pin |
+| Source | Same four catalog machines as tvOS stock. Visible line is subtitle and session; status, tag, and pin stay in the AX label |
 | Build | Succeeded earlier (`ExactVisionOSStock.app`) |
 | Launch | Blocked. Latest attempt: `simctl launch` hung. Earlier: `FBSOpenApplicationServiceErrorDomain` code 5 (SurfBoard / scene) |
 | Artifact | `visionos-stock-blocked.png` (black / no product UI) |

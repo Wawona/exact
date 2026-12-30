@@ -153,7 +153,7 @@ final class VisionStockRootController: UISplitViewController, UITableViewDelegat
     let row = machines[indexPath.row]
     var config = cell.defaultContentConfiguration()
     config.text = row.pinned ? "\(row.title)  ·  Pinned" : row.title
-    config.secondaryText = "\(row.subtitle) · \(row.status) · \(row.tag) · \(row.session)"
+    config.secondaryText = "\(row.subtitle) · \(row.session)"
     config.image = UIImage(systemName: row.symbol)
     config.textProperties.color = .label
     config.textProperties.font = .preferredFont(forTextStyle: .headline)
@@ -173,7 +173,7 @@ final class VisionStockRootController: UISplitViewController, UITableViewDelegat
 
   func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
     let row = machines[indexPath.row]
-    detailLabel.text = "\(row.title)\n\(row.subtitle) · \(row.status)\n\n\(row.summary)"
+    detailLabel.text = "\(row.title)\n\(row.subtitle) · \(row.session)\n\n\(row.summary)"
     showDetailViewController(detail.navigationController ?? detail, sender: self)
   }
 

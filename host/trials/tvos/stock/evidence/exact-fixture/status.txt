@@ -1,10 +1,8 @@
 product_tvos_rc=1
 product_ios_rc=1
-session_host_rc=0
-session_sim_rc=0
-score_plan_rc=0
-score_link_rc=0
 score_launch=org.exact.trial.score
 fixture=exact-scorekeeper-tvos.png
 note=product blocked; scorekeeper framework-only fixture captured
 admission_rerun=2026-12-30 frozen pair tvos+ios still blocked
+contract_sha256=1d714a0e98e76b3bffe446148f986132b646d195ecb73cf91eaab4e8b41ea2ff
+contract_blob=c8e23f59dda412a67acdc8bbf0907da875ae9800

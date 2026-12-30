@@ -31,31 +31,62 @@ final class StockRemoteTests: XCTestCase {
     remote.press(.select)
     let detail = app.staticTexts["detail.body"]
     XCTAssertTrue(detail.waitForExistence(timeout: 5), "Selection detail did not push")
+    XCTAssertTrue(app.images["detail.thumb"].waitForExistence(timeout: 3), "Detail thumbnail missing")
+    XCTAssertTrue(app.staticTexts["detail.title"].label.contains("Desktop Linux"))
+    XCTAssertTrue(detail.label.contains("pairing helper"), "Detail should show one metadata line")
+    XCTAssertTrue(app.buttons["detail.pin"].exists, "Detail Pin missing")
+    XCTAssertTrue(app.buttons["detail.edit"].exists, "Detail Edit missing")
+    XCTAssertTrue(app.buttons["detail.open"].exists, "Detail Open missing")
     dumpAX("selection")
     signal("selection")
 
+    let edit = app.buttons["detail.edit"]
+    focusButton(edit, remote: remote, fallback: .right)
+    XCTAssertTrue(edit.hasFocus, "Remote should focus Edit")
+    remote.press(.select)
+    XCTAssertTrue(
+      app.staticTexts["detail.title"].waitForExistence(timeout: 3)
+        && app.staticTexts["detail.title"].label.contains("edited"),
+      "Edit should rename the fixture row")
+
+    let detailPin = app.buttons["detail.pin"]
+    XCTAssertTrue(detailPin.waitForExistence(timeout: 3), "Detail Pin missing")
+    focusButton(detailPin, remote: remote, fallback: .left)
+    XCTAssertTrue(detailPin.hasFocus, "Remote should focus Pin")
+    remote.press(.select)
+    XCTAssertTrue(
+      detailPin.waitForExistence(timeout: 3) && detailPin.label.contains("Unpin"),
+      "Pin should mark the selected machine")
+
     let back = app.buttons["detail.back"]
     XCTAssertTrue(back.waitForExistence(timeout: 4), "Detail Back missing")
-    if !back.hasFocus {
-      remote.press(.down)
-    }
+    focusButton(back, remote: remote, fallback: .left)
+    XCTAssertTrue(back.hasFocus, "Remote should focus Back")
     remote.press(.select)
-    // tvOS Menu also pops when detail owns focus; Select on Back is the
-    // observable native path if Menu is consumed by the tab bar.
-    var backOnList = apple.waitForExistence(timeout: 4) || desk.waitForExistence(timeout: 2)
-    if !backOnList {
-      remote.press(.menu)
-      backOnList = apple.waitForExistence(timeout: 4) || desk.waitForExistence(timeout: 2)
-    }
-    if !backOnList {
-      XCTContext.runActivity(named: "hierarchy-after-menu") { _ in
-        print(app.debugDescription)
+    XCTAssertTrue(desk.waitForExistence(timeout: 4), "Back should return to Machines")
+    RunLoop.current.run(until: Date().addingTimeInterval(1.2))
+    if !desk.hasFocus {
+      var focused: [String] = []
+      for node in app.descendants(matching: .any).allElementsBoundByIndex where node.hasFocus {
+        focused.append("\(node.elementType.rawValue):\(node.identifier):\(node.label)")
+        if focused.count >= 4 { break }
       }
+      print("STOCK_FOCUS_AFTER_BACK \(focused.joined(separator: " | "))")
+      print(app.debugDescription)
     }
-    XCTAssertTrue(backOnList, "Menu should pop selection back to Machines")
+    waitFocus(desk, "Desktop Linux should regain focus after Back")
+    XCTAssertTrue(desk.label.contains("edited"), "Edited title should show on the list")
+    XCTAssertTrue(desk.label.contains("pinned"), "Detail Pin should show on the list")
     dumpAX("selection-back")
     signal("selection-back")
 
+    exerciseAddSortPin(remote: remote)
+
+    if app.buttons["machines.add"].hasFocus || app.buttons["machines.sort"].hasFocus
+      || app.buttons["machines.pin"].hasFocus
+    {
+      remote.press(.down)
+    }
     focusTab("Settings", remote: remote)
     let cursor = app.cells["settings.cursor"]
     XCTAssertTrue(cursor.waitForExistence(timeout: 6), "Settings list missing after remote tab")
@@ -84,8 +115,32 @@ final class StockRemoteTests: XCTestCase {
     signal("search")
 
     // tvOS typeText does not drive the linear keyboard. Spell "lab" with remote.
-    XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 4))
+    // Search can open with a result focused. One Up reaches the linear keyboard.
+    // Key buttons often omit hasFocus, so do not walk Up on that signal.
+    XCTAssertTrue(
+      app.searchFields.firstMatch.waitForExistence(timeout: 4)
+        || app.cells["search.hit.apple-container"].waitForExistence(timeout: 2),
+      "Search field or results should be visible")
+    let focusedHit = app.cells.allElementsBoundByIndex.contains(where: { cell in
+      cell.identifier.hasPrefix("search.hit.") && cell.hasFocus
+    })
+    if focusedHit {
+      remote.press(.up)
+      RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+    }
     typeLinearKeyboard("lab", remote: remote)
+    let field = app.searchFields.firstMatch
+    let fieldReady = field.waitForExistence(timeout: 3)
+    let typed: String
+    if fieldReady {
+      typed = (field.value as? String) ?? field.label
+    } else {
+      typed = (app.textFields["search.field"].value as? String) ?? ""
+    }
+    XCTAssertTrue(
+      fieldReady || app.cells["search.hit.lab-box"].exists,
+      "Search should stay on the Search tab after typing")
+    XCTAssertTrue(typed.localizedCaseInsensitiveContains("lab"), "Search query should be lab, got \(typed)")
     let labHit = app.cells["search.hit.lab-box"]
     XCTAssertTrue(labHit.waitForExistence(timeout: 6), "Filter 'lab' should leave Lab box")
     XCTAssertFalse(
@@ -97,11 +152,87 @@ final class StockRemoteTests: XCTestCase {
     if !labHit.hasFocus {
       remote.press(.down)
     }
+    waitFocus(labHit, "Lab box should take focus before Select")
     remote.press(.select)
-    XCTAssertTrue(app.staticTexts["detail.body"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["detail.title"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["detail.title"].label.contains("Lab box"))
     remote.press(.menu)
+    XCTAssertTrue(labHit.waitForExistence(timeout: 4), "Menu should return to the Lab box result")
+    waitFocus(labHit, "Lab box should own focus after Menu")
+    XCTAssertTrue(app.searchFields.firstMatch.exists, "Menu should stay on Search")
+    let kept = (app.searchFields.firstMatch.value as? String) ?? ""
+    XCTAssertTrue(kept.localizedCaseInsensitiveContains("lab"), "Query should remain lab after Menu")
     dumpAX("search-back")
     signal("search-back")
+  }
+
+  /// Add, Sort, and Pin are stock toolbar controls. Exercise each with the remote.
+  private func exerciseAddSortPin(remote: XCUIRemote) {
+    let apple = app.cells["machine.apple-container"]
+    XCTAssertTrue(apple.waitForExistence(timeout: 3))
+    let appleWasPinned = apple.label.contains("pinned")
+    focusToolbar("machines.pin", remote: remote)
+    remote.press(.select)
+    XCTAssertTrue(apple.waitForExistence(timeout: 3))
+    XCTAssertNotEqual(
+      apple.label.contains("pinned"), appleWasPinned,
+      "Toolbar Pin should toggle the last focused machine")
+
+    focusToolbar("machines.sort", remote: remote)
+    remote.press(.select)
+    let lab = app.cells["machine.lab"]
+    let laptop = app.cells["machine.laptop"]
+    XCTAssertTrue(lab.waitForExistence(timeout: 3) && laptop.waitForExistence(timeout: 3))
+    XCTAssertLessThan(lab.frame.minY, laptop.frame.minY, "Sort Name should place Lab box above Travel laptop")
+    XCTAssertEqual(app.buttons["machines.sort"].label, "Sort: Name")
+
+    focusToolbar("machines.add", remote: remote)
+    remote.press(.select)
+    let confirm = app.buttons["machines.add.confirm"]
+    XCTAssertTrue(confirm.waitForExistence(timeout: 4), "Add confirm missing")
+    if !confirm.hasFocus {
+      remote.press(.down)
+    }
+    remote.press(.select)
+    let guest = app.cells["machine.guest-box"]
+    XCTAssertTrue(guest.waitForExistence(timeout: 4), "Add should insert Guest box")
+    dumpAX("machines-tools")
+    signal("machines-tools")
+  }
+
+  private func focusToolbar(_ id: String, remote: XCUIRemote) {
+    let target = app.buttons[id]
+    XCTAssertTrue(target.waitForExistence(timeout: 3), "Toolbar \(id) missing")
+    for _ in 0..<8 {
+      if target.hasFocus { return }
+      if app.buttons["machines.add"].hasFocus || app.buttons["machines.sort"].hasFocus
+        || app.buttons["machines.pin"].hasFocus
+      {
+        break
+      }
+      remote.press(.up)
+      RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+    }
+    for _ in 0..<4 {
+      if target.hasFocus { return }
+      remote.press(.left)
+      RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+    }
+    for _ in 0..<4 {
+      if target.hasFocus { return }
+      remote.press(.right)
+      RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+    }
+    XCTAssertTrue(target.hasFocus, "Remote should focus \(id)")
+  }
+
+  private func focusButton(_ button: XCUIElement, remote: XCUIRemote, fallback: XCUIRemote.Button) {
+    if button.hasFocus { return }
+    for _ in 0..<4 {
+      remote.press(fallback)
+      RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+      if button.hasFocus { return }
+    }
   }
 
   /// Walk Up to the tab bar, then Left/Right onto the named tab, then Select.
@@ -119,6 +250,14 @@ final class StockRemoteTests: XCTestCase {
       ups = 1
     } else if isFocused(app.cells["machine.apple-container"]) {
       ups = 2
+    } else if isFocused(app.cells["machine.desk"]) {
+      ups = 3
+    } else if isFocused(app.cells["machine.laptop"]) {
+      ups = 4
+    } else if isFocused(app.cells["machine.lab"]) {
+      ups = 5
+    } else if isFocused(app.cells["machine.guest-box"]) {
+      ups = 6
     } else if isFocused(app.cells["settings.motion"]) {
       ups = 2
     }
@@ -150,20 +289,42 @@ final class StockRemoteTests: XCTestCase {
       XCTFail("unknown tab \(name)")
     }
     RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-    dumpAX("tab-up-\(name.lowercased())")
-    // Select only if the destination content is not already showing.
-    let landed: Bool
-    switch name {
-    case "Settings": landed = app.cells["settings.cursor"].exists
-    case "Search": landed = app.searchFields.firstMatch.exists || app.cells["search.hit.lab-box"].exists
-    default: landed = app.cells["machine.apple-container"].exists
-    }
+    // Check destination before the AX dump. The dump takes seconds, and a
+    // focused tab can move the screen while that snapshot runs.
+    var landed = destinationShowing(name)
     if !landed {
       remote.press(.select)
+      RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+      landed = destinationShowing(name)
     }
+    if name == "Search", !landed {
+      // A missed Right can leave the Machines tab focused. Walk back to Search.
+      remote.press(.right)
+      RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+      remote.press(.right)
+      RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+      landed = destinationShowing(name)
+    }
+    XCTAssertTrue(landed, "Remote should open \(name)")
+    dumpAX("tab-up-\(name.lowercased())")
     print(
       "STOCK_TAB \(name) settings=\(app.cells["settings.cursor"].exists) search=\(app.searchFields.firstMatch.exists)"
     )
+  }
+
+  private func destinationShowing(_ name: String) -> Bool {
+    switch name {
+    case "Settings":
+      return app.cells["settings.cursor"].exists
+    case "Search":
+      return app.searchFields.firstMatch.exists
+        || app.cells["search.hit.apple-container"].exists
+        || app.cells["search.hit.lab-box"].exists
+    case "Machines":
+      return app.cells["machine.apple-container"].exists
+    default:
+      return false
+    }
   }
 
   private func tabBarHasFocus() -> Bool {
@@ -228,10 +389,12 @@ final class StockRemoteTests: XCTestCase {
     var focusedLabel = ""
     var focusedFrame: [String: Double] = [:]
     let queries: [XCUIElementQuery] = [
-      app.cells, app.buttons, app.searchFields, app.keys, app.staticTexts,
+      app.cells, app.buttons, app.searchFields, app.keys, app.staticTexts, app.images,
     ]
     for query in queries {
-      for node in query.allElementsBoundByIndex {
+      let count = query.count
+      for index in 0..<count {
+        let node = query.element(boundBy: index)
         guard node.exists else { continue }
         let id = node.identifier
         let label = node.label
@@ -260,7 +423,6 @@ final class StockRemoteTests: XCTestCase {
           "type": node.elementType.rawValue,
           "focused": node.hasFocus,
           "exists": node.exists,
-          "isAccessibilityElement": true,
           "frame": frameDict,
         ])
       }

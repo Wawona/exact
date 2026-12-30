@@ -1,96 +1,28 @@
 import UIKit
 
-/// Stock Machines-style list: grouped rows, focusable selection, detail push.
-///
-/// Seeds the same four catalog identities as frozen Wawona Exact product
-/// (`4c0c672e` `apps/wawona-exact3` profiles): Apple Container, Desktop Linux,
-/// Lab box, Travel laptop. No Native Shell / Relay / fastfetch product concepts.
-///
-/// Add / Sort / Pin sit above the table, not in `tableHeaderView`, so Up from
-/// the toolbar can reach the tvOS tab bar.
+/// Stock Machines list. Canonical four plus optional Guest box fixture.
+/// Add / Sort / Pin sit above the table so Up can still reach the tab bar.
 final class MachinesListController: UIViewController, UITableViewDelegate, UITableViewDataSource {
-  private struct Row {
-    let id: String
-    let title: String
-    let subtitle: String
-    let summary: String
-    let symbol: String
-    let status: String
-    let tag: String
-    let session: String
-    var pinned: Bool
-  }
-
-  private enum SortMode: String {
-    case pinned
-    case name
-  }
-
-  /// Canonical product catalog. Pin + session + tag are stock Machines chrome.
-  private var rows: [Row] = [
-    Row(
-      id: "apple-container",
-      title: "Apple Container",
-      subtitle: "Apple Container · bridge",
-      summary:
-        "Linux Wayland apps in Apple Container. Guest agent publishes the bridge socket; host presents toplevels.",
-      symbol: "shippingbox",
-      status: "Container",
-      tag: "lab",
-      session: "Idle",
-      pinned: true
-    ),
-    Row(
-      id: "desk",
-      title: "Desktop Linux",
-      subtitle: "pairing helper · bridge",
-      summary:
-        "Trusted Linux desktop runs the pairing helper. Wayland guests stream over Wawona bridge.",
-      symbol: "desktopcomputer",
-      status: "Helper",
-      tag: "desktop",
-      session: "Connected",
-      pinned: false
-    ),
-    Row(
-      id: "laptop",
-      title: "Travel laptop",
-      subtitle: "wawona-bridge · socket",
-      summary: "Direct bridge control socket on a remote host you already paired.",
-      symbol: "laptopcomputer",
-      status: "Bridge",
-      tag: "travel",
-      session: "Idle",
-      pinned: false
-    ),
-    Row(
-      id: "lab",
-      title: "Lab box",
-      subtitle: "ssh · bridge advanced",
-      summary: "Advanced: SSH reachability then bridge tunnel. Power users only.",
-      symbol: "link",
-      status: "SSH",
-      tag: "lab",
-      session: "Offline",
-      pinned: false
-    ),
-  ]
-
-  private var sortMode: SortMode = .pinned
+  private let catalog = StockMachineCatalog.shared
+  /// Last row the remote focused. Pin uses this.
   private var lastMachineId: String = "apple-container"
-  private let defaults = UserDefaults.standard
-  private let tableView = StockTVChrome.FocusTableView(frame: .zero, style: .grouped)
+  /// Row to restore after a push. Focus updates must not overwrite this.
+  private var restoreMachineId: String = "apple-container"
+  private var restoringFocus = false
+  private var pendingRestore = false
+  private var restoreGeneration = 0
+  private let tableView = StockTVChrome.FocusTableView(frame: .zero, style: .plain)
   private let addButton = StockTVChrome.toolbarButton(title: "Add", id: "machines.add")
   private let sortButton = StockTVChrome.toolbarButton(title: "Sort: Pinned", id: "machines.sort")
   private let pinButton = StockTVChrome.toolbarButton(title: "Pin focused", id: "machines.pin")
   private let tabFocusGuide = UIFocusGuide()
 
+  private var rows: [StockMachine] { catalog.rows }
+
   override func viewDidLoad() {
     super.viewDidLoad()
     title = "Machines"
     view.backgroundColor = .black
-    restorePrefs()
-    applySort()
     refreshSortTitle()
 
     addButton.addTarget(self, action: #selector(addTapped), for: .primaryActionTriggered)
@@ -99,7 +31,7 @@ final class MachinesListController: UIViewController, UITableViewDelegate, UITab
 
     let stack = UIStackView(arrangedSubviews: [addButton, sortButton, pinButton])
     stack.axis = .horizontal
-    stack.spacing = 24
+    stack.spacing = 20
     stack.translatesAutoresizingMaskIntoConstraints = false
 
     let configured = UILabel()
@@ -112,29 +44,33 @@ final class MachinesListController: UIViewController, UITableViewDelegate, UITab
     tableView.translatesAutoresizingMaskIntoConstraints = false
     StockTVChrome.tightenTable(tableView)
     tableView.register(UITableViewCell.self, forCellReuseIdentifier: "machine")
-    tableView.remembersLastFocusedIndexPath = false
+    tableView.remembersLastFocusedIndexPath = true
     tableView.accessibilityIdentifier = "machines.list"
+    tableView.accessibilityValue = restoreMachineId
+    restoresFocusAfterTransition = false
     tableView.isAccessibilityElement = false
     tableView.delegate = self
     tableView.dataSource = self
+    tableView.rowHeight = 84
 
     view.addSubview(stack)
     view.addSubview(configured)
     view.addSubview(tableView)
     view.addLayoutGuide(tabFocusGuide)
+    let inset = StockTVChrome.listInset
     NSLayoutConstraint.activate([
-      stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 168),
-      stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-      configured.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 176),
-      configured.topAnchor.constraint(equalTo: stack.bottomAnchor, constant: 10),
-      tableView.topAnchor.constraint(equalTo: configured.bottomAnchor, constant: 4),
+      stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: inset),
+      stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: -6),
+      configured.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: inset),
+      configured.topAnchor.constraint(equalTo: stack.bottomAnchor, constant: 2),
+      tableView.topAnchor.constraint(equalTo: configured.bottomAnchor, constant: 0),
       tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
       tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
       tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
       tabFocusGuide.leadingAnchor.constraint(equalTo: view.leadingAnchor),
       tabFocusGuide.trailingAnchor.constraint(equalTo: view.trailingAnchor),
       tabFocusGuide.bottomAnchor.constraint(equalTo: stack.topAnchor),
-      tabFocusGuide.heightAnchor.constraint(equalToConstant: 24),
+      tabFocusGuide.heightAnchor.constraint(equalToConstant: 16),
     ])
   }
 
@@ -143,9 +79,63 @@ final class MachinesListController: UIViewController, UITableViewDelegate, UITab
     if let tabBar = tabBarController?.tabBar {
       tabFocusGuide.preferredFocusEnvironments = [tabBar]
     }
+    tableView.accessibilityValue = restoreMachineId
+    if pendingRestore {
+      pendingRestore = false
+      beginFocusRestore()
+    }
+  }
+
+  private func beginFocusRestore() {
+    restoreGeneration += 1
+    let generation = restoreGeneration
+    restoringFocus = true
+    // Pop can land on the row under the detail control. Keep asking for the
+    // selected row until that cell owns focus or the transition has settled.
+    for delay in [0.0, 0.05, 0.12, 0.25, 0.4, 0.6, 0.85] as [TimeInterval] {
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        guard let self, self.restoreGeneration == generation else { return }
+        self.restoreMachineFocus()
+        if self.restoredCellIsFocused() {
+          self.restoringFocus = false
+        }
+      }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { [weak self] in
+      guard let self, self.restoreGeneration == generation else { return }
+      self.restoringFocus = false
+    }
+  }
+
+  private func restoredCellIsFocused() -> Bool {
+    guard
+      let index = rows.firstIndex(where: { $0.id == restoreMachineId }),
+      let cell = tableView.cellForRow(at: IndexPath(row: index, section: 0))
+    else { return false }
+    return cell.isFocused
+  }
+
+  private func restoreMachineFocus() {
+    tableView.layoutIfNeeded()
+    setNeedsFocusUpdate()
+    updateFocusIfNeeded()
+    guard
+      let index = rows.firstIndex(where: { $0.id == restoreMachineId }),
+      let cell = tableView.cellForRow(at: IndexPath(row: index, section: 0))
+    else { return }
+    if cell.isFocused { return }
+    if let system = UIFocusSystem.focusSystem(for: cell) {
+      system.requestFocusUpdate(to: cell)
+      system.updateFocusIfNeeded()
+    }
   }
 
   override var preferredFocusEnvironments: [any UIFocusEnvironment] {
+    if let index = rows.firstIndex(where: { $0.id == restoreMachineId }),
+      let cell = tableView.cellForRow(at: IndexPath(row: index, section: 0))
+    {
+      return [cell]
+    }
     if let cell = tableView.cellForRow(at: IndexPath(row: 0, section: 0)) {
       return [cell]
     }
@@ -154,93 +144,77 @@ final class MachinesListController: UIViewController, UITableViewDelegate, UITab
 
   override func viewWillAppear(_ animated: Bool) {
     super.viewWillAppear(animated)
-    // Tab bar already names this screen. Compact hidden bar keeps first-row
-    // density; remote Up still reaches the tab bar from the toolbar.
     navigationController?.setNavigationBarHidden(true, animated: animated)
-  }
-
-  private func restorePrefs() {
-    if let raw = defaults.string(forKey: "stock.machines.sort"),
-      let mode = SortMode(rawValue: raw)
-    {
-      sortMode = mode
+    catalog.reload()
+    refreshSortTitle()
+    if pendingRestore {
+      restoringFocus = true
     }
-    let pinned = Set(defaults.stringArray(forKey: "stock.machines.pinned") ?? ["apple-container"])
-    for i in rows.indices {
-      rows[i].pinned = pinned.contains(rows[i].id)
-    }
-  }
-
-  private func persistPrefs() {
-    defaults.set(sortMode.rawValue, forKey: "stock.machines.sort")
-    defaults.set(rows.filter(\.pinned).map(\.id), forKey: "stock.machines.pinned")
-  }
-
-  private func applySort() {
-    switch sortMode {
-    case .pinned:
-      rows.sort { lhs, rhs in
-        if lhs.pinned != rhs.pinned { return lhs.pinned && !rhs.pinned }
-        return canonicalIndex(lhs.id) < canonicalIndex(rhs.id)
-      }
-    case .name:
-      rows.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
-    }
-  }
-
-  private func canonicalIndex(_ id: String) -> Int {
-    ["apple-container", "desk", "laptop", "lab"].firstIndex(of: id) ?? 99
+    tableView.reloadData()
+    setNeedsFocusUpdate()
   }
 
   private func refreshSortTitle() {
-    let title = sortMode == .pinned ? "Sort: Pinned" : "Sort: Name"
+    let title = catalog.sortMode == .pinned ? "Sort: Pinned" : "Sort: Name"
     sortButton.setTitle(title, for: .normal)
     sortButton.accessibilityLabel = title
   }
 
   @objc private func addTapped() {
-    navigationController?.pushViewController(
-      SelectionDetailController(
-        titleText: "Add machine",
-        detail: "Stock Add flow. Pair a bridge host, then it appears under Configured."
-      ),
-      animated: true
-    )
+    let add = AddMachineController()
+    add.onAdd = { [weak self] in
+      self?.catalog.addGuest()
+      self?.restoreMachineId = "guest-box"
+      self?.lastMachineId = "guest-box"
+      self?.pendingRestore = true
+      self?.tableView.reloadData()
+    }
+    pendingRestore = true
+    navigationController?.pushViewController(add, animated: true)
   }
 
   @objc private func sortTapped() {
-    sortMode = sortMode == .pinned ? .name : .pinned
-    applySort()
-    persistPrefs()
+    catalog.setSort(catalog.sortMode == .pinned ? .name : .pinned)
     refreshSortTitle()
     tableView.reloadData()
   }
 
   @objc private func pinTapped() {
     let focused = tableView.visibleCells.first { $0.isFocused }
-    let index: Int
-    if let focused, let ip = tableView.indexPath(for: focused) {
-      index = ip.row
-    } else if let found = rows.firstIndex(where: { $0.id == lastMachineId }) {
-      index = found
+    let id: String
+    if let focused, let ip = tableView.indexPath(for: focused), rows.indices.contains(ip.row) {
+      id = rows[ip.row].id
     } else {
-      index = 0
+      id = lastMachineId
     }
-    guard rows.indices.contains(index) else { return }
-    lastMachineId = rows[index].id
-    rows[index].pinned.toggle()
-    persistPrefs()
-    applySort()
+    lastMachineId = id
+    restoreMachineId = id
+    catalog.togglePin(id: id)
     tableView.reloadData()
+    restoreMachineFocus()
   }
 
   func tableView(
     _ tableView: UITableView, didUpdateFocusIn context: UITableViewFocusUpdateContext,
     with coordinator: UIFocusAnimationCoordinator
   ) {
+    if restoringFocus {
+      if let path = context.nextFocusedIndexPath, rows.indices.contains(path.row),
+        rows[path.row].id != restoreMachineId
+      {
+        restoreMachineFocus()
+      }
+      return
+    }
     if let path = context.nextFocusedIndexPath, rows.indices.contains(path.row) {
       lastMachineId = rows[path.row].id
+      restoreMachineId = lastMachineId
     }
+  }
+
+  func indexPathForPreferredFocusedView(in tableView: UITableView) -> IndexPath? {
+    guard let index = rows.firstIndex(where: { $0.id == restoreMachineId }) else { return nil }
+    return IndexPath(row: index, section: 0)
   }
 
   func numberOfSections(in tableView: UITableView) -> Int { 1 }
@@ -249,25 +223,23 @@ final class MachinesListController: UIViewController, UITableViewDelegate, UITab
     rows.count
   }
 
-  func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
-    0.01
-  }
-
   func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
     let cell = tableView.dequeueReusableCell(withIdentifier: "machine", for: indexPath)
     let row = rows[indexPath.row]
     var config = cell.defaultContentConfiguration()
-    config.text = row.pinned ? "\(row.title)  ·  Pinned" : row.title
-    config.secondaryText =
-      "\(row.subtitle) · \(row.status) · \(row.tag) · \(row.session)"
+    config.text = row.title
+    config.secondaryText = "\(row.subtitle) · \(row.session)"
     config.image = UIImage(systemName: row.symbol)
     config.imageProperties.preferredSymbolConfiguration = UIImage.SymbolConfiguration(
       textStyle: .body)
     config.directionalLayoutMargins = NSDirectionalEdgeInsets(
-      top: 8, leading: 16, bottom: 8, trailing: 16)
+      top: 6, leading: 12, bottom: 6, trailing: 12)
     let disclosure = StockTVChrome.disclosureAccessory()
     cell.accessoryView = disclosure
     cell.accessoryType = .none
+    cell.backgroundColor = .clear
+    cell.contentView.backgroundColor = .clear
+    cell.clipsToBounds = true
     cell.isAccessibilityElement = true
     cell.accessibilityIdentifier = "machine.\(row.id)"
     cell.accessibilityLabel =
@@ -281,19 +253,17 @@ final class MachinesListController: UIViewController, UITableViewDelegate, UITab
       StockTVChrome.applyFocusColors(
         to: &next, focused: state.isFocused, accessory: cell.accessoryView as? UIImageView)
       cell.contentConfiguration = next
+      cell.backgroundColor = .clear
     }
     return cell
   }
 
   func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
-    let row = rows[indexPath.row]
-    let detail = SelectionDetailController(
-      titleText: row.title,
-      detail:
-        "\(row.subtitle)\n\(row.status) · \(row.tag) · \(row.session)"
-        + (row.pinned ? " · pinned" : "")
-        + "\n\n\(row.summary)"
-    )
-    navigationController?.pushViewController(detail, animated: true)
+    lastMachineId = rows[indexPath.row].id
+    restoreMachineId = lastMachineId
+    pendingRestore = true
+    tableView.accessibilityValue = restoreMachineId
+    navigationController?.pushViewController(
+      SelectionDetailController(machine: rows[indexPath.row]), animated: true)
   }
 }

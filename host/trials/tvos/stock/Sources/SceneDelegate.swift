@@ -9,6 +9,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     options connectionOptions: UIScene.ConnectionOptions
   ) {
     guard let windowScene = scene as? UIWindowScene else { return }
+    if ProcessInfo.processInfo.arguments.contains("-StockUITest") {
+      StockMachineCatalog.shared.resetFixture()
+    }
     let window = UIWindow(windowScene: windowScene)
     let root = StockRootTabController()
     window.rootViewController = root

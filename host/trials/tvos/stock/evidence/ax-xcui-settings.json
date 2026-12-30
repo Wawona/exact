@@ -7,10 +7,9 @@
         "h" : 105,
         "w" : 1440,
         "x" : 240,
-        "y" : 338
+        "y" : 193
       },
       "id" : "settings.cursor",
-      "isAccessibilityElement" : true,
       "label" : "Show Virtual Cursor, Off",
       "type" : 75
     },
@@ -21,10 +20,9 @@
         "h" : 105,
         "w" : 1440,
         "x" : 240,
-        "y" : 457
+        "y" : 312
       },
       "id" : "settings.motion",
-      "isAccessibilityElement" : true,
       "label" : "Reduce Motion, Off",
       "type" : 75
     },
@@ -35,10 +33,9 @@
         "h" : 105,
         "w" : 1440,
         "x" : 240,
-        "y" : 619
+        "y" : 474
       },
       "id" : "settings.remote",
-      "isAccessibilityElement" : true,
       "label" : "Remote mapping, Siri Remote, Game Controller",
       "type" : 75
     },
@@ -49,10 +46,9 @@
         "h" : 105,
         "w" : 1440,
         "x" : 240,
-        "y" : 781
+        "y" : 636
       },
       "id" : "settings.about",
-      "isAccessibilityElement" : true,
       "label" : "tvOS stock lab, CAROL-003 reference",
       "type" : 75
     },
@@ -66,7 +62,6 @@
         "y" : 65
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "Machines",
       "type" : 9
     },
@@ -80,7 +75,6 @@
         "y" : 65
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "Settings",
       "type" : 9
     },
@@ -94,16 +88,67 @@
         "y" : 65
       },
       "id" : "",
-      "isAccessibilityElement" : true,
       "label" : "Search",
       "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 20,
+        "w" : 24,
+        "x" : 697.5,
+        "y" : 70
+      },
+      "id" : "desktopcomputer",
+      "label" : "Computer",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 21,
+        "w" : 21,
+        "x" : 911.5,
+        "y" : 69.5
+      },
+      "id" : "gearshape",
+      "label" : "Gear shape",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 19.5,
+        "w" : 20.5,
+        "x" : 1107.5,
+        "y" : 70
+      },
+      "id" : "magnifyingglass",
+      "label" : "Search",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 21.5,
+        "x" : 1621.75,
+        "y" : 511
+      },
+      "id" : "chevron.right",
+      "label" : "Forward",
+      "type" : 43
     }
   ],
   "focusedFrame" : {
     "h" : 105,
     "w" : 1440,
     "x" : 240,
-    "y" : 338
+    "y" : 193
   },
   "focusedId" : "settings.cursor",
   "focusedLabel" : "Show Virtual Cursor, Off",
