@@ -720,6 +720,137 @@ pub fn verify_gradle_reference_payload(apk: &Path, host: &Path) -> Result<()> {
     Ok(())
 }
 
+/// AAPT2 indents nested feature records, while native-code is top-level.
+/// Whitespace is presentation only; require the exact feature and ABI set.
+fn verify_wear_product_badging(badge: &str, abi: &str) -> Result<()> {
+    let expected_watch = "uses-feature: name='android.hardware.type.watch'";
+    let optional_watch = "uses-feature-not-required: name='android.hardware.type.watch'";
+    let expected_native = format!("native-code: '{abi}'");
+    let lines = badge.lines().map(str::trim);
+    let watch_count = lines.clone().filter(|line| *line == expected_watch).count();
+    let has_optional_watch = lines.clone().any(|line| line.starts_with(optional_watch));
+    let native_rows: Vec<_> = lines.filter(|line| line.starts_with("native-code:")).collect();
+    if watch_count != 1 || has_optional_watch || native_rows.len() != 1
+        || native_rows[0] != expected_native.as_str()
+    {
+        bail!("actual product must declare exactly one required Wear hardware feature and exactly the admitted single ABI");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod wear_product_badging_tests {
+    use super::*;
+    #[test]
+    fn accepts_official_indented_required_watch_and_exact_abi() {
+        let actual = "  uses-feature: name='android.hardware.type.watch'\nnative-code: 'x86_64'\n";
+        assert!(verify_wear_product_badging(actual,"x86_64").is_ok());
+        assert!(verify_wear_product_badging("uses-feature: name='android.hardware.type.watch'\n  native-code: 'arm64-v8a'  \n","arm64-v8a").is_ok());
+    }
+
+    #[test]
+    fn rejects_missing_wrong_optional_duplicate_watch_and_wrong_or_mixed_abi() {
+        let watch = "uses-feature: name='android.hardware.type.watch'";
+        let optional = "uses-feature-not-required: name='android.hardware.type.watch'";
+        let abi = "native-code: 'x86_64'";
+        for refused in [
+            abi.to_owned(),
+            format!("uses-feature: name='android.hardware.type.television'\n{abi}"),
+            format!("{optional}\n{abi}"),
+            format!("{watch}\n{watch}\n{abi}"),
+            format!("{watch}\n{optional}\n{abi}"),
+            watch.to_owned(),
+            format!("{watch}\nnative-code: 'arm64-v8a'"),
+            format!("{watch}\nnative-code: 'x86_64' 'arm64-v8a'"),
+            format!("{watch}\n{abi}\nnative-code: 'arm64-v8a'"),
+            format!("{watch}\n{abi}\n{abi}"),
+            format!("{watch}\nnative-code: x86_64"),
+        ] {
+            assert!(verify_wear_product_badging(&refused,"x86_64").is_err(),"{refused:?}");
+        }
+    }
+}
+
+/// Validate defined native JNI methods in llvm-nm's default BSD output.
+/// Reuse the existing typed parser: never feed BSD rows to the POSIX name helper.
+fn verify_wear_product_exports(symbols: &str, needs_ibc: bool) -> Result<()> {
+    let admitted = [NATIVE_VIEW_CAPABILITY_SYMBOL, NATIVE_IN_APP_EXPORT,
+        IBEX_NATIVE_STANDALONE_EXPORT, IBEX_NATIVE_IN_APP_EXPORT];
+    let mut exports = HashSet::new();
+    for line in symbols.lines() {
+        // Only the exact admitted names are relevant, but a malformed or
+        // non-code row claiming any admitted name must fail closed.
+        if let Some(name) = line.split_whitespace().find(|part| admitted.contains(part)) {
+            let Some((ty, symbol)) = parse_nm_symbol_line(line) else {
+                bail!("malformed actual product JNI export {name}");
+            };
+            if symbol != name || !matches!(ty, 'T' | 'W') || !exports.insert(name) {
+                bail!("invalid or duplicate actual product JNI export {name}");
+            }
+        }
+    }
+    if !exports.contains(NATIVE_VIEW_CAPABILITY_SYMBOL) {
+        bail!("actual product missing native view host capability JNI");
+    }
+    if needs_ibc && (!exports.contains(IBEX_NATIVE_STANDALONE_EXPORT)
+        || (exports.contains(NATIVE_IN_APP_EXPORT) && !exports.contains(IBEX_NATIVE_IN_APP_EXPORT))) {
+        bail!("actual product missing admitted Ibex JNI exports");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod wear_product_export_tests {
+    use super::*;
+    const ACTUAL: &str = concat!(
+        "00000000003db288 T Java_exact_android_ExactNativeViewHost_nativeCapability\n",
+        "00000000002a6980 T Java_exact_android_Native_createInApp\n",
+        "00000000002a60e0 T Java_exact_android_IbexNative_createWithKeptAndIbc\n",
+        "00000000002a6050 T Java_exact_android_IbexNative_createInAppWithIbc\n"
+    );
+    #[test]
+    fn actual_signed_product_bsd_jni_exports_are_admitted() {
+        assert!(verify_wear_product_exports(ACTUAL, true).is_ok());
+        assert!(verify_wear_product_exports(
+            &ACTUAL.replacen(" T ", " W ", 1), true).is_ok());
+        let standalone = ACTUAL.lines().filter(|line| !line.ends_with(NATIVE_IN_APP_EXPORT)
+            && !line.ends_with(IBEX_NATIVE_IN_APP_EXPORT)).collect::<Vec<_>>().join("\n");
+        assert!(verify_wear_product_exports(&standalone, true).is_ok());
+        assert!(verify_wear_product_exports(ACTUAL.lines().next().unwrap(), false).is_ok());
+    }
+    #[test]
+    fn malformed_undefined_data_duplicate_prefix_and_posix_jni_exports_are_refused() {
+        let capability = ACTUAL.lines().next().unwrap();
+        let tail = ACTUAL.lines().skip(1).collect::<Vec<_>>().join("\n");
+        let refused = [
+            "".into(),
+            format!("00000000003db288 D {NATIVE_VIEW_CAPABILITY_SYMBOL}"),
+            format!("00000000003db288 t {NATIVE_VIEW_CAPABILITY_SYMBOL}"),
+            format!("                 U {NATIVE_VIEW_CAPABILITY_SYMBOL}"),
+            format!("nothex T {NATIVE_VIEW_CAPABILITY_SYMBOL}"),
+            format!("{capability} extra"),
+            format!("{capability}_other"),
+            format!("prefix_{capability}"),
+            format!("{NATIVE_VIEW_CAPABILITY_SYMBOL} T 3db288 6"),
+            format!("{capability}\n{capability}"),
+            format!("{capability}\n00000000003db288 D {NATIVE_VIEW_CAPABILITY_SYMBOL}"),
+        ];
+        for row in refused {
+            let output = format!("{row}\n{tail}");
+            assert!(verify_wear_product_exports(&output, true).is_err(), "{output:?}");
+        }
+        assert!(verify_wear_product_exports("",false).is_err());
+        assert!(verify_wear_product_exports(
+            &ACTUAL.lines().filter(|line| !line.ends_with(IBEX_NATIVE_STANDALONE_EXPORT))
+                .collect::<Vec<_>>().join("\n"), true).is_err());
+        assert!(verify_wear_product_exports(
+            &ACTUAL.lines().filter(|line| !line.ends_with(IBEX_NATIVE_IN_APP_EXPORT))
+                .collect::<Vec<_>>().join("\n"), true).is_err());
+        assert!(verify_wear_product_exports(
+            &ACTUAL.replace("00000000002a6980 T", "00000000002a6980 D"), true).is_err());
+    }
+}
+
 /// Standard AGP Wear host product payload audit, bound to actual declared product identity.
 /// The older reference-only verifier above remains unchanged.
 pub fn verify_gradle_product_payload(apk: &Path, host: &Path, app: &Path) -> Result<()> {
@@ -793,17 +924,10 @@ pub fn verify_gradle_product_payload(apk: &Path, host: &Path, app: &Path) -> Res
     launchable(&badge, &bound.identity.application_id, bound.identity.min_sdk, bound.identity.target_sdk, HYBRID_ACTIVITY)?;
     verify::native_extraction(&tree)?;
     check_cleartext(&tree, false)?;
-    if !badge.lines().any(|line| line == "uses-feature: name='android.hardware.type.watch'")
-        || !badge.lines().any(|line| line == format!("native-code: '{}'", bound.identity.abi))
-    { bail!("actual product must declare Wear hardware and exactly the admitted single ABI"); }
+    verify_wear_product_badging(&badge, &bound.identity.abi)?;
     let native_path = host.join(native_name);
     let symbols = run(sdk.command(&sdk.nm).args(["--dynamic", "--defined-only"]).arg(&native_path), "verify product native exports")?;
-    let exports: HashSet<_> = verify::export_names(&symbols).collect();
-    if !exports.contains(NATIVE_VIEW_CAPABILITY_SYMBOL) { bail!("actual product missing native view host capability JNI"); }
-    if needs_ibc && (!exports.contains(IBEX_NATIVE_STANDALONE_EXPORT)
-        || (exports.contains(NATIVE_IN_APP_EXPORT) && !exports.contains(IBEX_NATIVE_IN_APP_EXPORT))) {
-        bail!("actual product missing admitted Ibex JNI exports");
-    }
+    verify_wear_product_exports(&symbols, needs_ibc)?;
     Ok(())
 }
 
