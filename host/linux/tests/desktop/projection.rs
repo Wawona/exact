@@ -1598,14 +1598,35 @@ fn authored_text_only_pressable_keeps_scalar_owner_geometry_and_dynamic_caption(
     assert_eq!(widths[0], widths[2]);
 }
 
-#[gtk4::test]
-#[ignore = "requires a GTK display"]
-fn authored_text_only_pressable_snapshot_keeps_native_owner_and_wraps_inside_padding() {
-    let mut host: Host = Host::boot(authored_caption_plan(), "/", (), (), (212, 300)).unwrap();
-    let initial = projected_caption_controls(&mut host);
+fn authored_caption_snapshot(
+    window: &Window,
+    button: &Button,
+    command: &Control,
+) -> text::CaptionPaint {
+    assert!(button.child().is_none());
+    assert_eq!(button.accessible_role(), gtk4::AccessibleRole::Button);
+    let snapshot = gtk4::Snapshot::new();
+    window.snapshot_child(button, &snapshot);
+    assert!(snapshot.to_node().is_some());
+    let witness = native::caption_witness(button.upcast_ref()).expect("actual snapshot");
+    assert_eq!(witness.target, command.target);
+    assert_eq!(witness.allocation, crate::Rect::new(0,0,button.width(),button.height()));
+    assert_eq!(witness.paint.box_rect, command.caption_box.unwrap().rect);
+    assert!(!witness.paint.ellipsized);
+    witness.paint
+}
+
+fn bitmap_caption_negative() {
+    // Deliberately repeat the mixed-measurer regression observed on Ubuntu:
+    // bitmap Host::boot geometry, then a real Pango GTK snapshot of the same
+    // German caption and intermediate viewport. This must NOT qualify.
+    let mut host: Host = Host::boot(authored_caption_plan(), "/", (), (), (320, 300)).unwrap();
     let id = host.find("long-command").unwrap();
-    let command = initial.iter().find(|c| c.target.node == id).unwrap();
-    let (tx, rx) = mpsc::channel();
+    host.press(id).unwrap();
+    let controls = projected_caption_controls(&mut host);
+    let command = controls.iter().find(|c| c.target.node == id).unwrap();
+    assert_eq!(command.title, format!("{AUTHORED_LONG} 1"));
+    let (tx, _rx) = mpsc::channel();
     let mut native = Native::create(
         command, tx, Rc::new(Cell::new(0)), &Default::default(),
         #[cfg(feature = "providers")]
@@ -1614,29 +1635,62 @@ fn authored_text_only_pressable_snapshot_keeps_native_owner_and_wraps_inside_pad
     let button = native.widget.clone().downcast::<Button>().unwrap();
     let window = Window::builder().child(&button).build();
     window.present();
+    native.apply(command, 0, &mut raster::Sources::default());
+    button.allocate(command.rect.w, command.rect.h, -1, None);
+    let paint = authored_caption_snapshot(&window, &button, command);
+    let rect = paint.box_rect;
+    assert!(paint.lines > 1 && paint.logical.h > rect.h,
+        "bitmap negative must retain real mixed-measure overflow: {paint:?}");
+    assert!([paint.ink, paint.logical].into_iter().any(|extent|
+        extent.x < rect.x || extent.y < rect.y ||
+        extent.x+extent.w > rect.x+rect.w || extent.y+extent.h > rect.y+rect.h),
+        "bitmap negative pre-clip geometry unexpectedly qualifies: {paint:?}");
+    window.close();
+}
+
+#[gtk4::test]
+#[ignore = "requires a GTK display"]
+fn authored_text_only_pressable_snapshot_keeps_native_owner_and_wraps_inside_padding() {
+    bitmap_caption_negative();
+
+    // Production desktop work_session uses the same Pango Font::prepare and
+    // measured Host. A bitmap boot is valid for the CPU painter, not GTK.
+    let window = Window::builder().build();
+    let plan = authored_caption_plan();
+    let font = text::Font::from_widget(&window, false);
+    let measure = font.prepare(&plan).expect("caption plan contains text");
+    #[cfg(feature = "clipboard")]
+    let links = api::providers::links(&plan);
+    #[cfg(not(feature = "clipboard"))]
+    let links = api::desktop_links();
+    let mut host: Host = Host::boot_measured(plan, "/", (), (), (212, 300), links, Box::new(measure)).unwrap();
+    let initial = projected_caption_controls(&mut host);
+    let id = host.find("long-command").unwrap();
+    let command = initial.iter().find(|c| c.target.node == id).unwrap();
+    let owner = command.target;
+    let (tx, rx) = mpsc::channel();
+    let mut native = Native::create(
+        command, tx, Rc::new(Cell::new(0)), &Default::default(),
+        #[cfg(feature = "providers")]
+        &views::Registry::default(),
+    ).unwrap();
+    let button = native.widget.clone().downcast::<Button>().unwrap();
+    window.set_child(Some(&button));
+    window.present();
     let mut sources = raster::Sources::default();
     let mut measures = Vec::new();
-    for (width, count) in [(212, 0), (320, 1), (212, 2)] {
+    for (width, count) in [(212, 0), (320, 1), (480, 2), (212, 3)] {
         host.resize((width, 300)).unwrap();
         let controls = projected_caption_controls(&mut host);
         let command = controls.iter().find(|c| c.target.node == id).unwrap();
         assert_eq!(command.title, format!("{AUTHORED_LONG} {count}"));
         assert!(native.reusable(command) && !command.group);
+        assert_eq!(command.target, owner);
         native.apply(command, 0, &mut sources);
         button.allocate(command.rect.w, command.rect.h, -1, None);
-        assert!(button.child().is_none());
-        assert_eq!(button.accessible_role(), gtk4::AccessibleRole::Button);
         assert!(button.is_focusable() && button.is_sensitive());
-        let snapshot = gtk4::Snapshot::new();
-        window.snapshot_child(&button, &snapshot);
-        assert!(snapshot.to_node().is_some());
-        let witness = native::caption_witness(button.upcast_ref()).expect("actual snapshot");
-        assert_eq!(witness.target, command.target);
-        assert_eq!(witness.allocation, crate::Rect::new(0,0,button.width(),button.height()));
-        let paint = witness.paint;
+        let paint = authored_caption_snapshot(&window, &button, command);
         let rect = command.caption_box.unwrap().rect;
-        assert_eq!(paint.box_rect, rect);
-        assert!(!paint.ellipsized);
         for extent in [paint.ink, paint.logical] {
             assert!(extent.w > 0 && extent.h > 0);
             assert!(extent.x >= rect.x && extent.y >= rect.y, "{extent:?} in {rect:?}");
@@ -1664,7 +1718,12 @@ fn authored_text_only_pressable_snapshot_keeps_native_owner_and_wraps_inside_pad
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
-    assert!(measures[0] > measures[1] && measures[0] > 1);
-    assert_eq!(measures[0], measures[2]);
+    // The intermediate 320px width can still wrap in the real native font.
+    // Keep its complete extent/activation checks, and require a genuinely
+    // roomy 480px sample to reach one line before returning to 212px.
+    assert_eq!(measures[2], 1);
+    assert!(measures[0] > measures[2] && measures[0] > 1);
+    assert!(measures[2] <= measures[1] && measures[1] <= measures[0]);
+    assert_eq!(measures[0], measures[3]);
     window.close();
 }

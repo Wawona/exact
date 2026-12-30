@@ -145,6 +145,18 @@ pub(super) fn theme_row(skip: bool) -> f32 {
 }
 
 impl Font {
+    // Capture the native widget's typography once, before the worker starts.
+    // The GTK fixture uses this same source of measurement facts.
+    pub(super) fn from_widget(widget: &impl IsA<Widget>, skip_theme_row: bool) -> Self {
+        let row = theme_row(skip_theme_row);
+        let context = widget.pango_context();
+        Self {
+            row,
+            round: context.is_round_glyph_positions(),
+            description: context.font_description().unwrap_or_default().to_string(),
+        }
+    }
+
     pub(super) fn prepare(&self, plan: &exact_plan::Plan) -> Option<Measurer> {
         use exact_schema::NodeType;
         plan.nodes

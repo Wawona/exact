@@ -1113,15 +1113,7 @@ async fn session(
         let _ = close.unbounded_send(Ok(()));
         glib::Propagation::Stop
     });
-    let font = text::Font {
-        row: text::theme_row(options.skip_theme_row),
-        round: window.pango_context().is_round_glyph_positions(),
-        description: window
-            .pango_context()
-            .font_description()
-            .unwrap_or_default()
-            .to_string(),
-    };
+    let font = text::Font::from_widget(&window, options.skip_theme_row);
     #[cfg(feature = "activities")]
     let companion = options
         .activities
