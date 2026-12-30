@@ -1513,3 +1513,158 @@ fn seeded_route_sheet_projects_native_modal_controls() {
         .iter()
         .all(|c| c.target.node != add || (!c.modal && !c.enabled)));
 }
+
+const AUTHORED_LONG: &str = "Sichere verschlüsselte Verbindung öffnen";
+
+fn authored_caption_plan() -> exact_plan::Plan {
+    contract::compile(
+        r#"component App:
+  state n = 0
+  action advance:
+    n = n + 1
+  view:
+    column width="100%":
+      button appearance="none" press=advance width="100%" box-sizing="border-box" padding="7px 16px" background-color="AccentColor" display="flex" flex-direction="column" testId="long-command":
+        text `Sichere verschlüsselte Verbindung öffnen ${n}` font="-exact-subheadline" color="AccentColorText" testId="long-caption"
+      button appearance="none" press=advance width="100%" padding="5px 12px" disabled=true testId="disabled-command":
+        text "Disabled command" testId="disabled-caption"
+      button appearance="none" press=advance width="100%" testId="rtl-command":
+        text "שלום" testId="rtl-caption"
+      button "Native command" press=advance testId="ordinary-command"
+      button appearance="none" press=advance display="flex" gap=4 testId="icon-command":
+        image "symbol:add" width=12 height=12 alt="" testId="icon"
+        text "Icon command" testId="icon-caption"
+"#,
+    ).unwrap()
+}
+
+fn projected_caption_controls(host: &mut Host) -> Vec<Control> {
+    host.frame().unwrap();
+    project::<false>(
+        &mut Vec::new(), &host.surface(), None, &Visits::default(), false,
+        &HashMap::new(), Pictures::default(),
+        #[cfg(feature = "world-trial")]
+        &mut Receipt::default(),
+    ).unwrap().1
+}
+
+#[test]
+fn authored_text_only_pressable_keeps_scalar_owner_geometry_and_dynamic_caption() {
+    let mut host: Host = Host::boot(authored_caption_plan(), "/", (), (), (320, 300)).unwrap();
+    let mut previous = None;
+    let mut widths = Vec::new();
+    for (width, count) in [(320, 0), (212, 1), (320, 2)] {
+        host.resize((width, 300)).unwrap();
+        let controls = projected_caption_controls(&mut host);
+        let find = |id| {
+            let node = host.find(id).unwrap();
+            let mut found = controls.iter().filter(|c| c.target.node == node);
+            let control = found.next().expect("one real projected control");
+            assert!(found.next().is_none());
+            control
+        };
+        let command = find("long-command");
+        assert_eq!(command.kind, Kind::Pressable);
+        assert_eq!(command.role, exact_scene::Role::Button);
+        assert!(!command.group && command.enabled && !command.hidden);
+        assert_eq!(command.title, format!("{AUTHORED_LONG} {count}"));
+        assert_eq!(command.name, command.title);
+        assert_eq!(command.runs.len(), 1);
+        let child = host.find("long-caption").unwrap();
+        assert!(!controls.iter().any(|c| c.target.node == child), "no second owner");
+        let raw = &host.snapshot().item(child).unwrap().node;
+        let box_rect = command.caption_box.unwrap().rect;
+        assert_eq!(box_rect, crate::Rect::snap(raw.x, raw.y, raw.width, raw.height));
+        assert_eq!((box_rect.x, box_rect.y), (16, 7));
+        assert!(box_rect.w > 0 && box_rect.h > 0);
+        assert!(box_rect.x + box_rect.w <= command.rect.w - 16);
+        assert!(box_rect.y + box_rect.h <= command.rect.h - 7);
+        widths.push(box_rect.w);
+        if let Some(old) = previous { assert_eq!(command.target, old); }
+        previous = Some(command.target);
+        let disabled = find("disabled-command");
+        assert!(!disabled.group && !disabled.enabled && disabled.caption_box.is_some());
+        let rtl = find("rtl-command");
+        assert_eq!(rtl.title, "שלום");
+        assert!(!rtl.group && rtl.caption_box.is_some());
+        assert_eq!(find("ordinary-command").kind, Kind::Button);
+        assert!(find("ordinary-command").caption_box.is_none());
+        let icon = find("icon-command");
+        assert!(icon.group && icon.caption_box.is_none());
+        assert_eq!(find("icon-caption").parent, Some(icon.target));
+        host.press(command.target.node).unwrap();
+    }
+    assert!(widths[0] > widths[1]);
+    assert_eq!(widths[0], widths[2]);
+}
+
+#[gtk4::test]
+#[ignore = "requires a GTK display"]
+fn authored_text_only_pressable_snapshot_keeps_native_owner_and_wraps_inside_padding() {
+    let mut host: Host = Host::boot(authored_caption_plan(), "/", (), (), (212, 300)).unwrap();
+    let initial = projected_caption_controls(&mut host);
+    let id = host.find("long-command").unwrap();
+    let command = initial.iter().find(|c| c.target.node == id).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut native = Native::create(
+        command, tx, Rc::new(Cell::new(0)), &Default::default(),
+        #[cfg(feature = "providers")]
+        &views::Registry::default(),
+    ).unwrap();
+    let button = native.widget.clone().downcast::<Button>().unwrap();
+    let window = Window::builder().child(&button).build();
+    window.present();
+    let mut sources = raster::Sources::default();
+    let mut measures = Vec::new();
+    for (width, count) in [(212, 0), (320, 1), (212, 2)] {
+        host.resize((width, 300)).unwrap();
+        let controls = projected_caption_controls(&mut host);
+        let command = controls.iter().find(|c| c.target.node == id).unwrap();
+        assert_eq!(command.title, format!("{AUTHORED_LONG} {count}"));
+        assert!(native.reusable(command) && !command.group);
+        native.apply(command, 0, &mut sources);
+        button.allocate(command.rect.w, command.rect.h, -1, None);
+        assert!(button.child().is_none());
+        assert_eq!(button.accessible_role(), gtk4::AccessibleRole::Button);
+        assert!(button.is_focusable() && button.is_sensitive());
+        let snapshot = gtk4::Snapshot::new();
+        window.snapshot_child(&button, &snapshot);
+        assert!(snapshot.to_node().is_some());
+        let witness = native::caption_witness(button.upcast_ref()).expect("actual snapshot");
+        assert_eq!(witness.target, command.target);
+        assert_eq!(witness.allocation, crate::Rect::new(0,0,button.width(),button.height()));
+        let paint = witness.paint;
+        let rect = command.caption_box.unwrap().rect;
+        assert_eq!(paint.box_rect, rect);
+        assert!(!paint.ellipsized);
+        for extent in [paint.ink, paint.logical] {
+            assert!(extent.w > 0 && extent.h > 0);
+            assert!(extent.x >= rect.x && extent.y >= rect.y, "{extent:?} in {rect:?}");
+            assert!(extent.x+extent.w <= rect.x+rect.w && extent.y+extent.h <= rect.y+rect.h,
+                "{extent:?} in {rect:?}");
+        }
+        measures.push(paint.lines);
+        // GTK's real activation entry point changes the actual authored state.
+        // A synthetic click or direct test-only state mutation would not prove
+        // the retained Button is still the action owner after a resize.
+        assert!(button.grab_focus());
+        assert!(button.activate());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let context = glib::MainContext::default();
+        loop {
+            while context.pending() { context.iteration(false); }
+            if let Ok(action) = rx.try_recv() {
+                let Action::Press(t) = action else { panic!("unexpected native action") };
+                assert_eq!(t, command.target);
+                assert!(rx.try_recv().is_err(), "duplicate activation");
+                host.press(t.node).unwrap();
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "native activation never arrived");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert!(measures[0] > measures[1] && measures[0] > 1);
+    assert_eq!(measures[0], measures[2]);
+    window.close();
+}

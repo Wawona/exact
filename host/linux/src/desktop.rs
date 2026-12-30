@@ -133,6 +133,7 @@ struct GroundData {
     first: Cell<bool>,
     aim: RefCell<Vec<native::aim::Request>>,
     geometry_trace: RefCell<Option<Box<geometry_trace::Pending>>>,
+    native_scroll_trace: RefCell<Option<Box<geometry_trace::Pending>>>,
 }
 
 #[glib::object_subclass]
@@ -686,6 +687,8 @@ impl WindowState {
             update(mounts, order, frame.receipt);
         }
         self.ground.set_size_request(extent.0, extent.1);
+        // Retire the previous immutable trace before projecting a new worker receipt.
+        ground.native_scroll_trace.take();
         ground.geometry_trace.replace(geometry_trace::capture(frame.receipt.id, &self.window, &self.body, self.widgets.iter().map(|(t,n)|(*t,&n.widget))));
         ground.drawn.set(false);
         let receipt = Some(frame.receipt.id);
@@ -1244,7 +1247,9 @@ async fn session(
             // Observe the allocation that just painted, before aim can request
             // a new scroll allocation. The pending receipt remains untouched.
             if let Some(receipt) = clock.pending.get() {
-                if let Some(trace) = clock.geometry_trace.take() { (*trace).painted(receipt); }
+                if let Some(trace) = clock.geometry_trace.take() {
+                    if trace.painted(receipt) { clock.native_scroll_trace.replace(Some(trace)); }
+                }
             }
             // Scroll only once GTK has allocated the target in this revision.
             native::aim::run(clock.aim.take());
@@ -1268,6 +1273,11 @@ async fn session(
                     println!("ready")
                 }
             }
+        }
+        // Native adjustment-only scrolling is not a worker revision. Observe
+        // the actual GTK after-paint independently and never emit Presented.
+        if let Some(trace) = clock.native_scroll_trace.borrow().as_ref() {
+            trace.native_scroll_painted();
         }
     });
     #[cfg(feature = "origin")]

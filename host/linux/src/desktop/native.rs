@@ -149,7 +149,10 @@ glib::wrapper! {
 struct PressableData {
     click: std::cell::OnceCell<Box<dyn Fn(&Button)>>,
     fill: Cell<u32>,
-    caption: RefCell<Option<(String, pango::AttrList, Option<text::Run>)>>,
+    caption: RefCell<Option<(String, pango::AttrList, Option<text::Run>, Option<text::CaptionBox>)>>,
+    caption_witness: RefCell<Option<Box<CaptionWitness>>>,
+    caption_owner: Cell<Option<Target>>,
+    caption_native_epoch: Cell<Option<(u64, u64)>>,
 }
 
 #[glib::object_subclass]
@@ -182,9 +185,17 @@ impl WidgetImpl for PressableData {
         self.parent_snapshot(snapshot);
         // Rows can leave the list before GTK draws them. Shape text only here.
         let caption = self.caption.borrow();
-        let Some((text, attrs, _)) = caption.as_ref() else {
+        let Some((text, attrs, _, authored)) = caption.as_ref() else {
             return;
         };
+        if let Some(authored) = authored {
+            let measured = text::draw_authored_caption(&*w, snapshot, *authored, text, attrs, &w.style_context().color());
+            if geometry_trace::caption_enabled() {
+                self.caption_witness.replace(measured.and_then(|paint| self.caption_owner.get().map(|target|
+                    Box::new(CaptionWitness { target, allocation: rect, paint, native_epoch: self.caption_native_epoch.get() }))));
+            }
+            return;
+        }
         let layout = w.create_pango_layout(Some(text));
         layout.set_attributes(Some(attrs));
         layout.set_ellipsize(pango::EllipsizeMode::End);
@@ -222,10 +233,45 @@ pub(super) fn solid(c: &Control) -> Option<u32> {
         .map(|p| p.background_light)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CaptionWitness {
+    pub target: Target,
+    pub allocation: crate::Rect,
+    pub paint: text::CaptionPaint,
+    pub native_epoch: Option<(u64, u64)>,
+}
+pub(super) fn caption_witness(w: &Widget) -> Option<CaptionWitness> {
+    let button = w.downcast_ref::<Pressable>()?;
+    button.imp().caption_witness.borrow().as_deref().copied()
+}
+
+// Opt-in diagnostic only. Require an actual native snapshot after the
+// native adjustment change rather than reusing an earlier render-node witness.
+pub(super) fn refresh_caption_witness(w: &Widget, target: Target, id: u64, epoch: u64) -> bool {
+    let Some(button) = w.downcast_ref::<Pressable>() else { return false; };
+    let data = button.imp();
+    if data.caption_owner.get() != Some(target) || !w.is_mapped() || !w.is_visible()
+        || !data.caption.borrow().as_ref().is_some_and(|(_, _, _, authored)| authored.is_some()) {
+        return false;
+    }
+    data.caption_native_epoch.set(Some((id, epoch)));
+    data.caption_witness.take();
+    w.queue_draw();
+    true
+}
+
 impl Pressable {
     fn update_caption(&self, c: &Control, sources: &mut raster::Sources) -> bool {
-        let caption = &self.imp().caption;
+        let data = self.imp();
+        let caption = &data.caption;
+        if data.caption_owner.replace(Some(c.target)) != Some(c.target) {
+            data.caption_native_epoch.take();
+            data.caption_witness.take();
+            self.queue_draw();
+        }
         if !plain_caption(c) {
+            data.caption_native_epoch.take();
+            data.caption_witness.take();
             if caption.take().is_some() {
                 self.queue_draw();
             }
@@ -236,10 +282,12 @@ impl Pressable {
         }
         let run = c.runs.first().filter(|_| c.runs.len() == 1).copied();
         let attrs = LazyCell::new(|| sources.caption(c, run));
-        if !caption.borrow().as_ref().is_some_and(|(title, list, old)| {
-            *title == c.title && (run.is_some() && run == *old || list == &*attrs)
+        if !caption.borrow().as_ref().is_some_and(|(title, list, old, authored)| {
+            *title == c.title && *authored == c.caption_box && (run.is_some() && run == *old || list == &*attrs)
         }) {
-            caption.replace(Some((c.title.clone(), attrs.clone(), run)));
+            data.caption_native_epoch.take();
+            data.caption_witness.take();
+            caption.replace(Some((c.title.clone(), attrs.clone(), run, c.caption_box)));
             self.queue_draw();
         }
         true

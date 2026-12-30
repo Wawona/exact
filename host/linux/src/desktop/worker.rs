@@ -47,6 +47,7 @@ pub(super) struct Control {
     pub enabled: bool,
     pub title: String,
     pub runs: Vec<text::Run>,
+    pub caption_box: Option<text::CaptionBox>,
     pub name: String,
     pub meta: exact_core_engine::TerminalNodeMeta,
     pub menu: Option<Box<layers::Command>>,
@@ -472,6 +473,7 @@ fn project<const MOTION: bool>(
                 .as_ref()
                 .is_some_and(|name| panes.contains(name));
         let mut runs = Vec::new();
+        let mut caption_box = None;
         let mut caption = || {
             if let Some(&child) = item.children.first() {
                 let mut text = String::new();
@@ -532,6 +534,14 @@ fn project<const MOTION: bool>(
                 if paint::single_caption(scene,node) =>
             {
                 delegated.extend(item.children.iter().copied());
+                // Keep the native button and its row pool; retain the exact
+                // authored one-text-child layout instead of stretching its ink
+                // to the whole button. Compound/menu captions keep their owner.
+                if role == Role::Button {
+                    if let [child] = item.children.as_slice() {
+                        caption_box = text::CaptionBox::read(scene, companion, *child);
+                    }
+                }
                 let title = caption();
                 if role==Role::Menuitem && scene.row::<exact_scene::Label>(node).is_none() {
                     name=item.children.iter().filter(|&&id|scene.row::<Authored>(id).is_none_or(|(a,_)|a.state & state::HIDDEN ==0))
@@ -737,6 +747,7 @@ fn project<const MOTION: bool>(
             rect,
             title,
             runs,
+            caption_box,
             name,
             parent,
             role,
@@ -804,6 +815,9 @@ fn project<const MOTION: bool>(
             .iter_mut()
             .filter(|c| c.modal && c.parent.is_none())
         {
+            // Alert actions have a deliberately host-owned full-row box.
+            // Their previous authored child rectangle is no longer applicable.
+            c.caption_box = None;
             c.rect = Rect {
                 x: 0,
                 y,

@@ -416,6 +416,120 @@ pub(super) fn attrs(c: &Control) -> pango::AttrList {
     attrs
 }
 
+/// The direct native Button snapshot may delegate a single authored Text child,
+/// but the child's geometry and paragraph policy still belong to that child.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CaptionBox {
+    pub rect: crate::Rect,
+    wrap: bool,
+    clamp: u32,
+    balance: bool,
+    alignment: u32,
+    rtl: Option<bool>,
+}
+impl CaptionBox {
+    pub fn read(
+        scene: &exact_scene::Snapshot,
+        companion: &exact_core_engine::TerminalCompanion,
+        child: u32,
+    ) -> Option<Self> {
+        let item = scene.item(child)?;
+        scene.row::<Text>(child)?;
+        if !item.children.is_empty() { return None; }
+        let m = companion.nodes.get(&child)?;
+        let face = m.paragraph.unwrap_or_default();
+        let n = &item.node;
+        Some(Self {
+            rect: crate::Rect::snap(n.x, n.y, n.width, n.height),
+            wrap: !matches!(m.white_space, 1 | 2),
+            clamp: face.clamp,
+            balance: face.balance,
+            alignment: scene.row::<exact_scene::TextStyle>(child).map_or(0, |(s, _)| s.alignment),
+            rtl: face.rtl,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CaptionPaint {
+    pub box_rect: crate::Rect,
+    pub ink: crate::Rect,
+    pub logical: crate::Rect,
+    pub lines: i32,
+    pub ellipsized: bool,
+}
+
+pub(super) fn draw_authored_caption(
+    widget: &impl IsA<Widget>,
+    snapshot: &gtk4::Snapshot,
+    authored: CaptionBox,
+    title: &str,
+    attrs: &pango::AttrList,
+    ink: &gdk::RGBA,
+) -> Option<CaptionPaint> {
+    let rect = authored.rect;
+    if rect.w <= 0 || rect.h <= 0 { return None; }
+    let base = widget.pango_context().base_dir();
+    let base_rtl = matches!(base, pango::Direction::Rtl | pango::Direction::WeakRtl);
+    let rtl = authored.rtl.unwrap_or_else(|| match pango::find_base_dir(title) {
+        pango::Direction::Rtl => true,
+        pango::Direction::Ltr => false,
+        _ => base_rtl,
+    });
+    // Preserve the common native row layout/cache path without allocating a
+    // second context. For a different authored direction use a private context
+    // instead of mutating the one shared by the widget.
+    let layout = if rtl == base_rtl && authored.rtl.is_none() {
+        widget.create_pango_layout(Some(title))
+    } else {
+        let context = widget.create_pango_context();
+        context.set_base_dir(if rtl { pango::Direction::Rtl } else { pango::Direction::Ltr });
+        let layout = pango::Layout::new(&context);
+        layout.set_text(title);
+        layout
+    };
+    layout.set_attributes(Some(attrs));
+    layout.set_auto_dir(false);
+    let align = crate::font::xalign(authored.alignment, rtl);
+    layout.set_alignment(if align == 0.5 {
+        pango::Alignment::Center
+    } else if align == 0. {
+        pango::Alignment::Left
+    } else {
+        pango::Alignment::Right
+    });
+    layout.set_width(units(rect.w as f32));
+    layout.set_wrap(pango::WrapMode::WordChar);
+    if authored.balance && authored.wrap && authored.clamp == 0 {
+        balanced(&layout, rect.w);
+    }
+    if authored.clamp != 0 || !authored.wrap {
+        let lines = if authored.wrap { authored.clamp.max(1) } else { 1 };
+        layout.set_height(-(lines.min(i32::MAX as u32) as i32));
+        layout.set_ellipsize(pango::EllipsizeMode::End);
+    }
+    let (i, l) = layout.pixel_extents();
+    let width = (layout.width() / pango::SCALE).max(1);
+    let x = rect.x + ((rect.w - width).max(0) as f32 * align).round() as i32;
+    let y = rect.y + (rect.h - l.height()).div_euclid(2) - l.y();
+    let translated = |r: pango::Rectangle| crate::Rect::new(x+r.x(), y+r.y(), r.width(), r.height());
+    // Log/verify the full pre-clip extent, not the artificially clipped glyphs.
+    let measured = CaptionPaint {
+        box_rect: rect,
+        ink: translated(i),
+        logical: translated(l),
+        lines: layout.line_count(),
+        ellipsized: layout.is_ellipsized(),
+    };
+    snapshot.save();
+    snapshot.push_clip(&graphene::Rect::new(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32));
+    snapshot.translate(&graphene::Point::new(x as f32, y as f32));
+    snapshot.append_layout(&layout, ink);
+    snapshot.pop();
+    snapshot.restore();
+    Some(measured)
+}
+
 pub(super) fn draw_caption(
     snapshot: &gtk4::Snapshot,
     rect: crate::Rect,
