@@ -353,7 +353,7 @@ impl Session {
         inputs: BootInputs<'_>,
     ) -> Result<Self, String> {
         let BootInputs { kept, ibc, .. } = inputs;
-        #[cfg(any(exact_page, not(exact_core_product)))]
+        // Host identity is independent of the optional window-visibility resource.
         engine.set_host_platform(inputs.is_watch.then_some("wearos"));
         #[cfg(any(exact_wall_clock, not(exact_core_product)))]
         let wall_clock = wall_clock::launch_facts(&mut engine, inputs.wall_clock);
