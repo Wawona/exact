@@ -47,9 +47,13 @@ final class SearchResultsController: UITableViewController {
     let cell = tableView.dequeueReusableCell(withIdentifier: "hit", for: indexPath)
     var config = cell.defaultContentConfiguration()
     config.text = filtered[indexPath.row]
+    config.textProperties.font = .preferredFont(forTextStyle: .body)
+    config.directionalLayoutMargins = NSDirectionalEdgeInsets(
+      top: 10, leading: 16, bottom: 10, trailing: 16)
     cell.contentConfiguration = config
     cell.configurationUpdateHandler = { cell, state in
       guard var next = cell.contentConfiguration as? UIListContentConfiguration else { return }
+      next.textProperties.font = .preferredFont(forTextStyle: .body)
       next.textProperties.color = state.isFocused ? .black : .white
       cell.contentConfiguration = next
     }
@@ -69,6 +73,9 @@ final class SearchFocusController: UIViewController, UISearchResultsUpdating {
   override func viewDidLoad() {
     super.viewDidLoad()
     title = "Search"
+    navigationItem.titleView = StockTVChrome.compactTitleView("Search")
+    StockTVChrome.applyNavChrome(navigationController)
+    view.backgroundColor = .black
 
     let search = UISearchController(searchResultsController: results)
     search.searchResultsUpdater = self

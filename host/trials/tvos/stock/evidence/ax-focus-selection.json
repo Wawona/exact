@@ -2,10 +2,10 @@
   "elements" : [
     {
       "frame" : {
-        "h" : 282,
-        "w" : 1664,
-        "x" : 128,
-        "y" : 350
+        "h" : 143,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 326
       },
       "id" : "detail.body",
       "isAccessibilityElement" : false,

@@ -19,6 +19,8 @@ final class SelectionDetailController: UIViewController {
   override func viewDidLoad() {
     super.viewDidLoad()
     title = titleText
+    navigationItem.titleView = StockTVChrome.compactTitleView(titleText)
+    StockTVChrome.applyNavChrome(navigationController)
 
     view.backgroundColor = .black
     let label = UILabel()
@@ -27,15 +29,16 @@ final class SelectionDetailController: UIViewController {
     // TV default chrome is dark; light primary text for reading distance.
     label.textColor = .white
     label.numberOfLines = 0
-    label.font = .preferredFont(forTextStyle: .title3)
+    label.font = .preferredFont(forTextStyle: .body)
     label.accessibilityIdentifier = "detail.body"
     label.accessibilityLabel = detail
     view.addSubview(label)
 
     NSLayoutConstraint.activate([
-      label.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 48),
-      label.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -48),
-      label.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 48),
+      label.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 160),
+      label.trailingAnchor.constraint(
+        equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -160),
+      label.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 24),
     ])
   }
 }

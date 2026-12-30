@@ -2,10 +2,10 @@
   "elements" : [
     {
       "frame" : {
-        "h" : 116,
-        "w" : 1728,
-        "x" : 96,
-        "y" : 771.5
+        "h" : 105,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 695
       },
       "id" : "machine.lab",
       "isAccessibilityElement" : false,
@@ -13,10 +13,10 @@
     },
     {
       "frame" : {
-        "h" : 116,
-        "w" : 1728,
-        "x" : 96,
-        "y" : 641.5
+        "h" : 105,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 576
       },
       "id" : "machine.laptop",
       "isAccessibilityElement" : false,
@@ -24,10 +24,10 @@
     },
     {
       "frame" : {
-        "h" : 116,
-        "w" : 1728,
-        "x" : 96,
-        "y" : 511.5
+        "h" : 105,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 457
       },
       "id" : "machine.desk",
       "isAccessibilityElement" : false,
@@ -35,10 +35,10 @@
     },
     {
       "frame" : {
-        "h" : 116,
-        "w" : 1728,
-        "x" : 96,
-        "y" : 381.5
+        "h" : 105,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 338
       },
       "id" : "machine.apple-container",
       "isAccessibilityElement" : false,
@@ -46,10 +46,10 @@
     }
   ],
   "focusedFrame" : {
-    "h" : 116,
-    "w" : 1728,
-    "x" : 96,
-    "y" : 381.5
+    "h" : 105,
+    "w" : 1440,
+    "x" : 240,
+    "y" : 338
   },
   "focusedId" : "machine.apple-container",
   "focusedLabel" : "Apple Container, Apple Container · bridge, Container",

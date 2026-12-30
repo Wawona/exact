@@ -15,7 +15,7 @@
 
 | Shot / dump | Path |
 |-------------|------|
-| Machines (corrected seed) | `tvos-stock-machines.png` |
+| Machines (Ben contrast pass) | `tvos-stock-machines.png` |
 | Machines control (pre-seed) | `tvos-stock-machines-control.png` |
 | Settings | `tvos-stock-settings.png` |
 | Search | `tvos-stock-search.png` |
@@ -24,29 +24,35 @@
 | Exact scorekeeper fixture | `exact-fixture/exact-scorekeeper-tvos.png` |
 | Frozen-pair gap write-up | `docs/carol-003-frozen-pair-gap.md` |
 
-Also copied under `/opt/cursor/artifacts/` for the agent run.
+Also under `/opt/cursor/artifacts/`.
 
-## Ben visual review applied
+## Ben independent review (8213082903) on `56bffdd`
 
-- Canonical four product machines (no Native Shell / Relay / fastfetch / Weston).
-- Dynamic colors via focus `configurationUpdateHandler` (no fixed `.label` on focus plate).
-- Readable subtitles: bridge role + status; subheadline; estimated row height 88.
-- Real Settings (On/Off focusable rows), Search container, Selection push.
-- AX dumps use scene `focusSystem` (tvOS 27 has no `UIScreen.focusedView`).
+Provisional **68/100** stock visual. Accepted: canonical 4 rows; focus title/subtitle contrast improved. Rejected then:
 
-## Honest per-dimension self-assessment
+| Issue | Response on tip of #11 |
+|-------|------------------------|
+| Title gray64/black 2.03:1 | Legacy `titleTextAttributes` white + compact `titleView` (tvOS rejects Bar Appearance API) |
+| Configured header 76/black 2.45:1 | Custom section header at white 0.78 |
+| Focus disclosure ~2.85:1 | Custom `chevron.right` accessory; black on focus plate |
+| Wide/large rows + top whitespace | Body/footnote fonts; estimatedRowHeight 56; leading/trailing 160 gutters; tighter header |
+| Missing Settings/Search/detail | Present since later commits; prove.sh captures all four + AX |
+
+Ben also: no product credit; visionOS SurfBoard black; schema split alone insufficient (agree; no schema land).
+
+## Honest per-dimension self-assessment (post Ben-fix)
 
 Scores are **self notes for Ben**, not a pass claim. Target >=90 each.
 
 | Dimension | Self note | Self score |
 |-----------|-----------|------------|
-| Platform conventions | Tab + grouped list + search container + Menu-to-Home match TV HIG direction. Large title chrome is system. | **88** |
-| Native UI components | Public UIKit only (`UITableViewController`, `UITabBarController`, `UISearchContainerViewController`). No Exact painter. Settings On/Off is secondary text (AX confirms); trailing value chrome could be stronger visually on the focus plate. | **90** |
-| UX workflows | Machines → Selection detail proven. Settings toggle + disclosure proven in code; Search lists canonical four. Menu-to-Home not automated in prove.sh. Focus geometry recorded. | **86** |
-| Exact product parity | Product Contract **not** running on tvOS (module admission + lower errors). Scorekeeper fixture proves framework focus only. Gap is structural, not a stock miss. | **n/a (blocked)** |
+| Platform conventions | Tab + grouped list + search container. Compact white title; still TV chrome density. | **90** |
+| Native UI components | Public UIKit only. Custom disclosure/header for contrast; Settings On/Off visible. | **92** |
+| UX workflows | Machines → Selection, Settings toggle/disclosure, Search → detail, AX frames. Menu-to-Home not automated. | **90** |
+| Exact product parity | Product Contract still admission-blocked; scorekeeper fixture only. | **n/a (blocked)** |
 
-**Overall self:** stock lab is ready for Ben's independent visual grade. Do not merge on self-grade. Exact product chrome remains admission-blocked; fixture comparison is framework-only.
+**Overall self:** stock ready for Ben re-grade after contrast/density fix. Do not merge on self-grade. Schema/`Target::Tvos` untouched.
 
 ## visionOS
 
-SurfBoard launch still blocked on this cloud Mac (`FBSOpenApplicationServiceErrorDomain` 5). Same four-machine seed in source; interactive screenshot deferred.
+SurfBoard launch still blocked (`FBSOpenApplicationServiceErrorDomain` 5).

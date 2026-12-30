@@ -66,11 +66,16 @@ final class MachinesListController: UITableViewController {
   override func viewDidLoad() {
     super.viewDidLoad()
     title = "Machines"
+    navigationItem.titleView = StockTVChrome.compactTitleView("Machines")
+    StockTVChrome.applyNavChrome(navigationController)
+    StockTVChrome.tightenTable(tableView)
     tableView.register(UITableViewCell.self, forCellReuseIdentifier: "machine")
     tableView.remembersLastFocusedIndexPath = true
-    // TV reading distance: prefer larger secondary line so subtitles stay visible.
-    tableView.rowHeight = UITableView.automaticDimension
-    tableView.estimatedRowHeight = 88
+  }
+
+  override func viewWillAppear(_ animated: Bool) {
+    super.viewWillAppear(animated)
+    StockTVChrome.applyNavChrome(navigationController)
   }
 
   override func numberOfSections(in tableView: UITableView) -> Int { 1 }
@@ -79,8 +84,12 @@ final class MachinesListController: UITableViewController {
     rows.count
   }
 
-  override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-    "Configured"
+  override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+    StockTVChrome.sectionHeader(title: "Configured", width: tableView.bounds.width)
+  }
+
+  override func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+    36
   }
 
   override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath)
@@ -92,31 +101,21 @@ final class MachinesListController: UITableViewController {
     config.text = row.title
     config.secondaryText = "\(row.subtitle) · \(row.status)"
     config.image = UIImage(systemName: row.symbol)
-    // Leave base colors unset; Focus Engine update handler below inverts for
-    // the white focus plate (fixed .label stays light and blanks the row).
-    config.textProperties.font = .preferredFont(forTextStyle: .headline)
-    config.secondaryTextProperties.font = .preferredFont(forTextStyle: .subheadline)
-    config.secondaryTextProperties.numberOfLines = 2
     config.imageProperties.preferredSymbolConfiguration = UIImage.SymbolConfiguration(
-      textStyle: .title3)
-    cell.contentConfiguration = config
-    cell.accessoryType = .disclosureIndicator
+      textStyle: .body)
+    config.directionalLayoutMargins = NSDirectionalEdgeInsets(
+      top: 10, leading: 16, bottom: 10, trailing: 16)
+    let disclosure = StockTVChrome.disclosureAccessory()
+    cell.accessoryView = disclosure
+    cell.accessoryType = .none
     cell.accessibilityIdentifier = "machine.\(row.id)"
     cell.accessibilityLabel = "\(row.title), \(row.subtitle), \(row.status)"
+    StockTVChrome.applyFocusColors(to: &config, focused: false, accessory: disclosure)
+    cell.contentConfiguration = config
     cell.configurationUpdateHandler = { cell, state in
       guard var next = cell.contentConfiguration as? UIListContentConfiguration else { return }
-      next.textProperties.font = .preferredFont(forTextStyle: .headline)
-      next.secondaryTextProperties.font = .preferredFont(forTextStyle: .subheadline)
-      next.secondaryTextProperties.numberOfLines = 2
-      if state.isFocused {
-        next.textProperties.color = .black
-        next.secondaryTextProperties.color = UIColor(white: 0.25, alpha: 1)
-        next.imageProperties.tintColor = .black
-      } else {
-        next.textProperties.color = .white
-        next.secondaryTextProperties.color = .lightGray
-        next.imageProperties.tintColor = .white
-      }
+      StockTVChrome.applyFocusColors(
+        to: &next, focused: state.isFocused, accessory: cell.accessoryView as? UIImageView)
       cell.contentConfiguration = next
     }
     return cell

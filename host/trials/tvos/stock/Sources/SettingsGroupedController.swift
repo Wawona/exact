@@ -24,7 +24,15 @@ final class SettingsGroupedController: UITableViewController {
   override func viewDidLoad() {
     super.viewDidLoad()
     title = "Settings"
+    navigationItem.titleView = StockTVChrome.compactTitleView("Settings")
+    StockTVChrome.applyNavChrome(navigationController)
+    StockTVChrome.tightenTable(tableView)
     tableView.register(UITableViewCell.self, forCellReuseIdentifier: "settings")
+  }
+
+  override func viewWillAppear(_ animated: Bool) {
+    super.viewWillAppear(animated)
+    StockTVChrome.applyNavChrome(navigationController)
   }
 
   override func numberOfSections(in tableView: UITableView) -> Int {
@@ -39,19 +47,30 @@ final class SettingsGroupedController: UITableViewController {
     }
   }
 
-  override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+  override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+    let title: String
     switch Section(rawValue: section)! {
-    case .display: return "Display"
-    case .input: return "Input"
-    case .about: return "About"
+    case .display: title = "Display"
+    case .input: title = "Input"
+    case .about: title = "About"
     }
+    return StockTVChrome.sectionHeader(title: title, width: tableView.bounds.width)
+  }
+
+  override func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+    36
   }
 
   override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
     let cell = tableView.dequeueReusableCell(withIdentifier: "settings", for: indexPath)
     var config = cell.defaultContentConfiguration()
     cell.accessoryType = .none
+    cell.accessoryView = nil
     cell.selectionStyle = .default
+    config.directionalLayoutMargins = NSDirectionalEdgeInsets(
+      top: 10, leading: 16, bottom: 10, trailing: 16)
+
+    var accessory: UIImageView?
 
     switch Section(rawValue: indexPath.section)! {
     case .display:
@@ -60,21 +79,28 @@ final class SettingsGroupedController: UITableViewController {
         let state = showVirtualCursor ? "On" : "Off"
         config.text = "Show Virtual Cursor"
         config.secondaryText = state
-        cell.accessoryType = showVirtualCursor ? .checkmark : .none
+        if showVirtualCursor {
+          accessory = StockTVChrome.checkmarkAccessory()
+          cell.accessoryView = accessory
+        }
         cell.accessibilityIdentifier = "settings.cursor"
         cell.accessibilityLabel = "Show Virtual Cursor, \(state)"
       } else {
         let state = reduceMotion ? "On" : "Off"
         config.text = "Reduce Motion"
         config.secondaryText = state
-        cell.accessoryType = reduceMotion ? .checkmark : .none
+        if reduceMotion {
+          accessory = StockTVChrome.checkmarkAccessory()
+          cell.accessoryView = accessory
+        }
         cell.accessibilityIdentifier = "settings.motion"
         cell.accessibilityLabel = "Reduce Motion, \(state)"
       }
     case .input:
       config.text = "Remote mapping"
       config.secondaryText = "Siri Remote · Game Controller"
-      cell.accessoryType = .disclosureIndicator
+      accessory = StockTVChrome.disclosureAccessory()
+      cell.accessoryView = accessory
       cell.accessibilityIdentifier = "settings.remote"
       cell.accessibilityLabel = "Remote mapping, Siri Remote, Game Controller"
     case .about:
@@ -85,21 +111,12 @@ final class SettingsGroupedController: UITableViewController {
       cell.accessibilityLabel = "tvOS stock lab, CAROL-003 reference"
     }
 
-    config.textProperties.font = .preferredFont(forTextStyle: .headline)
-    config.secondaryTextProperties.font = .preferredFont(forTextStyle: .subheadline)
-    // Focus-safe colors via configurationUpdateHandler (not fixed .label).
+    StockTVChrome.applyFocusColors(to: &config, focused: false, accessory: accessory)
     cell.contentConfiguration = config
     cell.configurationUpdateHandler = { cell, state in
       guard var next = cell.contentConfiguration as? UIListContentConfiguration else { return }
-      next.textProperties.font = .preferredFont(forTextStyle: .headline)
-      next.secondaryTextProperties.font = .preferredFont(forTextStyle: .subheadline)
-      if state.isFocused {
-        next.textProperties.color = .black
-        next.secondaryTextProperties.color = UIColor(white: 0.25, alpha: 1)
-      } else {
-        next.textProperties.color = .white
-        next.secondaryTextProperties.color = .lightGray
-      }
+      StockTVChrome.applyFocusColors(
+        to: &next, focused: state.isFocused, accessory: cell.accessoryView as? UIImageView)
       cell.contentConfiguration = next
     }
     return cell
