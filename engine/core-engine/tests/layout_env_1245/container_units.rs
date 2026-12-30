@@ -697,6 +697,9 @@ component App:
             else:
               column navigationKey=`${e.id}` position="absolute" inset=0:
                 text "Leaf"
+      row role="tablist":
+        button "Catalog" role="tab" aria-controls="panel-catalog" aria-selected=(nav.tab == "catalog") press=openCatalog
+        button "Settings" role="tab" aria-controls="panel-settings" aria-selected=(nav.tab == "settings") press=openSettings
 "#;
     let plan = compile(source);
     assert_eq!(plan.route_splits.len(), 3);
