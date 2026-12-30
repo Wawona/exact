@@ -6,12 +6,12 @@
 
 | Field | Value |
 |-------|-------|
-| Exact pin | `26bc873f4128e42d4b4ea964e809fdea25fac940` |
 | Branch | `cursor/tvos-visionos-stock-lab-0b49` |
 | SDK | XRSimulator 27.2 / Xcode 27.2 |
 | Device | Apple Vision Pro `61AE9BD2-D56E-43F2-94E9-613B08E72EA4` |
-| Build | Succeeded (`ExactVisionOSStock.app`) |
-| Launch | Blocked: `FBSOpenApplicationServiceErrorDomain` code 5 (SurfBoard / system shell crash) |
+| Source | Same four catalog machines as tvOS stock, with tag, session, and pin |
+| Build | Succeeded earlier (`ExactVisionOSStock.app`) |
+| Launch | Blocked. Latest attempt: `simctl launch` hung. Earlier: `FBSOpenApplicationServiceErrorDomain` code 5 (SurfBoard / scene) |
 | Artifact | `visionos-stock-blocked.png` (black / no product UI) |
 
 ## Dimensions
@@ -19,7 +19,7 @@
 | Dimension | Status |
 |-----------|--------|
 | Platform conventions | Untested (launch blocked) |
-| Native UI components | Compile-only proof of UIKit split + hover APIs |
+| Native UI components | Source only. No interactive capture |
 | UX workflows | Untested |
 
-Honest blocker. No production-readiness claim.
+Honest blocker. No production-readiness claim. No gaze or window proof.

@@ -1,0 +1,154 @@
+{
+  "elements" : [
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 101,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 273.00999999999999
+      },
+      "id" : "machine.apple-container",
+      "isAccessibilityElement" : true,
+      "label" : "Apple Container, Apple Container · bridge, Container, tag lab, session Idle, pinned",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : true,
+      "frame" : {
+        "h" : 101,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 388.00999999999999
+      },
+      "id" : "machine.desk",
+      "isAccessibilityElement" : true,
+      "label" : "Desktop Linux, pairing helper · bridge, Helper, tag desktop, session Connected",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 101,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 503.00999999999999
+      },
+      "id" : "machine.laptop",
+      "isAccessibilityElement" : true,
+      "label" : "Travel laptop, wawona-bridge · socket, Bridge, tag travel, session Idle",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 101,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 618.00999999999999
+      },
+      "id" : "machine.lab",
+      "isAccessibilityElement" : true,
+      "label" : "Lab box, ssh · bridge advanced, SSH, tag lab, session Offline",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 149,
+        "x" : 697.5,
+        "y" : 65
+      },
+      "id" : "",
+      "isAccessibilityElement" : true,
+      "label" : "Machines",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 131,
+        "x" : 911.5,
+        "y" : 65
+      },
+      "id" : "",
+      "isAccessibilityElement" : true,
+      "label" : "Settings",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 115,
+        "x" : 1107.5,
+        "y" : 65
+      },
+      "id" : "",
+      "isAccessibilityElement" : true,
+      "label" : "Search",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 63.176992893218994,
+        "w" : 121.00000333786011,
+        "x" : 163.99999833106995,
+        "y" : 162.9115035533905
+      },
+      "id" : "machines.add",
+      "isAccessibilityElement" : true,
+      "label" : "Add",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 61.175112128257751,
+        "w" : 224.99998867511749,
+        "x" : 301.00000566244125,
+        "y" : 163.91244393587112
+      },
+      "id" : "machines.sort",
+      "isAccessibilityElement" : true,
+      "label" : "Sort: Pinned",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 61.247618913650513,
+        "w" : 217.99999952316284,
+        "x" : 542.00000023841858,
+        "y" : 163.87619054317474
+      },
+      "id" : "machines.pin",
+      "isAccessibilityElement" : true,
+      "label" : "Pin focused",
+      "type" : 9
+    }
+  ],
+  "focusedFrame" : {
+    "h" : 101,
+    "w" : 1440,
+    "x" : 240,
+    "y" : 388.00999999999999
+  },
+  "focusedId" : "machine.desk",
+  "focusedLabel" : "Desktop Linux, pairing helper · bridge, Helper, tag desktop, session Connected",
+  "source" : "xcui-independent",
+  "step" : "selection-back"
+}

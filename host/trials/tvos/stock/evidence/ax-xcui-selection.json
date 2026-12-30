@@ -1,0 +1,42 @@
+{
+  "elements" : [
+    {
+      "exists" : true,
+      "focused" : true,
+      "frame" : {
+        "h" : 62.776000618934631,
+        "w" : 133.00000131130219,
+        "x" : 235.99999934434891,
+        "y" : 316.11199969053268
+      },
+      "id" : "detail.back",
+      "isAccessibilityElement" : true,
+      "label" : "Back",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 143,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 397
+      },
+      "id" : "detail.body",
+      "isAccessibilityElement" : true,
+      "label" : "pairing helper · bridge\nHelper · desktop · Connected\n\nTrusted Linux desktop runs the pairing helper. Wayland guests stream over Wawona bridge.",
+      "type" : 48
+    }
+  ],
+  "focusedFrame" : {
+    "h" : 62.776000618934631,
+    "w" : 133.00000131130219,
+    "x" : 235.99999934434891,
+    "y" : 316.11199969053268
+  },
+  "focusedId" : "detail.back",
+  "focusedLabel" : "Back",
+  "source" : "xcui-independent",
+  "step" : "selection"
+}

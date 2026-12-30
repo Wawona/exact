@@ -7,3 +7,4 @@ score_link_rc=0
 score_launch=org.exact.trial.score
 fixture=exact-scorekeeper-tvos.png
 note=product blocked; scorekeeper framework-only fixture captured
+admission_rerun=2026-12-30 frozen pair tvos+ios still blocked

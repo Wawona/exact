@@ -1,7 +1,7 @@
 import UIKit
 
-/// Writes accessibility id + frame geometry for listed elements.
-/// Stock-lab evidence only (CAROL-003); not product Exact chrome.
+/// In-process geometry dump. Supplemental only. Independent AX evidence
+/// comes from the XCUI remote test (`ax-xcui-*.json`).
 ///
 /// Note: `UIScreen.focusedView` throws on tvOS 27+. Use the scene focus system.
 enum AXFocusDump {
@@ -19,6 +19,7 @@ enum AXFocusDump {
     }
 
     let payload: [String: Any] = [
+      "source": "in-process-supplemental",
       "tab": tab,
       "focusedId": focusedId,
       "focusedLabel": focusedLabel,
@@ -46,6 +47,7 @@ enum AXFocusDump {
         "label": view.accessibilityLabel as Any,
         "frame": frameDict(view.convert(view.bounds, to: nil)),
         "isAccessibilityElement": view.isAccessibilityElement,
+        "focused": view.isFocused,
       ])
     }
     for child in view.subviews {

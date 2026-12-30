@@ -10,10 +10,17 @@ final class SettingsGroupedController: UITableViewController {
 
   private var showVirtualCursor = false
   private var reduceMotion = false
+  private let defaults = UserDefaults.standard
 
   init() {
     // tvOS: .grouped is the stock style (.insetGrouped is iOS-only).
     super.init(style: .grouped)
+  }
+
+  override func loadView() {
+    let table = StockTVChrome.FocusTableView(frame: .zero, style: .grouped)
+    tableView = table
+    view = table
   }
 
   @available(*, unavailable)
@@ -24,14 +31,19 @@ final class SettingsGroupedController: UITableViewController {
   override func viewDidLoad() {
     super.viewDidLoad()
     title = "Settings"
-    navigationItem.titleView = StockTVChrome.compactTitleView("Settings")
-    StockTVChrome.applyNavChrome(navigationController)
+    showVirtualCursor = defaults.bool(forKey: "stock.settings.cursor")
+    reduceMotion = defaults.bool(forKey: "stock.settings.motion")
     StockTVChrome.tightenTable(tableView)
     tableView.register(UITableViewCell.self, forCellReuseIdentifier: "settings")
+    tableView.accessibilityIdentifier = "settings.list"
+    tableView.isAccessibilityElement = false
   }
 
   override func viewWillAppear(_ animated: Bool) {
     super.viewWillAppear(animated)
+    navigationController?.setNavigationBarHidden(false, animated: animated)
+    navigationItem.title = nil
+    navigationItem.titleView = StockTVChrome.compactTitleView("Settings")
     StockTVChrome.applyNavChrome(navigationController)
   }
 
@@ -83,8 +95,10 @@ final class SettingsGroupedController: UITableViewController {
           accessory = StockTVChrome.checkmarkAccessory()
           cell.accessoryView = accessory
         }
+        cell.isAccessibilityElement = true
         cell.accessibilityIdentifier = "settings.cursor"
         cell.accessibilityLabel = "Show Virtual Cursor, \(state)"
+        cell.accessibilityTraits = .button
       } else {
         let state = reduceMotion ? "On" : "Off"
         config.text = "Reduce Motion"
@@ -93,20 +107,25 @@ final class SettingsGroupedController: UITableViewController {
           accessory = StockTVChrome.checkmarkAccessory()
           cell.accessoryView = accessory
         }
+        cell.isAccessibilityElement = true
         cell.accessibilityIdentifier = "settings.motion"
         cell.accessibilityLabel = "Reduce Motion, \(state)"
+        cell.accessibilityTraits = .button
       }
     case .input:
       config.text = "Remote mapping"
       config.secondaryText = "Siri Remote · Game Controller"
       accessory = StockTVChrome.disclosureAccessory()
       cell.accessoryView = accessory
+      cell.isAccessibilityElement = true
       cell.accessibilityIdentifier = "settings.remote"
       cell.accessibilityLabel = "Remote mapping, Siri Remote, Game Controller"
+      cell.accessibilityTraits = .button
     case .about:
       config.text = "tvOS stock lab"
       config.secondaryText = "CAROL-003 reference"
       cell.selectionStyle = .none
+      cell.isAccessibilityElement = true
       cell.accessibilityIdentifier = "settings.about"
       cell.accessibilityLabel = "tvOS stock lab, CAROL-003 reference"
     }
@@ -128,8 +147,10 @@ final class SettingsGroupedController: UITableViewController {
     case .display:
       if indexPath.row == 0 {
         showVirtualCursor.toggle()
+        defaults.set(showVirtualCursor, forKey: "stock.settings.cursor")
       } else {
         reduceMotion.toggle()
+        defaults.set(reduceMotion, forKey: "stock.settings.motion")
       }
       tableView.reloadRows(at: [indexPath], with: .none)
     case .input:

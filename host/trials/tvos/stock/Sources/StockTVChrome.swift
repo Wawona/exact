@@ -2,6 +2,11 @@ import UIKit
 
 /// Shared TV stock chrome for CAROL-003 contrast / density (Ben visual review).
 enum StockTVChrome {
+  /// tvOS UITableView can become the focused item and swallow Up from the
+  /// first controls. Keep cells and toolbar buttons as the only focus targets.
+  final class FocusTableView: UITableView {
+    override var canBecomeFocused: Bool { false }
+  }
   /// Section headers / secondary chrome on black. Target >=7:1 (≈ white 0.78).
   static let headerOnBlack = UIColor(white: 0.78, alpha: 1)
   /// Unfocused subtitle on black (kept light for reading distance).
@@ -91,8 +96,52 @@ enum StockTVChrome {
     tableView.backgroundColor = .black
     tableView.rowHeight = UITableView.automaticDimension
     tableView.estimatedRowHeight = 56
+    tableView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 24, right: 0)
     // Narrow the TV list gutters so rows are not edge-to-edge stadiums.
     tableView.directionalLayoutMargins = NSDirectionalEdgeInsets(
       top: 0, leading: 160, bottom: 0, trailing: 160)
+  }
+
+  static func toolbarButton(title: String, id: String) -> UIButton {
+    let button = UIButton(type: .system)
+    button.setTitle(title, for: .normal)
+    button.setTitleColor(.white, for: .normal)
+    button.setTitleColor(.black, for: .focused)
+    button.titleLabel?.font = .preferredFont(forTextStyle: .body)
+    button.accessibilityIdentifier = id
+    button.accessibilityLabel = title
+    button.isAccessibilityElement = true
+    return button
+  }
+
+  /// tvOS search placeholder defaults near 2.45:1. Force a readable gray.
+  static func styleSearchBar(_ bar: UISearchBar) {
+    bar.accessibilityIdentifier = "search.bar"
+    bar.isAccessibilityElement = false
+    let placeholder = NSAttributedString(
+      string: bar.placeholder ?? "Machines",
+      attributes: [
+        .foregroundColor: UIColor(white: 0.78, alpha: 1),
+        .font: UIFont.preferredFont(forTextStyle: .title3),
+      ]
+    )
+    bar.barTintColor = .black
+    func paint(_ view: UIView) {
+      if let field = view as? UITextField {
+        field.attributedPlaceholder = placeholder
+        field.textColor = .white
+        field.accessibilityIdentifier = "search.field"
+        field.accessibilityLabel = "Search machines"
+        field.isAccessibilityElement = true
+      }
+      if let label = view as? UILabel {
+        let text = label.text ?? ""
+        if text == (bar.placeholder ?? "Machines") || text == "Machines" {
+          label.textColor = UIColor(white: 0.92, alpha: 1)
+        }
+      }
+      view.subviews.forEach(paint)
+    }
+    paint(bar)
   }
 }

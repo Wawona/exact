@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stock TV lab: build, launch Machines/Settings/Search, capture screenshots + AX dumps.
+# Stock TV lab: build, drive real remote via XCUITest, capture screenshots + independent AX.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode-27.2.app/Contents/Developer}"
@@ -40,6 +40,13 @@ fi
 test -n "$UDID"
 xcrun simctl bootstatus "$UDID" -b >/dev/null 2>&1 || true
 
+# Device Hub / Simulator window so XCUIRemote can target the TV.
+if [[ -d /Applications/Xcode-27.2.app/Contents/Applications/DeviceHub.app ]]; then
+  open /Applications/Xcode-27.2.app/Contents/Applications/DeviceHub.app || true
+elif [[ -d /Applications/Xcode-27.2.app/Contents/Developer/Applications/Simulator.app ]]; then
+  open /Applications/Xcode-27.2.app/Contents/Developer/Applications/Simulator.app || true
+fi
+
 DEST="platform=tvOS Simulator,id=$UDID"
 xcodebuild \
   -project ExactTvOSStock.xcodeproj \
@@ -48,7 +55,7 @@ xcodebuild \
   -derivedDataPath "$ROOT/build/DerivedData" \
   -configuration Debug \
   CODE_SIGNING_ALLOWED=NO \
-  build
+  build-for-testing
 
 APP="$(find "$ROOT/build/DerivedData" -name 'ExactTvOSStock.app' -type d | head -1)"
 test -n "$APP"
@@ -56,53 +63,87 @@ BUNDLE=dev.exact.trial.tvos.stock
 xcrun simctl uninstall "$UDID" "$BUNDLE" || true
 xcrun simctl install "$UDID" "$APP"
 
-capture_tab() {
-  local tab="$1"
-  local shot="$2"
-  xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
-  sleep 1
-  local pid
-  pid="$(xcrun simctl launch "$UDID" "$BUNDLE" -StockTab "$tab" | awk '{print $NF}')"
-  echo "launched tab=$tab pid=$pid"
-  # Wait until AX dump exists (app stayed alive) or timeout.
-  local container="" ax=""
-  for _ in $(seq 1 20); do
-    sleep 0.5
-    container="$(xcrun simctl get_app_container "$UDID" "$BUNDLE" data 2>/dev/null || true)"
-    ax="$container/Documents/ax-focus-$tab.json"
-    if [[ -n "$container" && -f "$ax" ]]; then
-      break
-    fi
-    # Confirm process still alive
-    if [[ -n "$pid" ]] && ! xcrun simctl spawn "$UDID" launchctl print "ui/$pid" >/dev/null 2>&1; then
-      # soft check: list processes
-      if ! xcrun simctl spawn "$UDID" launchctl list 2>/dev/null | rg -q "$BUNDLE|ExactTvOSStock"; then
-        echo "app_died_before_ax tab=$tab" >&2
-        break
-      fi
-    fi
-  done
-  xcrun simctl io "$UDID" screenshot "$EVIDENCE/$shot"
-  cp -f "$EVIDENCE/$shot" "$ARTIFACTS/$shot"
-  if [[ -n "$container" && -f "$container/Documents/ax-focus-$tab.json" ]]; then
-    cp -f "$container/Documents/ax-focus-$tab.json" "$EVIDENCE/ax-focus-$tab.json"
-    cp -f "$EVIDENCE/ax-focus-$tab.json" "$ARTIFACTS/ax-focus-$tab.json"
-    echo "ax=$EVIDENCE/ax-focus-$tab.json"
-  else
-    echo "ax_missing tab=$tab container=$container" >&2
-  fi
-  echo "screenshot=$EVIDENCE/$shot"
+shot_for() {
+  local step="$1"
+  local name
+  case "$step" in
+    machines) name=tvos-stock-machines.png ;;
+    selection) name=tvos-stock-selection.png ;;
+    settings) name=tvos-stock-settings.png ;;
+    search) name=tvos-stock-search.png ;;
+    search-filter) name=tvos-stock-search-filter.png ;;
+    settings-persist) name=tvos-stock-settings-persist.png ;;
+    selection-back) name=tvos-stock-selection-back.png ;;
+    search-back) name=tvos-stock-search-back.png ;;
+    *) name="tvos-stock-$step.png" ;;
+  esac
+  xcrun simctl io "$UDID" screenshot "$EVIDENCE/$name"
+  cp -f "$EVIDENCE/$name" "$ARTIFACTS/$name"
+  echo "screenshot=$EVIDENCE/$name step=$step"
 }
 
-# Keep prior Machines capture as control if not already archived.
-if [[ -f "$EVIDENCE/tvos-stock-machines.png" && ! -f "$EVIDENCE/tvos-stock-machines-control.png" ]]; then
-  cp -f "$EVIDENCE/tvos-stock-machines.png" "$EVIDENCE/tvos-stock-machines-control.png"
+TEST_LOG="$ROOT/build/uitest.log"
+: > "$TEST_LOG"
+
+# Host watcher: screenshot when the UI test prints STOCK_STEP.
+(
+  seen=""
+  for _ in $(seq 1 800); do
+    if [[ -f "$TEST_LOG" ]]; then
+      while IFS= read -r step; do
+        [[ -z "$step" ]] && continue
+        case " $seen " in
+          *" $step "*) continue ;;
+        esac
+        shot_for "$step"
+        seen="$seen $step"
+      done < <(rg -o 'STOCK_STEP [A-Za-z0-9_-]+' "$TEST_LOG" | awk '{print $2}')
+    fi
+    sleep 0.35
+  done
+) &
+WATCH_PID=$!
+
+set +e
+xcodebuild \
+  -project ExactTvOSStock.xcodeproj \
+  -scheme ExactTvOSStock \
+  -destination "$DEST" \
+  -derivedDataPath "$ROOT/build/DerivedData" \
+  -configuration Debug \
+  CODE_SIGNING_ALLOWED=NO \
+  test-without-building \
+  -only-testing:ExactTvOSStockUITests/StockRemoteTests/testRemoteFocusSelectionFilterBackAndPersistence \
+  | tee "$TEST_LOG"
+TEST_RC=${PIPESTATUS[0]}
+set -e
+
+kill "$WATCH_PID" 2>/dev/null || true
+wait "$WATCH_PID" 2>/dev/null || true
+
+# Extract independent XCUI AX dumps from the test log.
+python3 - "$TEST_LOG" "$EVIDENCE" "$ARTIFACTS" <<'PY'
+import pathlib, re, sys
+log, evidence, artifacts = map(pathlib.Path, sys.argv[1:])
+text = log.read_text(errors="replace")
+for m in re.finditer(r"STOCK_AX_BEGIN (\S+)\n(.*?)\nSTOCK_AX_END \1", text, re.S):
+    name, body = m.group(1), m.group(2).strip() + "\n"
+    dest = evidence / f"ax-xcui-{name}.json"
+    dest.write_text(body)
+    (artifacts / dest.name).write_text(body)
+    print(f"ax={dest}")
+PY
+
+# Supplemental in-process dump (not used as AX evidence).
+container="$(xcrun simctl get_app_container "$UDID" "$BUNDLE" data 2>/dev/null || true)"
+if [[ -n "$container" && -f "$container/Documents/ax-focus-launch.json" ]]; then
+  cp -f "$container/Documents/ax-focus-launch.json" "$EVIDENCE/ax-focus-launch.json"
 fi
 
-capture_tab machines tvos-stock-machines.png
-capture_tab settings tvos-stock-settings.png
-capture_tab search tvos-stock-search.png
-capture_tab selection tvos-stock-selection.png
-
 echo "udid=$UDID"
+echo "uitest_rc=$TEST_RC"
+if [[ "$TEST_RC" -ne 0 ]]; then
+  echo "remote UI test failed" >&2
+  exit "$TEST_RC"
+fi
 echo "ok"

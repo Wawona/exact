@@ -26,3 +26,26 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.exact.trial.tvos.stock
+  ExactTvOSStockUITests:
+    type: bundle.ui-testing
+    platform: tvOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: ExactTvOSStock
+    settings:
+      base:
+        PRODUCT_NAME: ExactTvOSStockUITests
+        PRODUCT_MODULE_NAME: ExactTvOSStockUITests
+        PRODUCT_BUNDLE_IDENTIFIER: dev.exact.trial.tvos.stock.uitests
+        TEST_TARGET_NAME: ExactTvOSStock
+schemes:
+  ExactTvOSStock:
+    build:
+      targets:
+        ExactTvOSStock: all
+        ExactTvOSStockUITests: [test]
+    test:
+      targets:
+        - ExactTvOSStockUITests
+      gatherCoverageData: false

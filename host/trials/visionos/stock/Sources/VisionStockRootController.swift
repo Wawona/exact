@@ -12,9 +12,12 @@ final class VisionStockRootController: UISplitViewController, UITableViewDelegat
     let summary: String
     let symbol: String
     let status: String
+    let tag: String
+    let session: String
+    var pinned: Bool
   }
 
-  private let machines: [Row] = [
+  private var machines: [Row] = [
     Row(
       id: "apple-container",
       title: "Apple Container",
@@ -22,7 +25,10 @@ final class VisionStockRootController: UISplitViewController, UITableViewDelegat
       summary:
         "Linux Wayland apps in Apple Container. Guest agent publishes the bridge socket; host presents toplevels.",
       symbol: "shippingbox",
-      status: "Container"
+      status: "Container",
+      tag: "lab",
+      session: "Idle",
+      pinned: true
     ),
     Row(
       id: "desk",
@@ -31,7 +37,10 @@ final class VisionStockRootController: UISplitViewController, UITableViewDelegat
       summary:
         "Trusted Linux desktop runs the pairing helper. Wayland guests stream over Wawona bridge.",
       symbol: "desktopcomputer",
-      status: "Helper"
+      status: "Helper",
+      tag: "desktop",
+      session: "Connected",
+      pinned: false
     ),
     Row(
       id: "laptop",
@@ -39,7 +48,10 @@ final class VisionStockRootController: UISplitViewController, UITableViewDelegat
       subtitle: "wawona-bridge · socket",
       summary: "Direct bridge control socket on a remote host you already paired.",
       symbol: "laptopcomputer",
-      status: "Bridge"
+      status: "Bridge",
+      tag: "travel",
+      session: "Idle",
+      pinned: false
     ),
     Row(
       id: "lab",
@@ -47,7 +59,10 @@ final class VisionStockRootController: UISplitViewController, UITableViewDelegat
       subtitle: "ssh · bridge advanced",
       summary: "Advanced: SSH reachability then bridge tunnel. Power users only.",
       symbol: "link",
-      status: "SSH"
+      status: "SSH",
+      tag: "lab",
+      session: "Offline",
+      pinned: false
     ),
   ]
 
@@ -137,19 +152,22 @@ final class VisionStockRootController: UISplitViewController, UITableViewDelegat
     let cell = tableView.dequeueReusableCell(withIdentifier: "machine", for: indexPath)
     let row = machines[indexPath.row]
     var config = cell.defaultContentConfiguration()
-    config.text = row.title
-    config.secondaryText = "\(row.subtitle) · \(row.status)"
+    config.text = row.pinned ? "\(row.title)  ·  Pinned" : row.title
+    config.secondaryText = "\(row.subtitle) · \(row.status) · \(row.tag) · \(row.session)"
     config.image = UIImage(systemName: row.symbol)
     config.textProperties.color = .label
     config.textProperties.font = .preferredFont(forTextStyle: .headline)
     config.secondaryTextProperties.color = .secondaryLabel
     config.secondaryTextProperties.font = .preferredFont(forTextStyle: .subheadline)
     config.secondaryTextProperties.numberOfLines = 2
-    config.imageProperties.tintColor = .tintColor
+    config.imageProperties.tintColor = .label
     cell.contentConfiguration = config
     cell.backgroundColor = .secondarySystemBackground
+    cell.isAccessibilityElement = true
     cell.accessibilityIdentifier = "vision.machine.\(row.id)"
-    cell.accessibilityLabel = "\(row.title), \(row.subtitle), \(row.status)"
+    cell.accessibilityLabel =
+      "\(row.title), \(row.subtitle), \(row.status), tag \(row.tag), session \(row.session)"
+      + (row.pinned ? ", pinned" : "")
     return cell
   }
 

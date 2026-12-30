@@ -1,2 +1,2 @@
-build_ok app=/Users/lume/agent/repos/exact/host/trials/visionos/stock/build/DerivedData/Build/Products/Debug-xrsimulator/ExactVisionOSStock.app
+launch_blocked rc=hang (simctl launch still waiting; SurfBoard / scene)
 launch_blocked rc=5 (SurfBoard / scene)

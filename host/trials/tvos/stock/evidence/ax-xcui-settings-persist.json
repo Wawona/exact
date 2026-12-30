@@ -1,0 +1,112 @@
+{
+  "elements" : [
+    {
+      "exists" : true,
+      "focused" : true,
+      "frame" : {
+        "h" : 105,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 338
+      },
+      "id" : "settings.cursor",
+      "isAccessibilityElement" : true,
+      "label" : "Show Virtual Cursor, On",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 105,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 457
+      },
+      "id" : "settings.motion",
+      "isAccessibilityElement" : true,
+      "label" : "Reduce Motion, Off",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 105,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 619
+      },
+      "id" : "settings.remote",
+      "isAccessibilityElement" : true,
+      "label" : "Remote mapping, Siri Remote, Game Controller",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 105,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 781
+      },
+      "id" : "settings.about",
+      "isAccessibilityElement" : true,
+      "label" : "tvOS stock lab, CAROL-003 reference",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 149,
+        "x" : 697.5,
+        "y" : 65
+      },
+      "id" : "",
+      "isAccessibilityElement" : true,
+      "label" : "Machines",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 131,
+        "x" : 911.5,
+        "y" : 65
+      },
+      "id" : "",
+      "isAccessibilityElement" : true,
+      "label" : "Settings",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 115,
+        "x" : 1107.5,
+        "y" : 65
+      },
+      "id" : "",
+      "isAccessibilityElement" : true,
+      "label" : "Search",
+      "type" : 9
+    }
+  ],
+  "focusedFrame" : {
+    "h" : 105,
+    "w" : 1440,
+    "x" : 240,
+    "y" : 338
+  },
+  "focusedId" : "settings.cursor",
+  "focusedLabel" : "Show Virtual Cursor, On",
+  "source" : "xcui-independent",
+  "step" : "settings-persist"
+}

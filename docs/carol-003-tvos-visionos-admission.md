@@ -64,9 +64,9 @@ Gap table: `docs/carol-003-frozen-pair-gap.md`.
 
 | Item | Status |
 |------|--------|
-| tvOS stock Machines / Settings / Search / Selection | Captured + AX JSON |
-| visionOS stock | Build OK; SurfBoard launch blocked |
-| Exact product Machines/Settings on tvOS | **Admission blocked** |
-| Exact scorekeeper fixture on tvOS sim | **Captured** |
+| tvOS stock Machines / Settings / Search / Selection | Remote XCUI prove + `ax-xcui-*.json` |
+| visionOS stock | Source seeded; SurfBoard / launch blocked |
+| Exact product Machines/Settings on tvOS | **Admission blocked** (`local/wawona-present`) |
+| Exact scorekeeper fixture on tvOS sim | **Relaunched**; framework only |
 | Schema admission | Deferred (locked) |
 | Independent grade >=90 | Pending Ben |
