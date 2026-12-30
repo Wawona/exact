@@ -51,14 +51,22 @@ can be graded against Apple HIG without a second renderer.
 | `apps/wawona-exact3/app.contract` watch-row | Ben | **Not present** on this Exact pin |
 | Wawona tip `Tests/tvos-visionos-wayland/**` | Carol tip #297 | **Preserved; not extended** |
 
-## Product Contract candidate
+## Product Contract candidate (frozen pair)
 
-Comment named `apps/wawona-exact3/app.contract`. On pin
-`26bc873f4128e42d4b4ea964e809fdea25fac940` that path is **absent**.
-Legacy M1 chrome lives on Exact PR #1 `platforms/matrix` as `apps/wawona`
-(not the Exact 3.x merge base). Product Exact Machines/Settings compare is
-**blocked** until the immutable Exact 3 Contract app path exists on the
-merge-train base Ben sequences.
+Ben handoff (Wawona #297 / 8212017244). Contract lives in **Wawona**, not Exact:
+
+| Piece | Immutable ref |
+|-------|---------------|
+| Wawona | `4c0c672e8a97a38c6e808922c1898a8725791df4` |
+| Contract | `apps/wawona-exact3/app.contract` blob `c8e23f59…` |
+| Exact framework | `a8d484b01665148f5dc82fb3311e2a0a872b0b56` |
+
+Stock-lab merge base `26bc873f…` still has **no** in-tree `apps/wawona-exact3`.
+Compare is read-only against the Wawona frozen checkout + Exact framework pin.
+Gap write-up: `docs/carol-003-frozen-pair-gap.md`.
+
+`Target::Tvos` refusal **unchanged**. Product Exact tvOS present remains
+admission-blocked; fixture/host analysis only until schema owners greenlight.
 
 ## Evidence status
 
@@ -66,8 +74,9 @@ merge-train base Ben sequences.
 |------|--------|
 | tvOS stock lab sources | This branch (`host/trials/tvos/stock`) |
 | visionOS stock lab sources | This branch (`host/trials/visionos/stock`) |
-| tvOS stock screenshot | `host/trials/tvos/stock/evidence/tvos-stock-machines.png` |
+| tvOS stock screenshot (corrected seed) | `tvos-stock-machines.png` (4 product machines; focus-safe colors) |
+| tvOS control (pre-seed) | `tvos-stock-machines-control.png` |
 | visionOS stock | **Build OK**; launch SurfBoard-blocked (`visionos-stock-blocked.png`) |
-| Exact product Machines/Settings compare | Blocked (no `apps/wawona-exact3` on pin) |
+| Exact product Machines/Settings compare | Read-only frozen pair; live tvOS Exact blocked by admission |
 | Schema admission | Deferred (locked) |
 | Independent grade >=90 | Pending Ben / reviewer (not self-accepted) |

@@ -77,7 +77,19 @@ final class SettingsGroupedController: UITableViewController {
       cell.selectionStyle = .none
     }
 
+    // Focus-safe colors via configurationUpdateHandler (not fixed .label).
     cell.contentConfiguration = config
+    cell.configurationUpdateHandler = { cell, state in
+      guard var next = cell.contentConfiguration as? UIListContentConfiguration else { return }
+      if state.isFocused {
+        next.textProperties.color = .black
+        next.secondaryTextProperties.color = UIColor(white: 0.25, alpha: 1)
+      } else {
+        next.textProperties.color = .white
+        next.secondaryTextProperties.color = .lightGray
+      }
+      cell.contentConfiguration = next
+    }
     return cell
   }
 

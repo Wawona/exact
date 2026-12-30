@@ -18,13 +18,13 @@ final class SelectionDetailController: UIViewController {
 
   override func viewDidLoad() {
     super.viewDidLoad()
-    view.backgroundColor = .black
     title = titleText
 
     let label = UILabel()
     label.translatesAutoresizingMaskIntoConstraints = false
     label.text = detail
-    label.textColor = .secondaryLabel
+    // TV default chrome is dark; use light primary text (dynamic trait).
+    label.textColor = .white
     label.numberOfLines = 0
     label.font = .preferredFont(forTextStyle: .title3)
     label.accessibilityIdentifier = "detail.body"

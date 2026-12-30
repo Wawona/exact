@@ -1,11 +1,54 @@
 import UIKit
 
 /// Stock visionOS chrome: adaptive list + detail, hover (gaze) tracking, pinch/tap.
+///
+/// Seeds the same four catalog identities as frozen Wawona Exact product
+/// (`4c0c672e` profiles). No Native Shell / Relay / fastfetch product concepts.
 final class VisionStockRootController: UISplitViewController, UITableViewDelegate, UITableViewDataSource {
-  private let machines = [
-    ("Native Shell", "zsh · pty", "terminal"),
-    ("Weston", "Wayland compositor", "rectangle.on.rectangle"),
-    ("Relay VM", "Linux guest", "server.rack"),
+  private struct Row {
+    let id: String
+    let title: String
+    let subtitle: String
+    let summary: String
+    let symbol: String
+    let status: String
+  }
+
+  private let machines: [Row] = [
+    Row(
+      id: "apple-container",
+      title: "Apple Container",
+      subtitle: "Apple Container · bridge",
+      summary:
+        "Linux Wayland apps in Apple Container. Guest agent publishes the bridge socket; host presents toplevels.",
+      symbol: "shippingbox",
+      status: "Container"
+    ),
+    Row(
+      id: "desk",
+      title: "Desktop Linux",
+      subtitle: "pairing helper · bridge",
+      summary:
+        "Trusted Linux desktop runs the pairing helper. Wayland guests stream over Wawona bridge.",
+      symbol: "desktopcomputer",
+      status: "Helper"
+    ),
+    Row(
+      id: "laptop",
+      title: "Travel laptop",
+      subtitle: "wawona-bridge · socket",
+      summary: "Direct bridge control socket on a remote host you already paired.",
+      symbol: "laptopcomputer",
+      status: "Bridge"
+    ),
+    Row(
+      id: "lab",
+      title: "Lab box",
+      subtitle: "ssh · bridge advanced",
+      summary: "Advanced: SSH reachability then bridge tunnel. Power users only.",
+      symbol: "link",
+      status: "SSH"
+    ),
   ]
 
   private let list = UITableViewController(style: .insetGrouped) // visionOS supports insetGrouped
@@ -29,15 +72,20 @@ final class VisionStockRootController: UISplitViewController, UITableViewDelegat
     // presentsWithGesture is iOS/iPadOS-only; visionOS uses scene chrome.
 
     list.title = "Machines"
+    list.view.backgroundColor = .systemBackground
+    list.tableView.backgroundColor = .systemBackground
     list.tableView.dataSource = self
     list.tableView.delegate = self
     list.tableView.register(UITableViewCell.self, forCellReuseIdentifier: "machine")
+    list.tableView.rowHeight = UITableView.automaticDimension
+    list.tableView.estimatedRowHeight = 72
     let listNav = UINavigationController(rootViewController: list)
 
     detail.view.backgroundColor = .systemBackground
     detailLabel.translatesAutoresizingMaskIntoConstraints = false
     detailLabel.numberOfLines = 0
     detailLabel.font = .preferredFont(forTextStyle: .title2)
+    detailLabel.textColor = .label
     detailLabel.text = "Select a machine"
     detailLabel.accessibilityIdentifier = "vision.detail"
     detail.view.addSubview(detailLabel)
@@ -81,21 +129,33 @@ final class VisionStockRootController: UISplitViewController, UITableViewDelegat
     machines.count
   }
 
+  func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+    "Configured"
+  }
+
   func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
     let cell = tableView.dequeueReusableCell(withIdentifier: "machine", for: indexPath)
     let row = machines[indexPath.row]
     var config = cell.defaultContentConfiguration()
-    config.text = row.0
-    config.secondaryText = row.1
-    config.image = UIImage(systemName: row.2)
+    config.text = row.title
+    config.secondaryText = "\(row.subtitle) · \(row.status)"
+    config.image = UIImage(systemName: row.symbol)
+    config.textProperties.color = .label
+    config.textProperties.font = .preferredFont(forTextStyle: .headline)
+    config.secondaryTextProperties.color = .secondaryLabel
+    config.secondaryTextProperties.font = .preferredFont(forTextStyle: .subheadline)
+    config.secondaryTextProperties.numberOfLines = 2
+    config.imageProperties.tintColor = .tintColor
     cell.contentConfiguration = config
-    cell.accessibilityIdentifier = "vision.machine.\(indexPath.row)"
+    cell.backgroundColor = .secondarySystemBackground
+    cell.accessibilityIdentifier = "vision.machine.\(row.id)"
+    cell.accessibilityLabel = "\(row.title), \(row.subtitle), \(row.status)"
     return cell
   }
 
   func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
     let row = machines[indexPath.row]
-    detailLabel.text = "\(row.0)\n\(row.1)"
+    detailLabel.text = "\(row.title)\n\(row.subtitle) · \(row.status)\n\n\(row.summary)"
     showDetailViewController(detail.navigationController ?? detail, sender: self)
   }
 

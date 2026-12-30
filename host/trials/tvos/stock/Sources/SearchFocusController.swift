@@ -2,8 +2,12 @@ import UIKit
 
 /// Stock TV Search via `UISearchContainerViewController` (navigationItem.searchController is iOS-only).
 final class SearchResultsController: UITableViewController {
+  /// Same four catalog names as Machines (frozen product seed).
   private let allItems = [
-    "Native Shell", "Weston", "Niri", "Relay", "fastfetch", "waypipe", "zsh", "uutils",
+    "Apple Container",
+    "Desktop Linux",
+    "Travel laptop",
+    "Lab box",
   ]
   private var filtered: [String] = []
   var onSelect: ((String) -> Void)?
@@ -37,11 +41,18 @@ final class SearchResultsController: UITableViewController {
     filtered.count
   }
 
-  override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+  override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath)
+    -> UITableViewCell
+  {
     let cell = tableView.dequeueReusableCell(withIdentifier: "hit", for: indexPath)
     var config = cell.defaultContentConfiguration()
     config.text = filtered[indexPath.row]
     cell.contentConfiguration = config
+    cell.configurationUpdateHandler = { cell, state in
+      guard var next = cell.contentConfiguration as? UIListContentConfiguration else { return }
+      next.textProperties.color = state.isFocused ? .black : .white
+      cell.contentConfiguration = next
+    }
     cell.accessibilityIdentifier = "search.hit.\(indexPath.row)"
     return cell
   }
@@ -58,7 +69,6 @@ final class SearchFocusController: UIViewController, UISearchResultsUpdating {
   override func viewDidLoad() {
     super.viewDidLoad()
     title = "Search"
-    view.backgroundColor = .black
 
     let search = UISearchController(searchResultsController: results)
     search.searchResultsUpdater = self
@@ -79,7 +89,7 @@ final class SearchFocusController: UIViewController, UISearchResultsUpdating {
 
     results.onSelect = { [weak self] name in
       self?.navigationController?.pushViewController(
-        SelectionDetailController(titleText: name, detail: "Search selection"),
+        SelectionDetailController(titleText: name, detail: "Search selection · stock catalog"),
         animated: true
       )
     }
