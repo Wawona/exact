@@ -334,6 +334,39 @@ impl WindowState {
     }
 
     fn present(&mut self, frame: Frame) -> Result<(), String> {
+        // The worker projection is one transaction. No selection proposal
+        // may escape while the old/native graph is being reconciled.
+        for native in self.widgets.values() {
+            native.suspend_navigation();
+        }
+        let result = self.present_frame(frame);
+        if result.is_ok() {
+            for native in self.widgets.values() {
+                native.resume_navigation();
+            }
+        } else {
+            // The existing caller exits on a presentation error. Until that
+            // teardown, neither the old nor a partially mounted graph may
+            // deliver an action or acknowledge a stale paint.
+            for native in self.widgets.values() {
+                native.suspend_navigation();
+            }
+            self.window.set_sensitive(false);
+            self.ground.imp().pending.take();
+            self.ground.imp().native_scroll_trace.take();
+        }
+        result
+    }
+
+    fn present_frame(&mut self, frame: Frame) -> Result<(), String> {
+        // Validate the complete immutable typed projection before draining
+        // the old widget map or changing existing chrome/selection.
+        let navigation = native::navigation::Plan::read(&frame.controls)?;
+        #[cfg(feature = "commands")]
+        let workspace = self.workspace.is_some();
+        #[cfg(not(feature = "commands"))]
+        let workspace = false;
+        navigation.exclusive(!frame.parts.is_empty(), workspace)?;
         #[cfg(feature = "origin")]
         if !self.mount_collection(&frame) {
             return Ok(());
@@ -464,18 +497,35 @@ impl WindowState {
             let ready = pending.take();
             let target = c.target;
             let popup = c.meta.popover.as_ref().is_some_and(|p| p.target.is_none());
-            let reuse = old.get(&target).is_some_and(|w| w.reusable(&c));
+            let nav_part = navigation.part(target);
+            let nav_row = nav_part == Some(native::navigation::Part::Row);
+            let reuse = old.get(&target).is_some_and(|w| match nav_part {
+                Some(part) => w.navigation_reusable(&c, part),
+                None => w.reusable(&c),
+            });
             let mut native = if reuse {
                 old.remove(&target).unwrap()
             } else {
-                let mut new = Native::create(
-                    &c,
-                    self.input.clone(),
-                    self.serial.clone(),
-                    &self.mounts,
-                    #[cfg(feature = "providers")]
-                    &self.views,
-                )?;
+                let mut new = if let Some(part) = nav_part {
+                    Native::create_navigation(
+                        &c,
+                        self.input.clone(),
+                        self.serial.clone(),
+                        &self.mounts,
+                        part,
+                        #[cfg(feature = "providers")]
+                        &self.views,
+                    )?
+                } else {
+                    Native::create(
+                        &c,
+                        self.input.clone(),
+                        self.serial.clone(),
+                        &self.mounts,
+                        #[cfg(feature = "providers")]
+                        &self.views,
+                    )?
+                };
                 if c.kind == Kind::Field {
                     #[cfg(all(feature = "canvas-trial", exact_canvas_draw))]
                     self.projected.watch(&new.widget, &c, &self.input);
@@ -492,7 +542,7 @@ impl WindowState {
                 }
                 if popup {
                     self.layers.root.add_overlay(&new.widget);
-                } else if ready.is_none() {
+                } else if ready.is_none() && !nav_row {
                     let parent = self.container(c.parent, c.modal);
                     let next = controls.as_slice().first();
                     pending = scroll::NewRow::put(parent, &new.widget, &c, next, &old);
@@ -533,6 +583,7 @@ impl WindowState {
                 covered.insert(target);
             }
             if ordering
+                && !nav_row
                 && c.enabled
                 && !c.hidden
                 && !c.meta.negative_tab_index
@@ -556,17 +607,20 @@ impl WindowState {
                     part,
                 });
             }
-            let container = self.container(c.parent, c.modal);
-            if let Some(row) = ready {
-                row.show(container, &native.widget, c.rect);
-            } else if let Some(rest) = &native.pose {
-                let pose = photo::Pose::from_control(&c)?;
-                rest.set(pose);
-                pose.apply(container, &native.widget);
-            } else if pending.is_none() {
-                place(container, &native.widget, c.rect);
+            // The stock GtkListBox, rather than a second Fixed layout, owns these rows.
+            if !nav_row {
+                let container = self.container(c.parent, c.modal);
+                if let Some(row) = ready {
+                    row.show(container, &native.widget, c.rect);
+                } else if let Some(rest) = &native.pose {
+                    let pose = photo::Pose::from_control(&c)?;
+                    rest.set(pose);
+                    pose.apply(container, &native.widget);
+                } else if pending.is_none() {
+                    place(container, &native.widget, c.rect);
+                }
+                native::record(&mut siblings, container, &native.widget);
             }
-            native::record(&mut siblings, container, &native.widget);
             if let Some(sticky) = c.sticky {
                 if let Some(port) = self
                     .widgets
@@ -616,6 +670,7 @@ impl WindowState {
             }
             self.widgets.insert(target, native);
         }
+        navigation.sync(&self.widgets)?;
         #[cfg(all(feature = "canvas-trial", exact_canvas_draw))]
         self.projected
             .present(&self.window, frame.projections, &self.widgets)?;

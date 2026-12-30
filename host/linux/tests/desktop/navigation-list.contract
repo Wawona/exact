@@ -1,0 +1,50 @@
+// Shared native navigation semantics; no host-specific UI branch.
+routes nav:
+  home "/":
+    covered "/covered"
+component App:
+  state selected = "alpha"
+  state hits = 0
+  state rejected = 0
+  state showBeta = true
+  action alpha:
+    selected = "alpha"
+    hits = hits + 1
+  action beta:
+    selected = "beta"
+    hits = hits + 1
+  action gamma:
+    selected = "gamma"
+    hits = hits + 1
+  action reject:
+    rejected = rejected + 1
+  action removeBeta:
+    showBeta = false
+    selected = "alpha"
+  action cover:
+    nav = push(nav, "/covered")
+  action uncover:
+    nav = back(nav)
+  view:
+    main navigationKey=`${top(nav).id}` width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        if e.name == "covered":
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 width=240 height=120:
+            text "Covered route"
+            button "Close cover" testId="close-cover" press=uncover height=44
+        else:
+          column navigationKey=`${e.id}` navigationSplit="none" position="absolute" inset=0 width="100%" height="100%":
+            head title="Exact Native Navigation"
+            button "Before list" press=reject testId="before" height=40
+            column role="navigation" aria-label="Destinations" width=260:
+              column role="listbox" aria-label="Navigation choices" testId="nav-list" width="100%" gap=0 padding=0 height=(showBeta ? 288 : 240):
+                button "Alpha" role="option" appearance="none" aria-selected=(selected == "alpha") press=alpha testId="alpha" width="100%" height=48
+                if showBeta:
+                  button "Beta" role="option" appearance="none" aria-selected=(selected == "beta") press=beta testId="beta" width="100%" height=48
+                button "Gamma" role="option" appearance="none" aria-selected=(selected == "gamma") press=gamma testId="gamma" width="100%" height=48
+                button "Reject" role="option" appearance="none" aria-selected=false press=reject testId="reject" width="100%" height=48
+                button "Unavailable" role="option" appearance="none" aria-selected=false disabled=true press=beta testId="disabled" width="100%" height=48
+            button "After list" press=reject testId="after" height=40
+            button "Cover list" press=cover testId="cover" height=40
+            button "Remove Beta" press=removeBeta testId="remove" height=40
+            text `Selection ${selected}; actions ${hits}; rejected ${rejected}`

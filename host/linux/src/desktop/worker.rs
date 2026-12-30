@@ -911,6 +911,9 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
         #[cfg(feature = "commands")]
         cache.revoke();
         let mut pending = None;
+        // Only bindings from the acknowledged native presentation authorize
+        // a proposal. Pending scene identity is not yet presented identity.
+        let mut presented_navigation = std::collections::HashSet::new();
         let mut displayed = paint::Palette::default();
         let mut last_positions = None;
         let mut resume_input = false;
@@ -948,6 +951,7 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                     epoch = ticket.epoch();
                     queued.clear();
                     pending = None;
+                    presented_navigation.clear();
                     previous = None;
                     hold = None;
                     edit = 0;
@@ -967,6 +971,7 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                     // A retired screen may never paint. Its receipts and input cannot
                     // advance another engine, even if the scene starts at the same ids.
                     pending = None;
+                    presented_navigation.clear();
                     displayed = paint::Palette::default();
                     #[cfg(feature = "commands")]
                     {
@@ -1022,6 +1027,7 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                 changed = true;
                 if step == Step::Replace {
                     previous = None;
+                    presented_navigation.clear();
                     live = LiveRegions::default();
                     hold = None;
                     last_positions = None;
@@ -1071,6 +1077,7 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                     continue;
                 }
                 visits.change(new_page, scope.2.is_some());
+                presented_navigation.clear();
                 previous = Some(scope);
             }
             let active = visits.active;
@@ -1183,6 +1190,7 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                 geometry_trace::scene(receipt.id,surface.view.size,surface.view.snapshot,&controls);
                 *serial = receipt.id;
                 receipt.hold = hold.take();
+                let navigation = native::navigation::Plan::read(&controls)?.bindings(&controls);
                 let frame = Frame {
                     #[cfg(feature = "origin")]
                     refusal: None,
@@ -1230,7 +1238,7 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                     return Ok(());
                 }
                 host.hold();
-                pending = Some((staged, sizes, outcomes, palette));
+                pending = Some((staged, sizes, outcomes, palette, navigation));
             }
             let ready = if draining || flushing || pending.is_none() {
                 queued.pop_front()
@@ -1280,6 +1288,7 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                         Update::Failed(id) if id == receipt.id && pending.is_some() => {
                             control(host, event)?;
                             pending = None;
+                            presented_navigation.clear();
                             queued.clear();
                         }
                         Update::Painted(_, id, _) if id == receipt.id && pending.is_some() => {
@@ -1344,8 +1353,10 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                 }
                 Action::Presented(id) => {
                     if id == receipt.id {
-                        if let Some((staged, sizes, outcomes, palette)) = pending.take() {
+                        if let Some((staged, sizes, outcomes, palette, navigation)) = pending.take()
+                        {
                             host.present(staged, &sizes)?;
+                            presented_navigation = navigation;
                             displayed = palette;
                             resume_input = !queued.is_empty();
                             if !outcomes.is_empty() {
@@ -1390,7 +1401,52 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                 _ => {}
             }
             let surface = host.surface();
-            let action = visits.validate(surface.engine, action);
+            let mut action = visits.validate(surface.engine, action);
+            if let Action::NavigationSelect { owner, row } = &action {
+                // Every proposal receives an authoritative scene, including a
+                // stale/disabled or no-op request. Never send a phantom Press.
+                changed = true;
+                let owner = *owner;
+                let t = *row;
+                let scene = surface.view.snapshot;
+                if !presented_navigation.contains(&(owner, t))
+                    || owner.visit != active || t.visit != active
+                    || !scene.item(owner.node).is_some_and(|item|
+                        item.node.generation == owner.generation
+                        && item.node.flags & flag::DISABLED == 0)
+                    || surface.inert(owner.node)
+                    || scene.role(owner.node) != Some(Role::Listbox)
+                    || surface
+                        .view
+                        .companion
+                        .nodes
+                        .get(&owner.node)
+                        .is_some_and(|m| m.negative_tab_index || m.pointer_ignored || m.has_press)
+                    || scene.parent(t.node) != Some(owner.node)
+                    || !scene.item(t.node).is_some_and(|item|
+                        item.node.generation == t.generation
+                        && item.node.flags & flag::DISABLED == 0)
+                    || surface.inert(t.node)
+                    || scene.role(t.node) != Some(Role::Option)
+                    || !surface
+                        .presented
+                        .is_some_and(|p| p.controls.iter().any(|c| c.node == t.node))
+                    || !surface
+                        .view
+                        .companion
+                        .nodes
+                        .get(&t.node)
+                        .is_some_and(|m| m.has_press && !m.negative_tab_index)
+                    || !scene
+                        .parent(owner.node)
+                        .is_some_and(|nav| scene.role(nav) == Some(Role::Navigation))
+                {
+                    continue;
+                }
+                // Reuse the ordinary shown/visit/disabled/kind and backend
+                // Press gates below. No new engine action or selected slot.
+                action = Action::Press(t);
+            }
             #[cfg(feature = "commands")]
             if let Action::Command(target, key) = &action {
                 if commands

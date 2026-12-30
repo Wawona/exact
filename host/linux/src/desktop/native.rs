@@ -382,6 +382,8 @@ pub(super) struct Native {
     #[cfg(feature = "showcase")]
     pub(super) region: Option<Box<regions::Mount>>,
     pub parent: Option<Target>,
+    pub(super) navigation_kind: Option<navigation::Part>,
+    navigation_list: Option<navigation::List>,
     content: Option<Fixed>,
     pub scroll: Option<scroll::Scroll>,
     background: Background,
@@ -787,6 +789,7 @@ pub(super) fn restack<'a>(
 mod content;
 mod hints;
 mod rows;
+pub(super) mod navigation;
 use content::replace_entry;
 pub(super) use content::replace_text;
 pub(super) use rows::{plain as plain_row, Mounts};
@@ -987,6 +990,9 @@ impl Native {
     }
 
     pub fn reusable(&self, c: &Control) -> bool {
+        if self.navigation_kind.is_some() {
+            return false;
+        }
         #[cfg(all(feature = "commands", feature = "origin"))]
         if self.link != c.link {
             return false;
@@ -1040,6 +1046,66 @@ impl Native {
         revealed: Option<Widget>,
         #[cfg(feature = "providers")] views: &views::Registry,
     ) -> Result<Self, String> {
+        Self::bind_kind(
+            c,
+            tx,
+            serial,
+            mounts,
+            revealed,
+            None,
+            #[cfg(feature = "providers")]
+            views,
+        )
+    }
+
+    pub(super) fn create_navigation(
+        c: &Control,
+        tx: Sender<Action>,
+        serial: Rc<Cell<u64>>,
+        mounts: &Mounts,
+        part: navigation::Part,
+        #[cfg(feature = "providers")] views: &views::Registry,
+    ) -> Result<Self, String> {
+        Self::bind_kind(
+            c,
+            tx,
+            serial,
+            mounts,
+            None,
+            Some(part),
+            #[cfg(feature = "providers")]
+            views,
+        )
+    }
+
+    pub(super) fn navigation_reusable(&self, c: &Control, part: navigation::Part) -> bool {
+        self.navigation_kind == Some(part)
+            && self.parent == c.parent
+            && self.kind == c.kind
+            && self.role == c.role
+    }
+
+    pub(super) fn suspend_navigation(&self) {
+        if let Some(list) = &self.navigation_list {
+            list.suspend();
+        }
+    }
+
+    pub(super) fn resume_navigation(&self) {
+        if let Some(list) = &self.navigation_list {
+            list.resume();
+        }
+    }
+
+    fn bind_kind(
+        c: &Control,
+        tx: Sender<Action>,
+        serial: Rc<Cell<u64>>,
+        mounts: &Mounts,
+        revealed: Option<Widget>,
+        navigation_kind: Option<navigation::Part>,
+        #[cfg(feature = "providers")] views: &views::Registry,
+    ) -> Result<Self, String> {
         let applying: LazyCell<Rc<Cell<bool>>> = LazyCell::default();
         let edit =
             (c.kind == Kind::Field).then(|| FieldEdit::new(c.target, serial.clone(), tx.clone()));
@@ -1063,7 +1129,12 @@ impl Native {
         #[cfg(feature = "providers")]
         let mut child = None;
         let fresh = revealed.is_none();
+        let navigation_list = (navigation_kind == Some(navigation::Part::List))
+            .then(|| navigation::List::new(c.target, tx.clone()));
         let widget: Widget = match c.kind {
+            _ if navigation_kind == Some(navigation::Part::List) =>
+                navigation_list.as_ref().unwrap().widget.clone().upcast(),
+            _ if navigation_kind == Some(navigation::Part::Row) => navigation::row().upcast(),
             #[cfg(feature = "canvas-trial")]
             Kind::Canvas => {
                 let layer = gtk4::Overlay::new();
@@ -1237,6 +1308,8 @@ impl Native {
             background: Background::default(),
             drawing: raster::Drawing::default(),
             parent: c.parent,
+            navigation_kind,
+            navigation_list,
             pose: None,
             dataset: gesture_data(c).cloned(),
             kind: c.kind,
@@ -1256,6 +1329,10 @@ impl Native {
     #[allow(deprecated)]
     pub fn apply(&mut self, c: &Control, ack: u64, sources: &mut raster::Sources) {
         let w = &self.widget;
+        if let Some(part) = self.navigation_kind {
+            navigation::apply(w, part, c, &mut self.described);
+            return;
+        }
         if let (Some(mount), Some(handle)) = (&self.handle, &c.handle) {
             mount.displayed.set((handle.height, handle.deliveries));
         }

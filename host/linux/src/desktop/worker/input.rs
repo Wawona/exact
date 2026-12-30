@@ -155,6 +155,12 @@ pub(in crate::desktop) enum Action {
     Scroll(Target, exact_engine_api::ScrollPosition),
     Window(Target, [exact_engine_api::ScrollPosition; 2]),
     Press(Target),
+    // A stock list selection is only a proposal until the existing Press
+    // path has acknowledged it with a newly committed projection.
+    NavigationSelect {
+        owner: Target,
+        row: Target,
+    },
     RowPress(Target, Snapshot),
     #[cfg(all(feature = "commands", feature = "origin"))]
     Link(Target, origin::links::Request),

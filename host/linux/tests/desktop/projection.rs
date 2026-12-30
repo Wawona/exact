@@ -10,6 +10,8 @@ mod composition;
 mod row_program;
 #[path = "semantics.rs"]
 mod semantics;
+#[path = "navigation_list.rs"]
+mod navigation_list;
 
 #[test]
 fn seeded_modal_suspend_keeps_the_page_and_retires_the_dialog() {
