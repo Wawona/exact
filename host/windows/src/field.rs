@@ -1,5 +1,18 @@
 //! A native text field keeps its own draft, history and text service binding.
 pub mod admit;
+mod dynamic;
+mod settings;
+pub(crate) use dynamic::Registry;
+pub use dynamic::{
+    Configuration, FieldAction, FieldId, FieldState, MountedFields, PersistentFields, Rejection,
+    RouteInstance, MAX_MOUNTED_FIELDS,
+};
+pub(crate) use settings::Settings;
+pub use settings::{
+    check_key, Backing, Durability, Entry as StoredEntry, Expect, FileBacking, Stamp, StoreError,
+    Written, MAX_KEY_BYTES, MAX_VALUE_BYTES,
+};
+
 use crate::{Display, Host, Input, Message, Sources, Targets};
 use display::{host::TerminalNodeMeta, Rect};
 use exact_scene::{flag, Kind};
@@ -54,6 +67,10 @@ pub struct Face {
     pub max_length: Option<u32>,
     pub keyboard: Option<Keyboard>,
     pub initial: Arc<str>,
+    /// Identity of a dynamic editor; absent for permanent editors.
+    pub mounted: Option<FieldId>,
+    /// Accepted edit revision when this face was published.
+    pub revision: u64,
 }
 
 impl Face {
@@ -73,6 +90,8 @@ impl Face {
             .map_or(0x58697aff, |pair| pair[0]);
         let read_only = prefs.is_some_and(|p| p.read_only);
         Self {
+            mounted: None,
+            revision: 0,
             field: Field {
                 session: snap.header.session,
                 generation: row.generation.into(),
@@ -106,6 +125,7 @@ pub(crate) enum Event {
     Submit(Field, u64, u64),
     Find(Field, u64, u64, bool),
     Route(Field, Input),
+    Mounted(Box<dynamic::Delivery>),
 }
 
 pub(crate) struct Entry {
@@ -226,6 +246,9 @@ impl Entry {
         let field = self.face.field;
         let edit = match event {
             Event::Edit(edit) => edit,
+            Event::Mounted(_) => {
+                return Err("mounted field delivery requires a mounted editor".into())
+            }
             Event::Route(_, input) => return self.route(host, input),
             Event::Find(_, _, revision, shift) => {
                 if C::FIND_KEYS && self.focused(host) && revision == self.accepted {
@@ -351,12 +374,21 @@ impl Targets {
 
 impl<C: Sources> Display<C> {
     pub(crate) fn deliver_field(&mut self, event: Event, shown: u64) -> Result<(), String> {
+        let event = match event {
+            Event::Mounted(delivery) => return self.deliver_mounted(*delivery, shown),
+            other => other,
+        };
+        if C::FIELDS == Configuration::Mounted {
+            // Dynamic editors accept only messages carrying their mounted identity.
+            return Ok(());
+        }
         let (field, displayed) = match &event {
             Event::Edit(edit) => (edit.field, edit.displayed),
             Event::Submit(field, displayed, _) | Event::Find(field, displayed, _, _) => {
                 (*field, *displayed)
             }
             Event::Route(field, _) => (*field, shown),
+            Event::Mounted(_) => unreachable!("mounted delivery was handled above"),
         };
         if displayed > 0 && displayed <= shown {
             if let Some(entry) = self

@@ -1,0 +1,42 @@
+{
+  "scope": "stock Win32 ListView UIA diagnostic only; no Exact candidate or product",
+  "exact_probe_commit": "ab9914d4a80b19b4a3844f69694d74d0fdaf9646",
+  "workflow_run": "https://github.com/Wawona/Wawona/actions/runs/52020606354",
+  "artifact": "https://github.com/Wawona/Wawona/actions/runs/52020606354/artifacts/17939578147",
+  "artifact_sha256": "9f93fbd96c1df215d0e4c4f2639eee0dea75ed6ae5cb51586dd9b59bf5617ba7",
+  "result": "native COM standard SelectionPattern passes all three stock modes, managed UIA client sees generic Pane without patterns; stock native List name empty despite HWND caption",
+  "files": {
+    "report-no-header-managed.json": {
+      "sha256": "4dab127020f2838146e5eafa719701867d30ff37ee8e0b5452f6bc209240c177",
+      "content": "{\n  \"nodes\": [\n    {\n      \"class\": \"SysListView32\",\n      \"name\": \"Machine navigation\",\n      \"patterns\": [],\n      \"selection\": [],\n      \"type\": \"ControlType.Pane\"\n    }\n  ],\n  \"error\": null\n}\n"
+    },
+    "list-managed.json": {
+      "sha256": "4dab127020f2838146e5eafa719701867d30ff37ee8e0b5452f6bc209240c177",
+      "content": "{\n  \"nodes\": [\n    {\n      \"class\": \"SysListView32\",\n      \"name\": \"Machine navigation\",\n      \"patterns\": [],\n      \"selection\": [],\n      \"type\": \"ControlType.Pane\"\n    }\n  ],\n  \"error\": null\n}\n"
+    },
+    "receipt.json": {
+      "sha256": "d90ed646f460194ca4ef3519dfa79c470c9083f9ac59b58239eb0fe9d23ace00",
+      "content": "{\n  \"os\": {\n    \"Caption\": \"Microsoft Windows Server 2022 Datacenter\",\n    \"Version\": \"10.0.20348\",\n    \"BuildNumber\": \"20348\"\n  },\n  \"results\": [\n    {\n      \"managed_nodes\": 1,\n      \"standard_native\": 1,\n      \"native_selected\": 0,\n      \"mode\": \"report-no-header\",\n      \"native_count\": 2,\n      \"standard_managed\": 0,\n      \"native_com_exit\": 0,\n      \"managed_error\": null\n    },\n    {\n      \"managed_nodes\": 2,\n      \"standard_native\": 1,\n      \"native_selected\": 0,\n      \"mode\": \"report-header\",\n      \"native_count\": 2,\n      \"standard_managed\": 0,\n      \"native_com_exit\": 0,\n      \"managed_error\": null\n    },\n    {\n      \"managed_nodes\": 1,\n      \"standard_native\": 1,\n      \"native_selected\": 0,\n      \"mode\": \"list\",\n      \"native_count\": 2,\n      \"standard_managed\": 0,\n      \"native_com_exit\": 0,\n      \"managed_error\": null\n    }\n  ],\n  \"scope\": \"stock Win32 controls only, native COM and managed UIA provider comparison\"\n}\n"
+    },
+    "exact-head.txt": {
+      "sha256": "e4315e721a3c1d5989471836f2bd63ed587712c2887817c8581f2cd8d176e8f9",
+      "content": "ab9914d4a80b19b4a3844f69694d74d0fdaf9646\n"
+    },
+    "list-native.txt": {
+      "sha256": "2c0c5e231e7773dcbd4facc94c2dcffe1d8a432afbb2065007887835135476b8",
+      "content": "native_stock_tree_elements=3\nnode 0 class=[SysListView32] name=[] control_type=50008\n  SelectionPattern supported multi=0 hr=0\n  standard_selected count=1 [Local workspace]\n  legacy_selected count=1 [Local workspace]\nnode 1 class=[] name=[Local workspace] control_type=50007\n  SelectionPattern unsupported hr=0\n  SelectionItem selected=1\n  legacy_selected count=0\nnode 2 class=[] name=[Remote workspace] control_type=50007\n  SelectionPattern unsupported hr=0\n  SelectionItem selected=0\n  legacy_selected count=0\n"
+    },
+    "report-header-managed.json": {
+      "sha256": "35c6086897d3fb146633edfeeeb06b806630b83e44e4660604eac16a5c43fe39",
+      "content": "{\n  \"nodes\": [\n    {\n      \"class\": \"SysListView32\",\n      \"name\": \"Machine navigation\",\n      \"patterns\": [],\n      \"selection\": [],\n      \"type\": \"ControlType.Pane\"\n    },\n    {\n      \"class\": \"SysHeader32\",\n      \"name\": \"\",\n      \"patterns\": [],\n      \"selection\": [],\n      \"type\": \"ControlType.Pane\"\n    }\n  ],\n  \"error\": null\n}\n"
+    },
+    "report-header-native.txt": {
+      "sha256": "c0375ad4f2668af29b5677ff371e387b48df9cf0a98d45a7569e6e7daf93f812",
+      "content": "native_stock_tree_elements=7\nnode 0 class=[SysListView32] name=[] control_type=50008\n  SelectionPattern supported multi=0 hr=0\n  standard_selected count=1 [Local workspace]\n  legacy_selected count=1 [Local workspace]\nnode 1 class=[SysHeader32] name=[Header Control] control_type=50034\n  SelectionPattern unsupported hr=0\n  legacy_selected count=0\nnode 2 class=[] name=[Machines] control_type=50035\n  SelectionPattern unsupported hr=0\n  legacy_selected count=0\nnode 3 class=[] name=[Local workspace] control_type=50007\n  SelectionPattern unsupported hr=0\n  SelectionItem selected=1\n  legacy_selected count=0\nnode 4 class=[] name=[Local workspace] control_type=50020\n  SelectionPattern unsupported hr=0\n  legacy_selected count=0\nnode 5 class=[] name=[Remote workspace] control_type=50007\n  SelectionPattern unsupported hr=0\n  SelectionItem selected=0\n  legacy_selected count=0\nnode 6 class=[] name=[Remote workspace] control_type=50020\n  SelectionPattern unsupported hr=0\n  legacy_selected count=0\n"
+    },
+    "report-no-header-native.txt": {
+      "sha256": "1ef7a9e89583f7da2f003c39f6cf4bb746cb05d09e03d9aa15923c0928c73ff9",
+      "content": "native_stock_tree_elements=5\nnode 0 class=[SysListView32] name=[] control_type=50008\n  SelectionPattern supported multi=0 hr=0\n  standard_selected count=1 [Local workspace]\n  legacy_selected count=1 [Local workspace]\nnode 1 class=[] name=[Local workspace] control_type=50007\n  SelectionPattern unsupported hr=0\n  SelectionItem selected=1\n  legacy_selected count=0\nnode 2 class=[] name=[Local workspace] control_type=50020\n  SelectionPattern unsupported hr=0\n  legacy_selected count=0\nnode 3 class=[] name=[Remote workspace] control_type=50007\n  SelectionPattern unsupported hr=0\n  SelectionItem selected=0\n  legacy_selected count=0\nnode 4 class=[] name=[Remote workspace] control_type=50020\n  SelectionPattern unsupported hr=0\n  legacy_selected count=0\n"
+    }
+  }
+}

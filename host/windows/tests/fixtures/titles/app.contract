@@ -1,0 +1,54 @@
+routes nav:
+  tab home "/":
+    item "/item/:id"
+  tab settings "/settings":
+    note "/note"
+
+component Titles:
+  state count = 1
+  state shown = true
+  action pick(name: string):
+    nav = select(nav, name)
+  action open(id: string):
+    nav = push(nav, path("item", id))
+  action back:
+    nav = back(nav)
+  action openNote:
+    nav = push(nav, "/note")
+  action bump:
+    count = count + 1
+  action toggle:
+    shown = !shown
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%" display="flex" flex-direction="column":
+      head title="Titles"
+      column flex=1 min-height=0 position="relative":
+        for t in nav.tabs key=t.name:
+          column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0:
+            for e in t.stack key=e.id:
+              column navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="column" gap=8 padding=16:
+                if e.name != "home" && e.name != "settings":
+                  button "Back" press=back height=32 testId=`back-${e.name}`
+                if e.name == "home":
+                  head title="Home"
+                  text "Home"
+                  button "Open 1" press=open("1") height=32 testId="open"
+                if e.name == "item":
+                  head title=`Item ${e.params.id} (${count})`
+                  text `Item ${e.params.id}`
+                  button "Bump" press=bump height=32 testId="bump"
+                if e.name == "settings":
+                  if shown:
+                    head title="Settings"
+                    text "Titled"
+                  text "Settings"
+                  button "Hide title" press=toggle height=32 testId="toggle"
+                  button "Note" press=openNote height=32 testId="note"
+                if e.name == "note":
+                  head title="Note"
+                  text "Note"
+      row role="tablist" aria-label="Root":
+        button role="tab" aria-controls="panel-home" aria-selected=(nav.tab == "home") press=pick("home") testId="tab-home":
+          text "Home"
+        button role="tab" aria-controls="panel-settings" aria-selected=(nav.tab == "settings") press=pick("settings") testId="tab-settings":
+          text "Settings"

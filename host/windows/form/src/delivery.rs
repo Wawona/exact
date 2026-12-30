@@ -30,6 +30,12 @@ pub(crate) enum Event {
         displayed: u64,
     },
     Back,
+    /// A typed event a mounted provider view raised.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Native {
+        id: exact_windows_form::ViewId,
+        value: String,
+    },
     Paint(Viewport),
     #[cfg(feature = "documents")]
     Save,
@@ -42,6 +48,7 @@ impl Event {
     fn bytes(&self) -> usize {
         match self {
             Self::Edit(edit) => edit.inserted.capacity(),
+            Self::Native { value, .. } => value.capacity(),
             #[cfg(feature = "documents")]
             Self::SaveAs(path) => path.capacity(),
             _ => 0,

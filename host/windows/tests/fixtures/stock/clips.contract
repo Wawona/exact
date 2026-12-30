@@ -1,0 +1,85 @@
+use stock-button from "local/stock"
+
+routes nav:
+  home "/":
+    clip "/clip"
+    inner "/inner"
+    nested "/nested"
+    nestedok "/nestedok"
+    faded "/faded"
+    covered "/covered"
+    rounded "/rounded"
+
+component App:
+  state label = "Press"
+  state pressed = "none"
+  state shown = true
+  action changed(value: string):
+    pressed = value
+  action toClip:
+    nav = push(nav, path("clip"))
+  action toInner:
+    nav = push(nav, path("inner"))
+  action toNested:
+    nav = push(nav, path("nested"))
+  action toNestedOk:
+    nav = push(nav, path("nestedok"))
+  action toFaded:
+    nav = push(nav, path("faded"))
+  action toCovered:
+    nav = push(nav, path("covered"))
+  action toRounded:
+    nav = push(nav, path("rounded"))
+  action swapInner:
+    nav = replace(nav, path("inner"))
+  action swapNestedOk:
+    nav = replace(nav, path("nestedok"))
+  action leave:
+    nav = back(nav)
+  action fade:
+    shown = !shown
+  view:
+    main navigationBack="back" width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` position="absolute" inset=0 gap=8 padding=16:
+          button "Back" press=leave testId=`back-${e.name}` height=32
+          if e.name == "home":
+            button "Clip" press=toClip testId="to-clip" height=32
+            button "Inner" press=toInner testId="to-inner" height=32
+            button "Nested" press=toNested testId="to-nested" height=32
+            button "NestedOk" press=toNestedOk testId="to-nestedok" height=32
+            button "Faded" press=toFaded testId="to-faded" height=32
+            button "Covered" press=toCovered testId="to-covered" height=32
+            button "Rounded" press=toRounded testId="to-rounded" height=32
+            stock-button label=label change=changed testId="home-stock" height=40
+          elif e.name == "clip":
+            column overflow="hidden" height=20 testId="clip-box":
+              stock-button label=label change=changed testId="clip-stock" height=40 flex-shrink=0
+          elif e.name == "inner":
+            button "Swap" press=swapNestedOk testId="swap-nestedok" height=32
+            scroll display="flex" flex-direction="column" height=300 testId="inner-outer":
+              column overflow="hidden" height=60 testId="inner-clip":
+                column height=50 flex-shrink=0 testId="inner-spacer"
+                stock-button label=label change=changed testId="inner-stock" height=40 flex-shrink=0
+          elif e.name == "nested":
+            scroll display="flex" flex-direction="column" height=100 testId="nested-outer":
+              scroll display="flex" flex-direction="column" height=300 testId="nested-inner":
+                column height=150 flex-shrink=0 testId="nested-spacer"
+                stock-button label=label change=changed testId="nested-stock" height=40 flex-shrink=0
+          elif e.name == "nestedok":
+            button "Swap" press=swapInner testId="swap-inner" height=32
+            scroll display="flex" flex-direction="column" height=100 testId="ok-outer":
+              scroll display="flex" flex-direction="column" height=300 testId="ok-inner":
+                column height=20 flex-shrink=0 testId="ok-spacer"
+                stock-button label=label change=changed testId="ok-stock" height=40 flex-shrink=0
+          elif e.name == "faded":
+            button "Fade" press=fade testId="fade" height=32
+            column opacity=(shown ? 1 : 0) testId="faded-box":
+              stock-button label=label change=changed testId="faded-stock" height=40
+          elif e.name == "rounded":
+            column overflow="hidden" border-radius=16 height=60 testId="rounded-box":
+              stock-button label=label change=changed testId="rounded-stock" height=40 flex-shrink=0
+          else:
+            column position="relative" height=60 testId="covered-box":
+              stock-button label=label change=changed testId="covered-stock" height=40
+              column position="absolute" inset=0 background-color="#ff000080" testId="overlay"

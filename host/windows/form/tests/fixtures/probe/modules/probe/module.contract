@@ -1,0 +1,5 @@
+module:
+  view probe-view:
+    prop label: string
+    prop note: string?
+    event change(value: string)

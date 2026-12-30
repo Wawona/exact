@@ -1,6 +1,7 @@
 //! Build-time vector catalogue. Hosts receive bounded records.
 pub mod lower;
 pub mod record;
+pub mod symbol;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Catalogue {

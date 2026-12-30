@@ -1,0 +1,51 @@
+routes nav:
+  tab home "/":
+    item "/item/:id"
+  tab settings "/settings":
+    note "/note"
+
+component Nested:
+  state query = ""
+  state selected = "Alpha"
+  action search(value: string):
+    query = value
+  action choose(value: string):
+    selected = value
+  action pick(name: string):
+    nav = select(nav, name)
+  action open(id: string):
+    nav = push(nav, path("item", id))
+  action back:
+    nav = back(nav)
+  action openNote:
+    nav = push(nav, "/note")
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%" display="flex" flex-direction="column":
+      input value=query input=search aria-label="Search" height=32
+      column flex=1 min-height=0 position="relative":
+        for t in nav.tabs key=t.name:
+          column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0:
+            for e in t.stack key=e.id:
+              column navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="column" gap=8 padding=16:
+                if e.name != "home" && e.name != "settings":
+                  button "Back" press=back height=32
+                if e.name == "home":
+                  text "Home"
+                  text selected
+                  column role="listbox" aria-label="Names" height=120 width="100%":
+                    for item in ["Alpha", "Beta"] key=item:
+                      button appearance="none" role="option" aria-selected=(selected == item) press=choose(item) height=32 width="100%":
+                        text item
+                  button "Open 1" press=open("1") height=32
+                if e.name == "item":
+                  text `Item ${e.params.id}`
+                if e.name == "settings":
+                  text "Settings"
+                  button "Note" press=openNote height=32
+                if e.name == "note":
+                  text "Note"
+      row role="tablist" aria-label="Root":
+        button role="tab" aria-controls="panel-home" aria-selected=(nav.tab == "home") press=pick("home"):
+          text "Home"
+        button role="tab" aria-controls="panel-settings" aria-selected=(nav.tab == "settings") press=pick("settings"):
+          text "Settings"

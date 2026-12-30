@@ -1,0 +1,44 @@
+use stock-button from "local/stock"
+
+routes nav:
+  home "/":
+    detail "/detail"
+    other "/other"
+
+component App:
+  state label = "Press"
+  state pressed = "none"
+  state shown = true
+  action rename(value: string):
+    label = value
+  action changed(value: string):
+    pressed = value
+  action setPressed(value: string):
+    pressed = value
+  action open:
+    nav = push(nav, path("detail"))
+  action swap:
+    nav = replace(nav, path("other"))
+  action leave:
+    nav = back(nav)
+  action toggle:
+    shown = !shown
+  view:
+    main navigationBack="back" width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` position="absolute" inset=0 gap=8 padding=16:
+          if e.name == "home":
+            input type="text" value=label input=rename aria-label="Button label" testId="label" height=36
+            stock-button label=label change=changed testId="stock" height=40
+            input type="text" value=pressed input=setPressed aria-label="Pressed" testId="pressed-field" height=36
+            button "Open" press=open testId="open" height=32
+          elif e.name == "detail":
+            if shown:
+              stock-button label=label change=changed testId="detail-stock" height=40
+            text pressed testId="detail-pressed" height=24
+            button "Toggle" press=toggle testId="toggle" height=32
+            button "Swap" press=swap testId="swap" height=32
+            button "Back" press=leave testId="back" height=32
+          else:
+            stock-button label=label note="other" change=changed testId="other-stock" height=40
+            button "Back" press=leave testId="other-back" height=32

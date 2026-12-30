@@ -17,6 +17,15 @@ pub use apple::{
 pub mod install;
 mod linux;
 pub use linux::{linux_access, LinuxAccess};
+mod windows;
+pub mod windows_crate_build;
+mod windows_crates;
+pub use windows::{
+    is_sha256_hex, windows_presenter, windows_presenter_capturing, windows_source_closure,
+    windows_view, WindowsPackageManifest, WindowsProviderRecord, WINDOWS_PACKAGE_FORMAT,
+};
+pub use windows::{windows_presenter_linked, LinkedWindowsPresenter};
+pub use windows_crates::WindowsProviderCrate;
 mod parse;
 mod release;
 #[cfg(test)]
@@ -250,6 +259,13 @@ fn source_files(
             consulted.insert(child(modules, "Package.resolved")?);
         }
     }
+    if target == Target::Windows && windows_crates::present(&root.join("windows")) {
+        let app = root
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("invalid local module directory")?;
+        consulted.extend(windows_crates::inputs(app, root)?);
+    }
     paths.sort();
     Ok(paths)
 }
@@ -277,14 +293,26 @@ fn provider_files(
         let pick = match target {
             Target::Web => matches!(name.as_str(), "index.js" | "index.mjs" | "index.ts"),
             Target::Android => name.ends_with(".kt"),
-            Target::Linux if name == "lib.rs" => true,
-            Target::Linux => {
+            Target::Linux | Target::Windows if name == "lib.rs" => true,
+            // Opt-in locked local crates; source_files validates the whole set.
+            Target::Windows
+                if matches!(name.as_str(), "crates" | "crates.lock.json")
+                    && windows_crates::present(&dir) =>
+            {
+                false
+            }
+            Target::Linux | Target::Windows => {
                 return Err(format!(
-                    "{}: Linux providers take only lib.rs, found {name:?}",
-                    dir.display()
+                    "{}: {} providers take only lib.rs, found {name:?}",
+                    dir.display(),
+                    if target == Target::Linux {
+                        "Linux"
+                    } else {
+                        "Windows"
+                    }
                 ));
             }
-            Target::Windows | Target::Tvos => false,
+            Target::Tvos => false,
             _ => name.ends_with(".swift"),
         };
         if (folder != "apple"
@@ -320,13 +348,27 @@ fn provider_files(
     Ok(paths)
 }
 
+/// Name the one remedy that can satisfy a target without a selected provider.
+fn missing_provider(id: &str, target: Target) -> String {
+    let slug = &id[6..];
+    let name = target.as_str();
+    match target {
+        Target::Tvos => format!(
+            "{id} cannot run on tvos: Exact has no local module provider for tvos, so no modules/{slug}/tvos/ folder can satisfy it"
+        ),
+        Target::Linux | Target::Windows => format!(
+            "{id} needs a {name} provider at modules/{slug}/{name}/lib.rs"
+        ),
+        _ => format!("{id} needs a {name} implementation under modules/{slug}/{name}/"),
+    }
+}
+
 fn add_sources(
     root: &Path,
     targets: &[Target],
     schema: &mut ModuleSchema,
     consulted: &mut BTreeSet<PathBuf>,
 ) -> Result<(), String> {
-    let provider = &mut schema.providers[0];
     for target in Target::ALL {
         let mut refusal = None;
         // A declaration lists every host. Preserve a broken adapter's
@@ -334,7 +376,12 @@ fn add_sources(
         let files = if targets.contains(&target) {
             match apple::check_recording(&schema.slices[0].grants, target)
                 .and_then(|_| source_files(root, target, consulted))
-            {
+                .and_then(|files| {
+                    if target == Target::Windows && !files.is_empty() {
+                        windows_view(schema)?;
+                    }
+                    Ok(files)
+                }) {
                 Ok(files) => files,
                 Err(reason) if targets.len() > 1 => {
                     refusal = Some(reason);
@@ -347,22 +394,15 @@ fn add_sources(
         };
         let binding = files.first().cloned();
         let supported = binding.is_some();
+        let refusal_reason =
+            refusal.or_else(|| (!supported).then(|| missing_provider(&schema.package_id, target)));
+        let provider = &mut schema.providers[0];
         provider.targets.push(TargetSupport {
             target,
             supported,
             min_os: None,
             binding,
-            refusal_reason: refusal.or_else(|| {
-                (!supported).then(|| {
-                    format!(
-                        "{} needs a {} implementation under modules/{}/{}/",
-                        schema.package_id,
-                        target.as_str(),
-                        &schema.package_id[6..],
-                        target.as_str()
-                    )
-                })
-            }),
+            refusal_reason,
             predicates: vec![],
             receipt_class: ReceiptClass::Unattended,
         });

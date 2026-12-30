@@ -15,6 +15,8 @@ use exact_scene::{Snapshot, Text, TextColour, TextStyle};
 use std::collections::HashMap;
 
 mod offsets;
+#[cfg(feature = "fluent-symbols")]
+pub mod symbols;
 pub use offsets::Effects;
 
 /// The display's ground and ink, and the pair a disabled control is drawn in.
@@ -65,6 +67,9 @@ pub struct Painted {
     pub scrollers: Vec<Scroller>,
     /// How many scene nodes the walk painted or passed through.
     pub visited: usize,
+    /// Painted symbols and any failure to paint one in this frame.
+    #[cfg(feature = "fluent-symbols")]
+    pub symbols: symbols::FrameSymbols,
     rows: Option<RowRun>,
 }
 
@@ -318,6 +323,22 @@ pub trait Native {
         self.delegate(id, kind, rect)
     }
 
+    /// Every node the walk reaches, in paint order, with what its clipping
+    /// ancestors let through (`clip`) and its accumulated opacity (`alpha`,
+    /// 255 is opaque). A host that places its own windows over the frame reads
+    /// the actual render clip here; the default ignores both.
+    fn delegate_clipped(
+        &mut self,
+        id: u32,
+        kind: Kind,
+        rect: Rect,
+        _clip: Clip,
+        _alpha: u32,
+        palette: Palette,
+    ) -> bool {
+        self.delegate_scoped(id, kind, rect, palette)
+    }
+
     /// A native painter owns every label or none. It may record a label
     /// at the current position in the batch until the first CPU draw.
     fn label(
@@ -473,6 +494,8 @@ pub(crate) fn paint_with<const HARDWARE: bool>(
         controls: Vec::new(),
         scrollers: Vec::new(),
         visited: 0,
+        #[cfg(feature = "fluent-symbols")]
+        symbols: symbols::FrameSymbols::default(),
         rows: None,
     };
     let whole = Inherited {
@@ -609,7 +632,7 @@ fn node<'scene, const HARDWARE: bool>(
     let palette = from.palette.enter(view.companion, id);
     let ink = || palette.text_ink(snapshot, id).or(from.ink);
     let label_ink = || ink().unwrap_or_else(|| palette.canvas_text());
-    let delegated = native.delegate_scoped(id, kind, rect, palette);
+    let delegated = native.delegate_clipped(id, kind, rect, from.clip, alpha, palette);
     let grid = native.grid();
     // GTK composes the controls over a canvas and moves a gesture subtree.
     // Baking the same backgrounds underneath would double their opacity.
@@ -662,6 +685,54 @@ fn node<'scene, const HARDWARE: bool>(
         let clip = grid.clip(from.clip);
         out.frame
             .blit(picture, dest, mask, clip, alpha, from.sampling);
+    }
+    // A portable symbol the app gave no picture for: the shared outline, in this
+    // node's ink, fitted and turned as authored.
+    #[cfg(feature = "fluent-symbols")]
+    if let Some(name) = source
+        .filter(|key| alpha != 0 && !view.pictures.contains_key(*key))
+        .and_then(|key| key.strip_prefix("symbol:"))
+    {
+        let outer = (grid.rect(rect), grid.radii(radii));
+        let mask: &[_] = if widths == [0; 4] {
+            &[outer]
+        } else {
+            &[outer, inner(outer.0, outer.1, grid.widths(rect, widths))]
+        };
+        let dest = grid.rect(rect.inset(widths));
+        let degrees = meta.and_then(|m| m.image_rotation).unwrap_or(0.);
+        let size = (u32::try_from(dest.w), u32::try_from(dest.h));
+        if let (Ok(w), Ok(h)) = size {
+            // A role tint (light, dark, accent), else the literal pair, else the text ink.
+            let tint = snapshot
+                .row::<exact_scene::ColourRoles>(id)
+                .and_then(|(roles, _)| palette.role(roles.symbol_tint))
+                .or_else(|| {
+                    let role = meta?.tint_role?;
+                    palette.role(exact_scene::ColourRole::of(role.into())?)
+                })
+                .or_else(|| meta.and_then(|m| m.tint).map(|pair| palette.pick(pair)))
+                .unwrap_or_else(label_ink);
+            let mut budget = symbols::FRAME_WORK.saturating_sub(out.symbols.work);
+            let picture = symbols::render_with(name, w, h, degrees, tint, &mut budget);
+            out.symbols.work = symbols::FRAME_WORK - budget;
+            out.symbols.record(id, (w, h), &picture);
+            if let Ok(picture) = picture {
+                finish::<HARDWARE>(&mut out.frame, batch, native);
+                let clip = grid.clip(from.clip);
+                let nearest = crate::frame::Sampling::Nearest;
+                #[cfg(feature = "smooth-pictures")]
+                let nearest = if (picture.width, picture.height) != (w, h) {
+                    crate::frame::Sampling::Linear
+                } else {
+                    nearest
+                };
+                out.frame.blit(&picture, dest, mask, clip, alpha, nearest);
+            }
+        } else {
+            out.symbols
+                .record(id, (0, 0), &Err(symbols::Failure::SizeLimit));
+        }
     }
     if !HARDWARE && (kind.drawn_by_role() || kind == Kind::Text) {
         finish::<HARDWARE>(&mut out.frame, batch, native);

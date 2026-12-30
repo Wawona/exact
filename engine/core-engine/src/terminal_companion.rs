@@ -73,6 +73,28 @@ fn navigation(row: &TextNode) -> Option<Box<NavigationFacts>> {
     Some(Box::new(NavigationFacts { bar, scroll }))
 }
 
+/// A planar rotation as degrees; none for no turn or a turn off the z axis.
+fn image_rotation(paint: Option<&exact_core_plan::paint::PaintInputs<'_>>) -> Option<f32> {
+    paint?
+        .rotation
+        .map(exact_core_plan::paint::Rotation::transform)
+        .and_then(exact_core_plan::presentation::planar_degrees)
+        .filter(|degrees| *degrees != 0. && degrees.is_finite())
+}
+
+/// The role a tint names: a role tint, or the current colour when that is a role.
+fn tint_role(row: &TextNode, paint: &exact_core_plan::paint::PaintInputs<'_>) -> Option<u8> {
+    use exact_core_plan::paint::Tint;
+    match paint.tint? {
+        Tint::Role(id) => Some(id),
+        Tint::Current => {
+            let l = row.layout?;
+            (l.text.colour() && l.text.role_ink()).then_some(l.color as u8)
+        }
+        Tint::Pair(_) => None,
+    }
+}
+
 fn tint(row: &TextNode, paint: &exact_core_plan::paint::PaintInputs<'_>) -> Option<[u32; 2]> {
     use exact_core_plan::paint::Tint;
     match paint.tint? {
@@ -154,6 +176,8 @@ pub struct TerminalNodeMeta {
     pub background_material: Option<String>,
     pub glass_tint: Option<[u32; 2]>,
     pub tint: Option<[u32; 2]>,
+    /// The scene colour role (one-based) an image's tint names, where it names one.
+    pub tint_role: Option<u8>,
     pub placeholder: Option<String>,
     pub preferences: Option<Box<FieldPreferences>>,
     pub destructive: bool,
@@ -167,6 +191,8 @@ pub struct TerminalNodeMeta {
     pub value: Option<String>,
     pub image_source: Option<String>,
     pub object_fit: u32,
+    /// An image's planar CSS rotation, degrees clockwise.
+    pub image_rotation: Option<f32>,
     pub semantic_tag: Option<String>,
     pub aria_keyshortcuts: Option<String>,
     pub secure: bool,
@@ -633,9 +659,11 @@ where
                 || string(row, StringProperty::ImageSource)
                     != prev.image_source
                 || paint.as_ref().map_or(0, |p| p.object_fit) != prev.object_fit
+                || image_rotation(paint.as_ref()) != prev.image_rotation
                 || carried_str(row, PropId::BackgroundMaterial) != prev.background_material
                 || paint.as_ref().and_then(|p| p.glass_tint) != prev.glass_tint
                 || paint.as_ref().and_then(|p| tint(row, p)) != prev.tint
+                || paint.as_ref().and_then(|p| tint_role(row, p)) != prev.tint_role
                 || paint.as_ref().and_then(|p| p.colour_scope()) != previous.scopes.get(&node_num).copied()
                 || reader.reader_extended(row.id).and_then(|e| e.content_insets()) != previous.insets.get(&node_num).copied()
                 || carried_bool(row, PropId::Destructive) != prev.destructive
@@ -1178,8 +1206,10 @@ where
                 }
             }
             meta.object_fit = paint.as_ref().map_or(0, |p| p.object_fit);
+            meta.image_rotation = image_rotation(paint.as_ref());
             meta.glass_tint = paint.as_ref().and_then(|p| p.glass_tint);
             meta.tint = paint.as_ref().and_then(|p| tint(row, p));
+            meta.tint_role = paint.as_ref().and_then(|p| tint_role(row, p));
             let colour = paint.as_ref().and_then(|p| p.placeholder);
             if carried || colour.is_some() {
                 meta.preferences = preferences(row, colour);

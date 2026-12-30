@@ -1,0 +1,14 @@
+use probe-view from "local/probe"
+
+component App:
+  state name = "Probe"
+  state clicked = "none"
+  action rename(value: string):
+    name = value
+  action changed(value: string):
+    clicked = value
+  view:
+    column gap=8 padding=16:
+      input value=name input=rename aria-label="Probe label" height=40
+      probe-view label=name change=changed testId="probe" height=40
+      text clicked testId="clicked" height=24

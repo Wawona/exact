@@ -1,0 +1,5 @@
+module:
+  view stock-button:
+    prop label: string
+    prop note: string?
+    event change(value: string)

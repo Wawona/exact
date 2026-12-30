@@ -1,0 +1,66 @@
+name: Windows sealed candidate portable qualification
+on:
+  push:
+    branches: [ben/windows-exact3-native-reference]
+    paths:
+      - '.github/workflows/windows-candidate-proof.yml'
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      SOURCE_HEAD: cf8d5f110b55d97eb255e3227c98172858104fcd
+      SOURCE_TREE: 9a58968af7236ff8e8284da2b9f1e5c121b578ed
+      BASE_HEAD: 3fc880fb00d002d62e088bfe6e6456de3604a20d
+      PUSH_BEFORE: ${{ github.event.before }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact sealed source and proof-only delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = Wawona/exact
+          test "$GITHUB_REF" = refs/heads/ben/windows-exact3-native-reference
+          test "$PUSH_BEFORE" = "$BASE_HEAD"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$SOURCE_HEAD"
+          test "$(git rev-parse HEAD^^)" = "$BASE_HEAD"
+          test "$(git rev-parse "$SOURCE_HEAD^{tree}")" = "$SOURCE_TREE"
+          expected=$'.github/verification/windows-candidate-proof.sh\n.github/workflows/windows-candidate-proof.yml\n.github/workflows/windows-native-reference.yml\nhost/windows/tests/provider_crate_gnu_gate.rs\nhost/windows/tests/provider_crate_proof_export.rs'
+          test "$(git diff --name-only "$SOURCE_HEAD" HEAD)" = "$expected"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          mkdir -p "$RUNNER_TEMP/windows-proof-evidence"
+          git show -s --format='%H %T %P' "$SOURCE_HEAD" HEAD > "$RUNNER_TEMP/windows-proof-evidence/source-and-proof.txt"
+          sha256sum Cargo.lock rust-toolchain.toml > "$RUNNER_TEMP/windows-proof-evidence/locked-inputs.sha256"
+      - name: Prepare pinned Rust and mandatory GNU/wasm standard libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v rustup
+          rustup toolchain install 1.100.1 --profile minimal --target wasm32-unknown-unknown --target x86_64-pc-windows-gnu
+          rustc -Vv | tee "$RUNNER_TEMP/windows-proof-evidence/rustc.txt"
+          cargo -V | tee "$RUNNER_TEMP/windows-proof-evidence/cargo.txt"
+          test "$(rustc -V | cut -d' ' -f2)" = 1.100.1
+          rustup target list --installed --toolchain 1.100.1 | tee "$RUNNER_TEMP/windows-proof-evidence/targets.txt"
+          grep -Fx x86_64-pc-windows-gnu "$RUNNER_TEMP/windows-proof-evidence/targets.txt"
+          grep -Fx wasm32-unknown-unknown "$RUNNER_TEMP/windows-proof-evidence/targets.txt"
+      - name: Locked portable, Web, no-std and GNU cross-compile gates
+        shell: bash
+        run: bash .github/verification/windows-candidate-proof.sh
+      - name: Retain actual raw receipts, including failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-sealed-portable-proof
+          path: ${{ runner.temp }}/windows-proof-evidence/
+          if-no-files-found: warn
+          retention-days: 14

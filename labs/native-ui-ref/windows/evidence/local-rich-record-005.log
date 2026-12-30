@@ -1,0 +1,64 @@
+ Downloading crates ...
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 23m 33s
+
+running 6 tests
+test newly_ambiguous_record_keys_refuse_held_frame_dispatch ... ok
+test refuses_duplicate_or_unsafe_keys_at_projection ... ok
+test refuses_arbitrary_regions_dynamic_arguments_and_field_writes ... ok
+test keyed_options_reorder_dispatch_and_reject_stale_events ... ok
+test record_keys_fail_closed_on_ambiguous_or_malformed_bindings ... ok
+test record_keys_survive_duplicate_labels_rename_reorder_and_filter ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+
+running 3 tests
+test rejects_multiple_selected_options_at_projection ... ok
+test rejects_option_without_listbox_or_selection ... ok
+test native_reference_contract_and_state ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+
+running 25 tests
+test mount_count_and_dimensions_follow_the_plan ... ok
+test seeded_button_reads_the_draft_but_cannot_replace_it ... ok
+test seeded_conditional_deep_link_visits_the_reminder_once ... ok
+test seeded_compiled_form_mounts_its_own_fields_and_initial_text ... ok
+test seeded_conditional_mount_follows_input_while_a_frame_is_held ... ok
+test seeded_conditional_admission_checks_inactive_controls ... ok
+test seeded_conditional_fields_keep_only_the_current_mount ... ok
+test keyboard_hints_apply_only_to_the_named_field ... ok
+test seeded_enter_reads_the_draft_between_edits_while_paint_waits ... ok
+test seeded_buttons_require_a_fixed_caption_and_a_local_action ... ok
+test seeded_markdown_is_scoped_to_editable_textareas ... ok
+test seeded_placeholder_is_separate_from_the_field_value ... ok
+test seeded_one_runner_checks_every_plan_before_launch ... ok
+test seeded_keyboard_hints_do_not_filter_or_retarget_input ... ok
+test seeded_inactive_input_rejects_line_breaks_before_the_first_edit ... ok
+test seeded_route_requires_the_app_runner_and_stable_fields ... ok
+test seeded_label_roles_are_distinct_from_transparent_text ... ok
+test seeded_same_caption_buttons_before_and_after_fields_keep_distinct_actions ... ok
+test seeded_read_only_fields_keep_their_value_without_an_input_action ... ok
+test seeded_route_keeps_the_draft_through_submit_press_and_back ... ok
+test seeded_spelling_policy_is_fixed_when_the_field_mounts ... ok
+test seeded_submit_cannot_overwrite_an_editor_even_on_a_later_field ... ok
+test seeded_plans_that_can_diverge_from_a_live_control_are_refused ... ok
+test seeded_large_fields_fit_each_preview ... ok
+test seeded_root_scroll_keeps_the_review_button_reachable ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.76s
+
+
+running 1 test
+PLAN nodes=1512 component_defs=0 component_uses=0 surfaces=0 sources=13 resources=12 modules=0 fetches=0 timers=3 sequences=0 slots=89 persisted_slots=51 actions=103 derives=67 regions=175 routes=8 handlers=266
+NODE_TYPES={"Some(Control)": 115, "Some(Head)": 2, "Some(Image)": 124, "Some(List)": 11, "Some(NativeView)": 2, "Some(Pressable)": 111, "Some(ScrollView)": 14, "Some(Text)": 578, "Some(TextInput)": 41, "Some(View)": 514}
+PROPS={"Some(AccessibilityChecked)": 45, "Some(AccessibilityControls)": 3, "Some(AccessibilityCurrent)": 2, "Some(AccessibilityElementsHidden)": 2, "Some(AccessibilityExpanded)": 7, "Some(AccessibilityHeadingLevel)": 16, "Some(AccessibilityKeyShortcuts)": 3, "Some(AccessibilityLabel)": 248, "Some(AccessibilityRole)": 259, "Some(AccessibilitySelected)": 43, "Some(ButtonStyle)": 4, "Some(Checked)": 45, "Some(Closedby)": 2, "Some(Command)": 12, "Some(Commandfor)": 12, "Some(Destructive)": 8, "Some(Disabled)": 11, "Some(DisabledStyled)": 2, "Some(FontShorthand)": 69, "Some(GroupedAction)": 47, "Some(GroupedRowSeparator)": 199, "Some(HeadTitle)": 2, "Some(Href)": 1, "Some(Id)": 24, "Some(ImageSource)": 124, "Some(ListStyle)": 10, "Some(Max)": 10, "Some(Min)": 10, "Some(NativeViewModuleName)": 2, "Some(NativeViewProps)": 2, "Some(NavigationBack)": 1, "Some(NavigationKey)": 7, "Some(NavigationPresentation)": 4, "Some(NavigationScroll)": 3, "Some(NavigationSplit)": 2, "Some(Placeholder)": 41, "Some(SemanticTag)": 337, "Some(TestId)": 431, "Some(Text)": 578, "Some(Title)": 5, "Some(Type)": 152, "Some(Value)": 261}
+REGIONS={"Each": 15, "When": 160}
+EVENTS={"Change": 98, "Contextmenu": 3, "Input": 33, "Navigate": 1, "Press": 131}
+TARGET_CHECK=pass
+ACTUAL_WINDOWS_FORM_ADMISSION_REFUSAL=form regions support only if/else and direct keyed listbox options
+test actual_product_admission_audit ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.67s
+

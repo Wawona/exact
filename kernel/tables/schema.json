@@ -5738,6 +5738,16 @@
       "tags-all",
       "circlebadge.2",
       "M9 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0ZM5 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0Z"
+    ],
+    [
+      "computer",
+      "desktopcomputer",
+      "M3 4h18v13H3ZM8 21h8M12 17v4"
+    ],
+    [
+      "network-computer",
+      "server.rack",
+      "M3 4h18v7H3ZM3 13h18v7H3ZM6 7.5h.01M6 16.5h.01M9 7.5h8M9 16.5h8"
     ]
   ],
   "symbolAliases": [

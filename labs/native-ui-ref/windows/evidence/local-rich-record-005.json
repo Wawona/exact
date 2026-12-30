@@ -1,0 +1,77 @@
+{
+  "checkpoint": "windows-native-rich-record-005",
+  "scope": "Linux-hosted actual lowered Exact Contract Windows form model; no native Windows HWND, product launch or Wayland claim",
+  "prior_exact_commit": "34bc9ae2eead328a2efbb1c30276687f69c09d93",
+  "prior_native_windows_candidate": "eea6506c8e61bf893797e46d5d00b9219060474f",
+  "product_immutable_commit": "323e19d1ba4ff41b5faf3241a78ca85f199f0e7d",
+  "product_path": "apps/wawona-exact3/app.contract",
+  "toolchain": "Rust 1.100.1",
+  "ibex3_lock_commit": "6381469ece305b844ff4eecf5da7595607cf2143",
+  "commands": [
+    "cargo +1.100.1 test --locked -p exact-windows-form --features apps --test keyed_navigation --test native_reference --test plans --test product_admission_audit -- --nocapture",
+    "Set PRODUCT_CONTRACT to pinned Wawona checkout apps/wawona-exact3/app.contract; copy archived product-admission-audit.rs temporarily to host/windows/form/tests/product_admission_audit.rs then remove it after the run."
+  ],
+  "result": {
+    "model_pass": 34,
+    "model_fail": 0,
+    "keyed": 6,
+    "native_reference_model": 3,
+    "existing_form_plans": 25,
+    "diagnostic_pass": 1,
+    "target_check": "pass",
+    "actual_product_form_admission": "refused",
+    "actual_refusal": "form regions support only if/else and direct keyed listbox options",
+    "native_runtime": "not-run",
+    "product_launch": "not-run",
+    "desktop_accessible_name_focus": "open; previous receipt 52021408585"
+  },
+  "checks": [
+    "Rich records use direct item field key, matching explicit authored id and typed string press arg, independent direct display field; IDs are core generation-bound, no second selection store.",
+    "Duplicate captions are permitted: actual named record fixture proves selection, rename, reorder, filter, remount, bound action argument and stale target refusal.",
+    "Missing or mismatched id/key/arg, computed caption beyond the direct field, draft-field writer, duplicate or empty key refused. Ambiguous live state refuses held-frame dispatch.",
+    "Unrelated region, typed-service, native module, timer and persistence refusal stays fail-closed."
+  ],
+  "plan_counts": {
+    "nodes": 1512,
+    "each": 15,
+    "when": 160,
+    "sources": 13,
+    "resources": 12,
+    "timers": 3,
+    "persisted_slots": 51,
+    "routes": 8,
+    "actions": 103,
+    "native_views": 2
+  },
+  "files_sha256": {
+    "host/windows/form/src/admit.rs": "a17bbe4aaab1b35b77c1240b19cff0dabddc0b6960169aaa2f6b23a9deed5ca0",
+    "host/windows/form/src/lib.rs": "9c42dbef0bbb06aa7dcf0209ab7b6bf847e6be8fd2c9b0526c4e4c405276abca",
+    "host/windows/form/src/navigation.rs": "fd7cc2e712a5f7d30a1b4abe7ffe57cf33741537d6881b1531cad3dfb863f46b",
+    "host/windows/form/tests/keyed_navigation.rs": "ebb79c6d1ead37ad1221c1d5fb682236b27a29fbe5f70a53de86c38bfed65f6c",
+    "labs/native-ui-ref/windows/evidence/local-rich-record-005.log": "26c4194c8ff7589fae82193fc09925d3b48456f731c553801d5566cdc22347f3",
+    "labs/native-ui-ref/windows/evidence/product-admission-audit.rs": "792e9b3c6dbd082dd45ce47a3a236a3e1b20e1f3fb45537a10f33b66042a4983"
+  },
+  "raw_log_sha256": "87e069a7b41642bb0645eb7541c0d164c8791967acd0e677e8b04a1d5b246cf0",
+  "next": [
+    {
+      "gate": "nested shared navigation",
+      "source": "app.contract:793/795",
+      "reason": "nav.tabs and nested t.stack are not direct listbox options; preserve real shared router identity and native header/toolbar/split semantics."
+    },
+    {
+      "gate": "actual machine rows",
+      "source": "app.contract:1664/1682",
+      "reason": "keyed rich MachineSidebarRow contains native status/icon/context actions and is nested under scrolling/conditional sections; no fake replacement."
+    },
+    {
+      "gate": "typed durable services",
+      "source": "app.contract:182/378/413; data/src/lib.rs:23-35; data/src/catalog.rs:135-139",
+      "reason": "Catalog-state source ABI, durable transactions and acknowledgements must use an explicitly chosen real shared provider; legacy Rust path only admits macOS and arg positions differ. Verify package selection before changes."
+    },
+    {
+      "gate": "native module",
+      "source": "app.json:173-181; modules/wawona-present",
+      "reason": "Windows sets dimensions/painter only; Windows transport/surface module must attach real core, lifecycle and native platform integration."
+    }
+  ]
+}

@@ -15,6 +15,18 @@ pub fn target_links(host: &str, plan: &Plan) -> (Links, AdmissionHost) {
         .with_wakelock(matches!(host, "ios" | "macos" | "android"))
         .with_orientationlock(host == "ios")
         .with_clipboard_writer(exact_core_plan::clipboard_writer_required(plan));
+    // The Windows CPU painter turns admitted symbol images itself when no
+    // picture preview is linked. `exact check windows` has no picture preview,
+    // so this is the host rule `image_turns: !pictures && turns_only_symbols`
+    // with `pictures` false. Other targets keep the shared tables unchanged.
+    let links = if host == "windows" {
+        Links {
+            image_turns: exact_core_plan::symbol_turns::turns_only_symbols(plan),
+            ..links
+        }
+    } else {
+        links
+    };
     match host {
         "macos" => (links, AdmissionHost::AppKit),
         "ios" => (links, AdmissionHost::UIKit),

@@ -1,0 +1,140 @@
+{
+  "scope": "actual Windows native initial candidate capture only; accessibility gate failed, remaining interaction and outline gates not run",
+  "exact_source_commit": "eea6506c8e61bf893797e46d5d00b9219060474f",
+  "orchestration_commit": "16c30c5b69f1471739b35836e2d3fc65ccd29680",
+  "workflow_run": "https://github.com/Wawona/Wawona/actions/runs/52018097503",
+  "artifact": "https://github.com/Wawona/Wawona/actions/runs/52018097503/artifacts/17940436042",
+  "artifact_sha256": "dc00edf5a5bbcafbe274da51760ef4217660e98548aff14401ba8402089e52e5",
+  "receipt_sha256": "30772f83b3957b683ca6936b78f49000bd788a02bd519b7805756342fb593f8e",
+  "native_compile": "pass",
+  "native_link": "pass",
+  "contract_model_tests": "3 passed",
+  "stock_compile_link": "pass",
+  "native_candidate_initial": "actual foreground capture; SysListView32, two rows, selected index 0, native image list present and native accessible name matched",
+  "accessibility": "failed: managed AutomationElement.GetCurrentPattern SelectionPattern Unsupported Pattern",
+  "remaining": "candidate keyboard, action, filter restore, narrow capture, outline regression not run in this workflow",
+  "receipt": {
+    "scope": "native reference lab and Exact3 form fixture only; posted native messages, no physical input or Wawona launch",
+    "os": {
+      "Caption": "Microsoft Windows Server 2022 Datacenter",
+      "Version": "10.0.20348",
+      "BuildNumber": "20348"
+    },
+    "arch": "AMD64",
+    "session": 2,
+    "captures": [
+      {
+        "sha256": "0f35d953cb6145d70f1b38faffc67a0e866125c8a14136c89534e42ea77c55b3",
+        "width": 1024,
+        "client_height": 611,
+        "client_width": 1008,
+        "dpi": 96,
+        "name": "stock-1024-initial",
+        "sample_colors": 58,
+        "height": 650
+      },
+      {
+        "sha256": "bc2aad04cac039a43249b88aa6f34eca8cb040cae35e7da9bebf0b63eedc88ef",
+        "width": 1024,
+        "client_height": 611,
+        "client_width": 1008,
+        "dpi": 96,
+        "name": "stock-1024-remote",
+        "sample_colors": 60,
+        "height": 650
+      },
+      {
+        "sha256": "1597c9b87b00aa4e888edcdcf4fe7fcaad79580c455f3bdcec9d48949257a3eb",
+        "width": 1024,
+        "client_height": 611,
+        "client_width": 1008,
+        "dpi": 96,
+        "name": "stock-1024-action",
+        "sample_colors": 60,
+        "height": 650
+      },
+      {
+        "sha256": "317c01859173a1f6c96ab30d2d503a7529bb94ccc3a9629eb427de63ec074965",
+        "width": 740,
+        "client_height": 611,
+        "client_width": 724,
+        "dpi": 96,
+        "name": "stock-740-filtered",
+        "sample_colors": 53,
+        "height": 650
+      },
+      {
+        "sha256": "bfd6fed340ce1290626fda6e94222df0152dc7463eef6809ada48a150e20326f",
+        "width": 1024,
+        "client_height": 611,
+        "client_width": 1008,
+        "dpi": 96,
+        "name": "exact-1024-initial",
+        "sample_colors": 55,
+        "height": 650
+      }
+    ],
+    "controls": {
+      "exact": [
+        {
+          "text": "Search machines",
+          "class": "ExactField"
+        },
+        {
+          "text": "Machine navigation",
+          "class": "SysListView32"
+        },
+        {
+          "text": "",
+          "class": "SysHeader32"
+        },
+        {
+          "text": "Start",
+          "class": "Button"
+        }
+      ],
+      "stock": [
+        {
+          "text": "Machines",
+          "class": "Static"
+        },
+        {
+          "text": "",
+          "class": "Edit"
+        },
+        {
+          "text": "",
+          "class": "SysTreeView32"
+        },
+        {
+          "text": "Local workspace",
+          "class": "Static"
+        },
+        {
+          "text": "Connection",
+          "class": "Static"
+        },
+        {
+          "text": "Native shell",
+          "class": "Static"
+        },
+        {
+          "text": "Stopped",
+          "class": "Static"
+        },
+        {
+          "text": "Start",
+          "class": "Button"
+        }
+      ]
+    },
+    "interactions": {
+      "stock": {
+        "filter": "one matching item",
+        "action_changed_pixels": 66,
+        "selection_changed_pixels": 591,
+        "close": "exit0"
+      }
+    }
+  }
+}

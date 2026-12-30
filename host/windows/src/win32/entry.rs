@@ -19,6 +19,7 @@ const INSTALL: u32 = WM_APP + 5;
 
 struct Placement {
     faces: [Option<Face>; LIMIT],
+    mounted: Option<Vec<Face>>,
     version: u64,
     focused: Option<u32>,
     height: i32,
@@ -30,12 +31,16 @@ struct Placement {
 pub(crate) struct Pending {
     last: Option<(u64, Option<u32>, [Option<(u32, u32)>; LIMIT])>,
     next: Option<Placement>,
+    mounted_last: Option<((u64, Option<u32>), Vec<crate::field::FieldId>)>,
 }
 
 pub(super) fn publish<C: crate::Sources>(
     handle: usize,
     display: &mut Display<C>,
 ) -> std::result::Result<(), String> {
+    if C::FIELDS == crate::field::Configuration::Mounted {
+        return publish_mounted(handle, display);
+    }
     let size = display.view.shown;
     let grid = display::frame::Grid::new(display.host.size(), size);
     let mut faces: [Option<Face>; LIMIT] = Default::default();
@@ -69,6 +74,7 @@ pub(super) fn publish<C: crate::Sources>(
             .next
             .replace(Placement {
                 faces,
+                mounted: None,
                 version,
                 focused,
                 height: size.1 as i32,
@@ -101,7 +107,145 @@ impl Face {
     }
 }
 
+fn publish_mounted<C: crate::Sources>(
+    handle: usize,
+    display: &mut Display<C>,
+) -> std::result::Result<(), String> {
+    let size = display.view.shown;
+    let grid = display::frame::Grid::new(display.host.size(), size);
+    // A publication always follows a presented frame.
+    let version = display
+        .view
+        .targets
+        .version
+        .load(std::sync::atomic::Ordering::Acquire);
+    let mut faces = display.view.mounted.faces();
+    for face in &mut faces {
+        face.area = grid.rect(face.area);
+    }
+    let focused = display.host.focus();
+    let identities: Vec<_> = faces.iter().filter_map(|f| f.mounted).collect();
+    let notify = {
+        let mut pending = display.view.targets.field.lock().unwrap();
+        let key = (version, focused);
+        if pending.mounted_last.as_ref() == Some(&(key, identities.clone())) {
+            return Ok(());
+        }
+        pending.mounted_last = Some((key, identities));
+        pending
+            .next
+            .replace(Placement {
+                faces: Default::default(),
+                mounted: Some(faces),
+                version,
+                focused,
+                height: size.1 as i32,
+                #[cfg(feature = "range-text")]
+                replacement: None,
+            })
+            .is_none()
+    };
+    if notify {
+        unsafe { PostMessageW(Some(HWND(handle as _)), INSTALL, WPARAM(0), LPARAM(0)) }
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 impl Port {
+    fn dynamic(&self, hwnd: usize) -> Option<std::rc::Rc<Control>> {
+        self.mounted_children
+            .borrow()
+            .iter()
+            .find(|c| c.hwnd.0 as usize == hwnd)
+            .cloned()
+    }
+
+    unsafe fn install_mounted(&self, faces: Vec<Face>, frame: &Placement) -> Result<()> {
+        let parent = HWND(self.hwnd);
+        let before = GetFocus();
+        let owned = before == parent || self.dynamic(before.0 as usize).is_some();
+
+        let retired: Vec<_> = {
+            let mut children = self.mounted_children.borrow_mut();
+            let mut retired = Vec::new();
+            let mut i = 0;
+            while i < children.len() {
+                if faces.iter().any(|f| f.mounted == children[i].mounted) {
+                    i += 1;
+                } else {
+                    retired.push(children.remove(i));
+                }
+            }
+            retired
+        };
+        for control in retired {
+            // Detach first: destroying a control must not deliver its discarded
+            // draft or its focus notifications to the replacement.
+            SetWindowLongPtrW(control.hwnd, GWLP_USERDATA, 0);
+            if GetFocus() == control.hwnd {
+                let _ = SetFocus(Some(parent));
+            }
+            let _ = DestroyWindow(control.hwnd);
+        }
+
+        let mut target = parent;
+        for face in &faces {
+            let existing = self
+                .mounted_children
+                .borrow()
+                .iter()
+                .find(|c| c.mounted == face.mounted)
+                .cloned();
+            let control = match existing {
+                Some(c) => c,
+                None => {
+                    if !self.mounted_class.get() {
+                        let class = WNDCLASSW {
+                            style: CS_DBLCLKS,
+                            hInstance: GetModuleHandleW(None)?.into(),
+                            hCursor: LoadCursorW(None, IDC_IBEAM)?,
+                            lpszClassName: w!("ExactField"),
+                            lpfnWndProc: Some(child),
+                            ..Default::default()
+                        };
+                        if RegisterClassW(&class) == 0 {
+                            return Err(Error::from_thread());
+                        }
+                        self.mounted_class.set(true);
+                    }
+                    let c = std::rc::Rc::new(Control::new(
+                        parent,
+                        face,
+                        frame.version,
+                        Line::interactive,
+                    )?);
+                    c.set_limit(face.max_length);
+                    self.mounted_children.borrow_mut().push(c.clone());
+                    SetLastError(WIN32_ERROR(0));
+                    SetWindowLongPtrW(c.hwnd, GWLP_USERDATA, self as *const Self as isize);
+                    if GetLastError().is_err() {
+                        return Err(Error::from_thread());
+                    }
+                    c
+                }
+            };
+            control.place(face, frame.version, frame.height)?;
+            if frame.focused == Some(control.id.node) {
+                target = control.hwnd;
+            }
+        }
+        let current = GetFocus();
+        // Do not take focus from another application or a different window.
+        if (owned || current == parent)
+            && (current == parent || self.dynamic(current.0 as usize).is_some())
+            && current != target
+        {
+            let _ = SetFocus(Some(target));
+        }
+        Ok(())
+    }
+
     fn post_field(&self, message: Message) -> Result<()> {
         self.tx
             .try_send(message)
@@ -157,10 +301,27 @@ impl Port {
         if hwnd == self.hwnd && msg == INSTALL {
             return Some(self.install().map(|_| 0));
         }
+        if let Some(field) = self.dynamic(hwnd as usize) {
+            return Some(field.handle(self, msg, WPARAM(w), LPARAM(l)).map(|v| v.0));
+        }
         if let Some(field) = self.controls().find(|c| c.hwnd.0 == hwnd) {
             return Some(field.handle(self, msg, WPARAM(w), LPARAM(l)).map(|v| v.0));
         }
         if hwnd == self.hwnd && matches!(msg, WM_LBUTTONDOWN | WM_CONTEXTMENU) {
+            if let Some(field) = self.dynamic(GetFocus().0 as usize) {
+                if let Err(e) = field.finish_input(self) {
+                    return Some(Err(e));
+                }
+                let _ = SetFocus(Some(HWND(self.hwnd)));
+                let id = field.mounted.unwrap();
+                if let Err(e) = self.post_field(
+                    self.targets
+                        .mounted_field(id, crate::field::FieldAction::Blur),
+                ) {
+                    return Some(Err(e));
+                }
+                return None;
+            }
             let field = self.sender(GetFocus()).ok()?;
             let _ = SetFocus(Some(HWND(self.hwnd)));
             if let Err(e) = self.post_field(self.targets.field_focus(field, false)) {
@@ -171,6 +332,32 @@ impl Port {
     }
 
     pub(super) unsafe fn field_key(&self, msg: &super::MSG) -> Result<bool> {
+        if let Some(field) = self.dynamic(msg.hwnd as usize) {
+            // Escape outside composition discards a draft that has not reached
+            // the model. During composition the text service owns Escape.
+            if msg.message == WM_KEYDOWN
+                && msg.wParam == usize::from(VK_ESCAPE.0)
+                && msg.lParam & (1 << 30) == 0
+                && !field.store().is_composing()
+            {
+                field.finish_input(self)?;
+                self.mounted_action(
+                    field.mounted.unwrap(),
+                    crate::field::FieldAction::Revert,
+                    field.revision.get(),
+                )?;
+            }
+            return field.key(
+                self,
+                &MSG {
+                    hwnd: field.hwnd,
+                    message: msg.message,
+                    wParam: WPARAM(msg.wParam),
+                    lParam: LPARAM(msg.lParam),
+                    ..Default::default()
+                },
+            );
+        }
         let Some(field) = self.controls().find(|c| c.hwnd.0 == msg.hwnd) else {
             return Ok(false);
         };
@@ -238,6 +425,36 @@ impl Port {
 }
 
 impl FieldHost for Port {
+    fn mounted_edit(&self, id: crate::field::FieldId, edit: Edit) -> Result<()> {
+        let displayed = edit.displayed;
+        let mut message = self.targets.mounted_field(
+            id,
+            crate::field::FieldAction::Edit {
+                revision: edit.revision,
+                replaced: edit.replaced,
+                inserted: edit.inserted,
+                composing: edit.composing,
+            },
+        );
+        if let Some(crate::field::Event::Mounted(d)) = message.field.as_mut() {
+            d.set_displayed(displayed);
+        }
+        self.post_field(message)
+    }
+
+    fn mounted_action(
+        &self,
+        id: crate::field::FieldId,
+        action: crate::field::FieldAction,
+        displayed: u64,
+    ) -> Result<()> {
+        let mut message = self.targets.mounted_field(id, action);
+        if let Some(crate::field::Event::Mounted(d)) = message.field.as_mut() {
+            d.set_displayed(displayed);
+        }
+        self.post_field(message)
+    }
+
     fn closing(&self) -> bool {
         unsafe { GetWindowLongPtrW(HWND(self.hwnd), GWLP_USERDATA) == 0 }
     }
@@ -255,14 +472,42 @@ impl FieldHost for Port {
     }
 
     fn submit(&self, field: Field, displayed: u64, revision: u64) -> Result<()> {
+        let dynamic = self
+            .mounted_children
+            .borrow()
+            .iter()
+            .find(|c| c.id == field)
+            .and_then(|c| c.mounted);
+        if let Some(id) = dynamic {
+            return self.mounted_action(
+                id,
+                crate::field::FieldAction::Submit { revision },
+                displayed,
+            );
+        }
         self.post_field(self.targets.submit(field, displayed, revision))
     }
 
     unsafe fn focused(&self, hwnd: HWND) -> Result<()> {
+        if let Some(field) = self.dynamic(hwnd.0 as usize) {
+            return self.mounted_action(
+                field.mounted.unwrap(),
+                crate::field::FieldAction::Focus,
+                field.revision.get(),
+            );
+        }
         self.post_field(self.targets.field_focus(self.sender(hwnd)?, true))
     }
 
     unsafe fn traverse(&self, hwnd: HWND, back: bool) -> Result<()> {
+        if let Some(field) = self.dynamic(hwnd.0 as usize) {
+            field.finish_input(self)?;
+            return self.mounted_action(
+                field.mounted.unwrap(),
+                crate::field::FieldAction::Tab { back },
+                field.revision.get(),
+            );
+        }
         self.post_field(self.targets.field_tab(self.sender(hwnd)?, back))
     }
 
@@ -273,7 +518,12 @@ impl FieldHost for Port {
 
     unsafe fn install(&self) -> Result<()> {
         let pending = self.targets.field.lock().unwrap().next.take();
-        let Some(frame) = pending else { return Ok(()) };
+        let Some(mut frame) = pending else {
+            return Ok(());
+        };
+        if let Some(faces) = frame.mounted.take() {
+            return self.install_mounted(faces, &frame);
+        }
         let parent = HWND(self.hwnd);
         let mut target = parent;
         for (index, face) in frame.faces.iter().enumerate() {

@@ -55,6 +55,8 @@ pub use exact_core_data::{
 pub use exact_core_eval::{untyped, ReadSite, Trap};
 mod field;
 pub mod icons;
+#[cfg(not(exact_core_no_std))]
+pub mod symbol_turns;
 pub use field::style_refusal;
 pub mod live_time;
 mod panels;
@@ -267,6 +269,10 @@ impl Decoder {
 #[derive(Clone, Copy)]
 pub struct Links {
     pub decoder: Decoder,
+    /// The host's own painter turns symbol images, so a planar `rotate` on one is
+    /// admitted outside a canvas presenter. The host proves every turn is on such an
+    /// image before it selects this.
+    pub image_turns: bool,
     pub product: Option<&'static Product>,
     /// Present when the plan declares a native clipboard operation, including an unused action.
     pub clipboard: Option<fn(&Plan, ClipboardSite<'_>, bool, &mut Option<bool>) -> bool>,
@@ -502,6 +508,7 @@ impl Links {
         let uikit = native_tables::uikit_scene(host, self.style_column);
         let apple = appkit || uikit;
         let canvas_styles = apple || preview || host == AdmissionHost::AndroidCanvas;
+        let image_turns = self.image_turns && host == AdmissionHost::Portable;
         let clipboard_writer = self.property_mask & CLIPBOARD_WRITER != 0
             && (host.supports_clipboard()
                 || host == AdmissionHost::Portable && self.clipboard.is_some());
@@ -574,7 +581,9 @@ impl Links {
             }
             support::lookup_for(key, uikit, host)
                 .filter(|rule| {
-                    (canvas_styles || !matches!(key, "style.rotate" | "style.rotate_axis" | "style.background_image" | "style.layout_transition"))
+                    (canvas_styles
+                        || (image_turns && matches!(key, "style.rotate" | "style.rotate_axis"))
+                        || !matches!(key, "style.rotate" | "style.rotate_axis" | "style.background_image" | "style.layout_transition"))
                         && (host == AdmissionHost::UIKit || !matches!(rule, Lower::Paint(id) if *id == crate::vocab::StyleId::Filter as u16))
                         && (host != AdmissionHost::Portable || uikit || !matches!(rule, Lower::Style(p) if p.scroll_spacing()))
                         && (appkit || host == AdmissionHost::Gtk || !matches!(rule, Lower::Paint(id) if *id == crate::vocab::StyleId::CaretColor as u16))

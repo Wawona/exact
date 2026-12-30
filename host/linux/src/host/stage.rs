@@ -343,9 +343,29 @@ where
         wake: impl Fn() + Send + Sync + 'static,
         platform: Box<dyn exact_scene::text::StyledPlatform>,
     ) -> Result<Self, String> {
+        Self::boot_window_settings(app, (id, url), backends, size, links, wake, platform, None)
+    }
+
+    /// Boot a window whose declared persisted root state uses `settings`.
+    /// The store is installed before the first open and before the session
+    /// attaches to the app, which orders saves between the app's windows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn boot_window_settings(
+        app: &Arc<ExactApp>,
+        (id, url): (u64, &str),
+        backends: (C, H),
+        size: (u32, u32),
+        links: Links,
+        wake: impl Fn() + Send + Sync + 'static,
+        platform: Box<dyn exact_scene::text::StyledPlatform>,
+        settings: Option<Arc<dyn exact_core_plan::RootSettings>>,
+    ) -> Result<Self, String> {
         let mut host = Self::start_measured(
             app.plan(),
             (id, url, |engine| {
+                if let Some(settings) = settings {
+                    engine.set_root_settings(settings);
+                }
                 #[cfg(feature = "list-seek")]
                 engine.deliver_list_seeks();
                 engine.attach_app(app.clone(), id == 1, wake)
@@ -475,6 +495,78 @@ where
     /// An action can retire a control while its last frame still awaits presentation.
     pub fn live_generation(&self, node: u32) -> Option<u32> {
         self.engine.node_generation(node)
+    }
+
+    /// The plan that created this host's mounted fields.
+    pub fn field_plan(&self) -> &Plan {
+        self.engine.plan()
+    }
+
+    /// Declaration of a live field, only while its shown generation is still mounted.
+    pub fn field_declaration(&self, node: u32) -> Option<exact_plan::NodesId> {
+        let generation = self.snapshot.item(node)?.node.generation;
+        self.engine.field_declaration(node, generation)
+    }
+
+    /// Whether a field can receive native input independently of clipping.
+    pub fn field_active(&self, node: u32) -> bool {
+        let scene = &self.snapshot;
+        if !self.enabled(node)
+            || !self.editable(node)
+            || self.inert(node)
+            || self.inactive_pane(node)
+            || scene.navigation_covered(node)
+        {
+            return false;
+        }
+        for id in std::iter::successors(Some(node), |&n| scene.parent(n)) {
+            if scene
+                .row::<exact_scene::Authored>(id)
+                .is_some_and(|(a, _)| a.state & exact_scene::state::DISPLAYNONE != 0)
+                || scene
+                    .item(id)
+                    .is_none_or(|i| i.node.flags & (exact_scene::flag::DISABLED) != 0)
+            {
+                return false;
+            }
+            if self
+                .companion
+                .nodes
+                .get(&id)
+                .is_some_and(|m| m.opacity <= 0.0)
+            {
+                return false;
+            }
+        }
+        // Native modal presenters are not part of the general field path.
+        self.companion.open_modals.is_empty()
+    }
+
+    /// Present another frame after a native editor was rebuilt.
+    pub fn invalidate_field_frame(&mut self) {
+        self.stale = true;
+    }
+
+    /// Change focus only between native fields and deliver the engine's focus events.
+    pub fn native_field_focus(&mut self, node: Option<u32>) -> Result<(), String> {
+        let next = node.filter(|&id| self.field_active(id));
+        let previous = self.focus;
+        if previous == next {
+            return Ok(());
+        }
+        self.focus = next;
+        self.stale = true;
+        if let Some(old) = previous {
+            if self.live_generation(old).is_some() {
+                self.engine.terminal_focus(old, false)?;
+            }
+        }
+        if let Some(new) = next {
+            if self.live_generation(new).is_some() && self.field_active(new) {
+                self.engine.terminal_focus(new, true)?;
+            }
+        }
+        self.settle()
     }
 
     /// Use bilinear sampling for scaled stills supplied by this provider.

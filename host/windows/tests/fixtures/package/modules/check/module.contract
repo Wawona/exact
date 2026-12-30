@@ -1,0 +1,5 @@
+module:
+  view check-box:
+    prop label: string
+    prop checked: bool
+    event toggle(value: bool)

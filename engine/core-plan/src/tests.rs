@@ -49,6 +49,7 @@ pub(crate) const DYNAMIC: Links = Links {
         | TIMERS,
     style_column: Some(StyleColumn::Web),
     uikit_row_inset: None,
+    image_turns: false,
     layout: Some(exact_core_layout::driver_all_without_inline),
     body: Bodies {
         admits: None,

@@ -187,18 +187,72 @@ fn implementation(
             .to_str()
             .ok_or("module path is not UTF-8")?
             .replace('\\', "/");
-        digest.update((name.len() as u64).to_be_bytes());
-        digest.update(name.as_bytes());
         if target == Target::Macos && file.is_symlink() {
+            digest.update((name.len() as u64).to_be_bytes());
+            digest.update(name.as_bytes());
             let link = mac_framework_alias(&file)?;
             digest.update(b"framework-alias\0");
             digest.update(Sha256::digest(link.as_os_str().as_encoded_bytes()));
         } else {
             let bytes = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            digest.update(Sha256::digest(bytes));
+            implementation_file(&mut digest, &name, &bytes);
         }
     }
     Ok(format!("{:x}", digest.finalize()))
+}
+
+fn implementation_file(digest: &mut Sha256, name: &str, bytes: &[u8]) {
+    digest.update((name.len() as u64).to_be_bytes());
+    digest.update(name.as_bytes());
+    digest.update(Sha256::digest(bytes));
+}
+
+fn projected(
+    implementation: String,
+    defaults: &impl serde::Serialize,
+    origins: &impl serde::Serialize,
+) -> Result<String, String> {
+    let projection =
+        serde_json::to_vec(&(implementation, defaults, origins)).map_err(|e| e.to_string())?;
+    Ok(crate::digest::sha256_hex(&projection))
+}
+
+/// The release implementation digest of a Windows provider computed from
+/// bytes a presenter build captured as its one rooted `windows/lib.rs` (the
+/// same digest `release_for` records from the file), so a build can bind the
+/// bytes it compiles to the digest the release recorded.
+pub(super) fn windows_implementation(
+    app: &Path,
+    id: &str,
+    source: &[u8],
+    extra: &BTreeMap<String, Vec<u8>>,
+) -> Result<String, String> {
+    let app = app.canonicalize().map_err(|e| e.to_string())?;
+    let (unit, _) = Workspace::read_inputs(&app, id, &[Target::Windows])?;
+    let mut digest = Sha256::new();
+    if extra.is_empty() {
+        implementation_file(
+            &mut digest,
+            &format!("modules/{}/windows/lib.rs", slug(id)?),
+            source,
+        );
+    } else {
+        // The same component order as the release's consulted paths.
+        let mut files: BTreeMap<PathBuf, (&str, &[u8])> = BTreeMap::new();
+        let provider = format!("modules/{}/windows/lib.rs", slug(id)?);
+        files.insert(app.join(&provider), (provider.as_str(), source));
+        for (name, bytes) in extra {
+            files.insert(app.join(name), (name.as_str(), bytes.as_slice()));
+        }
+        for (name, bytes) in files.values() {
+            implementation_file(&mut digest, name, bytes);
+        }
+    }
+    projected(
+        format!("{:x}", digest.finalize()),
+        &unit.defaults,
+        &unit.origins,
+    )
 }
 
 // SwiftPM locks the combined graph once. Dropping a library may remove
@@ -267,9 +321,10 @@ pub(super) fn release_for(
                 serde_json::to_vec(&(implementation, approvals)).map_err(|e| e.to_string())?;
             implementation = crate::digest::sha256_hex(&bytes);
         }
-        let projection = serde_json::to_vec(&(implementation, unit.defaults, unit.origins))
-            .map_err(|e| e.to_string())?;
-        implementations.insert(pkg.clone(), crate::digest::sha256_hex(&projection));
+        implementations.insert(
+            pkg.clone(),
+            projected(implementation, &unit.defaults, &unit.origins)?,
+        );
         slices.push((pkg, "core".to_string()));
         schemas.push(unit.schema);
     }

@@ -24,6 +24,7 @@ exact-schema = { path = "../../kernel/schema" }
 exact-scroll-placement = { path = "../scroll-placement" }
 
 [target.'cfg(not(exact_core_no_std))'.dependencies]
+exact-vector = { path = "../../vector" }
 exact-motion = { path = "../../motion" }
 # The native tables' rows; a native catalogue is never built without the standard library.
 exact-scene = { path = "../../scene" }

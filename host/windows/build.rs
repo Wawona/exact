@@ -4,9 +4,13 @@
 mod compiler;
 
 mod manifest;
+#[cfg(feature = "provider-package")]
+mod package;
 
 fn main() {
     manifest::main();
+    #[cfg(feature = "provider-package")]
+    package::main();
     #[cfg(feature = "sheet")]
     script("sheet", ["tableText"], ["calculate", "sortRows"]);
     #[cfg(feature = "local-chat")]

@@ -736,6 +736,17 @@ where
         self.slot_generation(self.mounted_node(node)?.1)
     }
 
+    /// The plan declaration of a live mounted field, for the generation shown.
+    pub fn field_declaration(&self, node: u32, generation: u32) -> Option<exact_plan::NodesId> {
+        let (session, id) = self.mounted_node(node)?;
+        if self.slot_generation(id) != Some(generation) {
+            return None;
+        }
+        let (kind, site) = self.view.sites.site(session.core(), id)?;
+        (kind == exact_scene::Kind::Field && site.declaration != exact_core_plan::lists::VIEW)
+            .then_some(exact_plan::NodesId(site.declaration))
+    }
+
     /// A companion can still show the old frame after an action covers or removes a scroller.
     pub fn image_scroll_visible(&self, node: u32, generation: u32) -> bool {
         self.shown_node(node, generation)

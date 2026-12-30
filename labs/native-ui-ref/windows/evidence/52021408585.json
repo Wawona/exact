@@ -1,0 +1,170 @@
+{
+  "scope": "actual native Win32 host reference and initial semantic listbox capture; not Wawona product, not physical input",
+  "exact_harness_commit": "cd083a1503a5985699fb93e11c9086d2bb12e6bf",
+  "unchanged_host_commit": "eea6506c8e61bf893797e46d5d00b9219060474f",
+  "orchestration_commit": "f45c0b4679178443bbe4869cfe5307c08daf53cc",
+  "workflow_run": "https://github.com/Wawona/Wawona/actions/runs/52021408585",
+  "workflow_conclusion": "failure",
+  "artifact": "https://github.com/Wawona/Wawona/actions/runs/52021408585/artifacts/17941308004",
+  "artifact_sha256": "e2cbe989b24ced39493a8e2bf78d869f18837cd899dc2e9b67b1c49debb589c9",
+  "verified_original_png_hashes": 5,
+  "native_compile": "pass",
+  "native_link": "pass",
+  "contract_model_tests": "3 passed",
+  "stock_reference_compile_link": "pass",
+  "native_com_inspector_compile_link": "pass",
+  "native_initial_capture": "pass, real foreground native SysListView32, two native icon rows, initially selected local workspace and no duplicate row pushbuttons",
+  "uia_standard_selection": "initial pass: actual native COM SelectionPattern single selection (multi=0) and both SelectionItem states",
+  "uia_name": "initial failed: actual native List root Name empty despite native HWND caption",
+  "interaction": "failed to prove: posted native mouse message did not establish expected SysListView32 focus; timed out before keyboard selection. Not physical input diagnosis.",
+  "remaining_not_run": [
+    "candidate remote selection/detail repaint",
+    "candidate Start action",
+    "candidate native search filter hide/restore",
+    "candidate matched 740px capture",
+    "later UIA phases"
+  ],
+  "schema_regression": "19 passed",
+  "document_outline_regression": "1 passed: seeded_save_retries_a_locked_note_without_closing; existing test executes check_outline during native note workflow",
+  "receipt_sha256": "03f8e73f241fc593517f0a4f921b833aac1689123e9727bcb3f47aa44ba99c7c",
+  "native_uia_log": "native_stock_tree_elements=5\nnode 0 class=[SysListView32] name=[] control_type=50008\n  SelectionPattern supported multi=0 hr=0\n  standard_selected count=1 [Local workspace]\n  legacy_selected count=1 [Local workspace]\nnode 1 class=[] name=[Local workspace] control_type=50007\n  SelectionPattern unsupported hr=0\n  SelectionItem selected=1\n  legacy_selected count=0\nnode 2 class=[] name=[Local workspace] control_type=50020\n  SelectionPattern unsupported hr=0\n  legacy_selected count=0\nnode 3 class=[] name=[Remote workspace] control_type=50007\n  SelectionPattern unsupported hr=0\n  SelectionItem selected=0\n  legacy_selected count=0\nnode 4 class=[] name=[Remote workspace] control_type=50020\n  SelectionPattern unsupported hr=0\n  legacy_selected count=0\nstrict_native_name=0 strict_selection_pattern=1 strict_selection_items=1\n",
+  "native_uia_log_sha256": "a7a0cde84e447193aa7f787c161a136def5e9b9b0acecc33ba1bf537505f1ed7",
+  "outline_log_sha256": "d602073daaa37a0e78a67d024aa8d0ea9dd12c4345ae39b83bf5101c1e5d35a3",
+  "receipt": {
+    "scope": "native reference lab and Exact3 form fixture only; posted native messages, no physical input or Wawona launch",
+    "os": {
+      "Caption": "Microsoft Windows Server 2022 Datacenter",
+      "Version": "10.0.20348",
+      "BuildNumber": "20348"
+    },
+    "arch": "AMD64",
+    "session": 2,
+    "captures": [
+      {
+        "dpi": 96,
+        "width": 1024,
+        "sha256": "f8b234fcfccd25362239a589c9dc39edc6f6a1dc862ff81e2300219d97d5bd11",
+        "sample_colors": 58,
+        "client_height": 611,
+        "client_width": 1008,
+        "height": 650,
+        "name": "stock-1024-initial"
+      },
+      {
+        "dpi": 96,
+        "width": 1024,
+        "sha256": "b5a30f3fd287c5e3de5c65fb17d0192e2b37c691de39f61691578b2894db3aca",
+        "sample_colors": 60,
+        "client_height": 611,
+        "client_width": 1008,
+        "height": 650,
+        "name": "stock-1024-remote"
+      },
+      {
+        "dpi": 96,
+        "width": 1024,
+        "sha256": "45ae9ab924e6d60233eb01361c41757befa8eac14e378f6bba29c9af2746f0d1",
+        "sample_colors": 60,
+        "client_height": 611,
+        "client_width": 1008,
+        "height": 650,
+        "name": "stock-1024-action"
+      },
+      {
+        "dpi": 96,
+        "width": 740,
+        "sha256": "f0866f0d01965b1b482bae4e5bac96979326d2d8909605085fe92489dfd09269",
+        "sample_colors": 53,
+        "client_height": 611,
+        "client_width": 724,
+        "height": 650,
+        "name": "stock-740-filtered"
+      },
+      {
+        "dpi": 96,
+        "width": 1024,
+        "sha256": "030e22b70eec587db04228f0ea05d45de62105fdbd3dc9111757d2a466194592",
+        "sample_colors": 55,
+        "client_height": 611,
+        "client_width": 1008,
+        "height": 650,
+        "name": "exact-1024-initial"
+      }
+    ],
+    "controls": {
+      "exact": [
+        {
+          "text": "Search machines",
+          "class": "ExactField"
+        },
+        {
+          "text": "Machine navigation",
+          "class": "SysListView32"
+        },
+        {
+          "text": "",
+          "class": "SysHeader32"
+        },
+        {
+          "text": "Start",
+          "class": "Button"
+        }
+      ],
+      "stock": [
+        {
+          "text": "Machines",
+          "class": "Static"
+        },
+        {
+          "text": "",
+          "class": "Edit"
+        },
+        {
+          "text": "",
+          "class": "SysTreeView32"
+        },
+        {
+          "text": "Local workspace",
+          "class": "Static"
+        },
+        {
+          "text": "Connection",
+          "class": "Static"
+        },
+        {
+          "text": "Native shell",
+          "class": "Static"
+        },
+        {
+          "text": "Stopped",
+          "class": "Static"
+        },
+        {
+          "text": "Start",
+          "class": "Button"
+        }
+      ]
+    },
+    "interactions": {
+      "stock": {
+        "filter": "one matching item",
+        "action_changed_pixels": 66,
+        "close": "exit0",
+        "selection_changed_pixels": 591
+      }
+    },
+    "uia_checks": [
+      {
+        "selection_items": true,
+        "native_name": false,
+        "phase": "initial",
+        "exit_code": 11,
+        "strict": false,
+        "selection_pattern": true,
+        "sha256": "a7a0cde84e447193aa7f787c161a136def5e9b9b0acecc33ba1bf537505f1ed7",
+        "expected": "Local workspace",
+        "native_row_count": 2
+      }
+    ]
+  }
+}
