@@ -27,17 +27,27 @@ No `Target::Visionos` in the enum yet.
 greenlight. Tip Wayland present and stock labs do not need local-module admission.
 Exact Contract chrome on tvOS/visionOS will.
 
+## Frozen-pair admission (ran)
+
+Exact framework `a8d484b0` + Wawona `4c0c672e` `apps/wawona-exact3/app.contract`:
+
+| Probe | Result |
+|-------|--------|
+| `contract build … --target tvos` | `contract-module-target-unsupported` for `local/wawona-present` |
+| `contract build … --target ios` | Lower errors: unknown `contourChrome`, invalid `listStyle="adaptive-elliptical"` |
+| Scorekeeper `trials/tvos` on tvOS sim | **Launched**; screenshot + focus on `Home +1` |
+
+Logs and shots: `host/trials/tvos/stock/evidence/exact-fixture/`.
+Gap table: `docs/carol-003-frozen-pair-gap.md`.
+
 ## Shared compiler / scene primitives to reuse (do not duplicate)
 
 | Primitive | Path (Exact pin) | Stock lab reuse |
 |-----------|------------------|-----------------|
-| Apple session staticlib | `exact-apple-session` | Existing `trials/tvos` scorekeeper |
-| Scene / Snapshot | generated `Scene.swift`, `apple/swift/Snapshot.swift` | Scorekeeper only |
-| Focus / remote | `host/apple/.../IOS/RemoteTVOS.swift` | Product Exact path; stock lab uses UIKit Focus Engine directly |
-| UIKit presenter | Apple host build (`host/apple/build.mjs --tvos`) | Product path; stock lab is isolated xcodegen |
-
-Stock labs intentionally call **public UIKit** only so density / focus / gaze
-can be graded against Apple HIG without a second renderer.
+| Apple session staticlib | `exact-apple-session` | Scorekeeper fixture |
+| Scene / Snapshot | generated `Scene.swift`, `apple/scene/SceneReads.swift`, `apple/swift/Snapshot.swift` | Scorekeeper only |
+| Focus / remote | UIKit Focus Engine in stock; product path uses host RemoteTVOS when admitted | Stock lab direct |
+| UIKit presenter | Apple host build (`host/apple/build.mjs --tvos`) | Product path; stock is isolated xcodegen |
 
 ## Overlap stop lines
 
@@ -48,35 +58,15 @@ can be graded against Apple HIG without a second renderer.
 | `android/hybrid/**`, wear docs | Ben / Eifel | **Do not edit** |
 | `modules/schema/src/local*` | Schema owners | **Do not edit** |
 | Shared `apple/src` Astra iPhone/iPad/macOS | Astra | Stop + report if change needed |
-| `apps/wawona-exact3/app.contract` watch-row | Ben | **Not present** on this Exact pin |
 | Wawona tip `Tests/tvos-visionos-wayland/**` | Carol tip #297 | **Preserved; not extended** |
-
-## Product Contract candidate (frozen pair)
-
-Ben handoff (Wawona #297 / 8212017244). Contract lives in **Wawona**, not Exact:
-
-| Piece | Immutable ref |
-|-------|---------------|
-| Wawona | `4c0c672e8a97a38c6e808922c1898a8725791df4` |
-| Contract | `apps/wawona-exact3/app.contract` blob `c8e23f59…` |
-| Exact framework | `a8d484b01665148f5dc82fb3311e2a0a872b0b56` |
-
-Stock-lab merge base `26bc873f…` still has **no** in-tree `apps/wawona-exact3`.
-Compare is read-only against the Wawona frozen checkout + Exact framework pin.
-Gap write-up: `docs/carol-003-frozen-pair-gap.md`.
-
-`Target::Tvos` refusal **unchanged**. Product Exact tvOS present remains
-admission-blocked; fixture/host analysis only until schema owners greenlight.
 
 ## Evidence status
 
 | Item | Status |
 |------|--------|
-| tvOS stock lab sources | This branch (`host/trials/tvos/stock`) |
-| visionOS stock lab sources | This branch (`host/trials/visionos/stock`) |
-| tvOS stock screenshot (corrected seed) | `tvos-stock-machines.png` (4 product machines; focus-safe colors) |
-| tvOS control (pre-seed) | `tvos-stock-machines-control.png` |
-| visionOS stock | **Build OK**; launch SurfBoard-blocked (`visionos-stock-blocked.png`) |
-| Exact product Machines/Settings compare | Read-only frozen pair; live tvOS Exact blocked by admission |
+| tvOS stock Machines / Settings / Search / Selection | Captured + AX JSON |
+| visionOS stock | Build OK; SurfBoard launch blocked |
+| Exact product Machines/Settings on tvOS | **Admission blocked** |
+| Exact scorekeeper fixture on tvOS sim | **Captured** |
 | Schema admission | Deferred (locked) |
-| Independent grade >=90 | Pending Ben / reviewer (not self-accepted) |
+| Independent grade >=90 | Pending Ben |

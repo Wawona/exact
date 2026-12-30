@@ -1,0 +1,9 @@
+product_tvos_rc=1
+product_ios_rc=1
+session_host_rc=0
+session_sim_rc=0
+score_plan_rc=0
+score_link_rc=0
+score_launch=org.exact.trial.score
+fixture=exact-scorekeeper-tvos.png
+note=product blocked; scorekeeper framework-only fixture captured

@@ -20,14 +20,16 @@ final class SelectionDetailController: UIViewController {
     super.viewDidLoad()
     title = titleText
 
+    view.backgroundColor = .black
     let label = UILabel()
     label.translatesAutoresizingMaskIntoConstraints = false
     label.text = detail
-    // TV default chrome is dark; use light primary text (dynamic trait).
+    // TV default chrome is dark; light primary text for reading distance.
     label.textColor = .white
     label.numberOfLines = 0
     label.font = .preferredFont(forTextStyle: .title3)
     label.accessibilityIdentifier = "detail.body"
+    label.accessibilityLabel = detail
     view.addSubview(label)
 
     NSLayoutConstraint.activate([

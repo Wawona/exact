@@ -1,0 +1,73 @@
+{
+  "elements" : [
+    {
+      "frame" : {
+        "h" : 66,
+        "w" : 1728,
+        "x" : 96,
+        "y" : 642.5
+      },
+      "id" : "search.hit.3",
+      "isAccessibilityElement" : false,
+      "label" : null
+    },
+    {
+      "frame" : {
+        "h" : 66,
+        "w" : 1728,
+        "x" : 96,
+        "y" : 562.5
+      },
+      "id" : "search.hit.2",
+      "isAccessibilityElement" : false,
+      "label" : null
+    },
+    {
+      "frame" : {
+        "h" : 66,
+        "w" : 1728,
+        "x" : 96,
+        "y" : 482.5
+      },
+      "id" : "search.hit.1",
+      "isAccessibilityElement" : false,
+      "label" : null
+    },
+    {
+      "frame" : {
+        "h" : 66,
+        "w" : 1728,
+        "x" : 96,
+        "y" : 402.5
+      },
+      "id" : "search.hit.0",
+      "isAccessibilityElement" : false,
+      "label" : null
+    },
+    {
+      "frame" : {
+        "h" : 66,
+        "w" : 1760,
+        "x" : 80,
+        "y" : 261.5
+      },
+      "id" : "UIKeyboardLayoutStar Preview",
+      "isAccessibilityElement" : false,
+      "label" : null
+    }
+  ],
+  "focusedFrame" : {
+    "h" : 66,
+    "w" : 1760,
+    "x" : 80,
+    "y" : 261.5
+  },
+  "focusedId" : null,
+  "focusedLabel" : null,
+  "screen" : {
+    "height" : 1080,
+    "scale" : 2,
+    "width" : 1920
+  },
+  "tab" : "search"
+}

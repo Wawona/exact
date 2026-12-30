@@ -57,30 +57,42 @@ final class SettingsGroupedController: UITableViewController {
     case .display:
       // TV HIG: focusable rows toggle state (not UISwitch).
       if indexPath.row == 0 {
+        let state = showVirtualCursor ? "On" : "Off"
         config.text = "Show Virtual Cursor"
-        config.secondaryText = showVirtualCursor ? "On" : "Off"
+        config.secondaryText = state
         cell.accessoryType = showVirtualCursor ? .checkmark : .none
         cell.accessibilityIdentifier = "settings.cursor"
+        cell.accessibilityLabel = "Show Virtual Cursor, \(state)"
       } else {
+        let state = reduceMotion ? "On" : "Off"
         config.text = "Reduce Motion"
-        config.secondaryText = reduceMotion ? "On" : "Off"
+        config.secondaryText = state
         cell.accessoryType = reduceMotion ? .checkmark : .none
         cell.accessibilityIdentifier = "settings.motion"
+        cell.accessibilityLabel = "Reduce Motion, \(state)"
       }
     case .input:
       config.text = "Remote mapping"
       config.secondaryText = "Siri Remote · Game Controller"
       cell.accessoryType = .disclosureIndicator
+      cell.accessibilityIdentifier = "settings.remote"
+      cell.accessibilityLabel = "Remote mapping, Siri Remote, Game Controller"
     case .about:
       config.text = "tvOS stock lab"
       config.secondaryText = "CAROL-003 reference"
       cell.selectionStyle = .none
+      cell.accessibilityIdentifier = "settings.about"
+      cell.accessibilityLabel = "tvOS stock lab, CAROL-003 reference"
     }
 
+    config.textProperties.font = .preferredFont(forTextStyle: .headline)
+    config.secondaryTextProperties.font = .preferredFont(forTextStyle: .subheadline)
     // Focus-safe colors via configurationUpdateHandler (not fixed .label).
     cell.contentConfiguration = config
     cell.configurationUpdateHandler = { cell, state in
       guard var next = cell.contentConfiguration as? UIListContentConfiguration else { return }
+      next.textProperties.font = .preferredFont(forTextStyle: .headline)
+      next.secondaryTextProperties.font = .preferredFont(forTextStyle: .subheadline)
       if state.isFocused {
         next.textProperties.color = .black
         next.secondaryTextProperties.color = UIColor(white: 0.25, alpha: 1)

@@ -1,0 +1,62 @@
+{
+  "elements" : [
+    {
+      "frame" : {
+        "h" : 116,
+        "w" : 1728,
+        "x" : 96,
+        "y" : 771.5
+      },
+      "id" : "machine.lab",
+      "isAccessibilityElement" : false,
+      "label" : "Lab box, ssh · bridge advanced, SSH"
+    },
+    {
+      "frame" : {
+        "h" : 116,
+        "w" : 1728,
+        "x" : 96,
+        "y" : 641.5
+      },
+      "id" : "machine.laptop",
+      "isAccessibilityElement" : false,
+      "label" : "Travel laptop, wawona-bridge · socket, Bridge"
+    },
+    {
+      "frame" : {
+        "h" : 116,
+        "w" : 1728,
+        "x" : 96,
+        "y" : 511.5
+      },
+      "id" : "machine.desk",
+      "isAccessibilityElement" : false,
+      "label" : "Desktop Linux, pairing helper · bridge, Helper"
+    },
+    {
+      "frame" : {
+        "h" : 116,
+        "w" : 1728,
+        "x" : 96,
+        "y" : 381.5
+      },
+      "id" : "machine.apple-container",
+      "isAccessibilityElement" : false,
+      "label" : "Apple Container, Apple Container · bridge, Container"
+    }
+  ],
+  "focusedFrame" : {
+    "h" : 116,
+    "w" : 1728,
+    "x" : 96,
+    "y" : 381.5
+  },
+  "focusedId" : "machine.apple-container",
+  "focusedLabel" : "Apple Container, Apple Container · bridge, Container",
+  "screen" : {
+    "height" : 1080,
+    "scale" : 2,
+    "width" : 1920
+  },
+  "tab" : "machines"
+}

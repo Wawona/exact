@@ -1,0 +1,62 @@
+{
+  "elements" : [
+    {
+      "frame" : {
+        "h" : 66,
+        "w" : 1728,
+        "x" : 96,
+        "y" : 780.5
+      },
+      "id" : "settings.about",
+      "isAccessibilityElement" : false,
+      "label" : "tvOS stock lab, CAROL-003 reference"
+    },
+    {
+      "frame" : {
+        "h" : 66,
+        "w" : 1728,
+        "x" : 96,
+        "y" : 621
+      },
+      "id" : "settings.remote",
+      "isAccessibilityElement" : false,
+      "label" : "Remote mapping, Siri Remote, Game Controller"
+    },
+    {
+      "frame" : {
+        "h" : 66,
+        "w" : 1728,
+        "x" : 96,
+        "y" : 461.5
+      },
+      "id" : "settings.motion",
+      "isAccessibilityElement" : false,
+      "label" : "Reduce Motion, Off"
+    },
+    {
+      "frame" : {
+        "h" : 66,
+        "w" : 1728,
+        "x" : 96,
+        "y" : 381.5
+      },
+      "id" : "settings.cursor",
+      "isAccessibilityElement" : false,
+      "label" : "Show Virtual Cursor, Off"
+    }
+  ],
+  "focusedFrame" : {
+    "h" : 66,
+    "w" : 1728,
+    "x" : 96,
+    "y" : 381.5
+  },
+  "focusedId" : "settings.cursor",
+  "focusedLabel" : "Show Virtual Cursor, Off",
+  "screen" : {
+    "height" : 1080,
+    "scale" : 2,
+    "width" : 1920
+  },
+  "tab" : "settings"
+}
