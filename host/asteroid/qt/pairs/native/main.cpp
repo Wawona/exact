@@ -18,6 +18,9 @@
 #include <utility>
 #include <QProcess>
 #include <QWheelEvent>
+#include <QTouchEvent>
+#include <QMouseEvent>
+#include <QSet>
 #include <QEvent>
 #include <QLineF>
 #include <QMutex>
@@ -77,6 +80,9 @@ class PairBridge : public QObject {
     Q_PROPERTY(QString captureEpoch READ captureEpoch NOTIFY changed)
     Q_PROPERTY(bool strictAuthority READ strictAuthority NOTIFY changed)
     Q_PROPERTY(bool strictMode READ strictEpoch CONSTANT)
+    Q_PROPERTY(QVariantMap strictPhysicalOrigin READ strictPhysicalOrigin NOTIFY changed)
+    Q_PROPERTY(bool strictPhysicalDown READ strictPhysicalDown NOTIFY changed)
+    Q_PROPERTY(bool strictRecoveryPending READ strictRecoveryPending NOTIFY changed)
     Q_PROPERTY(QVariantList rows READ rows NOTIFY changed)
     Q_PROPERTY(QVariantList backgrounds READ backgrounds NOTIFY changed)
     Q_PROPERTY(QAbstractItemModel* rowModel READ rowModel CONSTANT)
@@ -92,6 +98,15 @@ public:
     PairBridge() {
         profileClock.start();
         wakeTimer.setSingleShot(true);
+        recoveryTimer.setInterval(10);
+        QObject::connect(&recoveryTimer,&QTimer::timeout,this,[this]{
+            if(!recovering){recoveryTimer.stop();return;}
+            if(recoveryClock.elapsed()>2000){
+                strictFailure("native recovery deadline expired without idle actual acknowledged frame");
+                recoveryTimer.stop();return;
+            }
+            resumeStrictContext();
+        });
         QObject::connect(&wakeTimer,&QTimer::timeout,this,[this]{
             if(!strictEpoch() && presentationAcknowledged() && !contactHeld && !scrollHeld && queuedAction.isEmpty()) {
                 wakeInFlight=true;
@@ -113,15 +128,162 @@ public:
         syncStrictExposure();
     }
     void syncStrictExposure(){strictWindowVisibility(effectiveExposure());}
-    bool eventFilter(QObject *watched,QEvent *event) override {
-        if(strictTrial&&watched==strictWindow&&(event->type()==QEvent::Expose||
-           event->type()==QEvent::Hide||event->type()==QEvent::Show||event->type()==QEvent::WindowStateChange)){
-            // A loss must invalidate immediately, with a second sample after
-            // Qt's event processing for the positive exposure transition.
-            if(event->type()==QEvent::Hide||!effectiveExposure())strictWindowVisibility(false);
-            QTimer::singleShot(0,this,[this]{syncStrictExposure();});
+    bool strictPhysicalDown() const{return !mouseDevices.isEmpty()||!touchDevices.isEmpty();}
+    int observedMouseDownCount()const{return mouseDevices.size();}
+    bool strictRecoveryPending() const{return recovering;}
+    quint64 observedPhysicalDenials()const{return physicalDenials;}
+    quint64 observedRecoveryStarts()const{return recoveryStarts;}
+    quint64 observedBeginRequests()const{return beginRequests;}
+    QVariantMap strictPhysicalOrigin() const {
+        if(!physicalEligible||!strictPhysicalDown()||physicalContext!=strictContext||
+           physicalCapture!=strictCaptureSerial||physicalToken!=currentToken||!strictAuthority())return {};
+        return {{"token",physicalToken},{"x",physicalPosition.x()},{"y",physicalPosition.y()}};
+    }
+    void clearPhysicalOrigin(){
+        physicalEligible=false;physicalToken.clear();physicalId=-1;physicalDevice=nullptr;
+    }
+    void forgetPhysicalLifetime(){
+        clearPhysicalOrigin();touchDevices.clear();mouseDevices.clear();physicalBlocked=false;
+    }
+    void recordPhysicalPress(const QPointingDevice *device,int id,const QPointF &windowPoint){
+        clearPhysicalOrigin();
+        const auto r=currentScroll.value("rect").toList();
+        // QQuickWindow receives the original point in window coordinates;
+        // our exact port is mapRectToScene() in that same scene coordinate
+        // system. Check the viewport without converting to moving contentY.
+        const QRectF viewport=r.size()==4?QRectF(r[0].toDouble(),r[1].toDouble(),r[2].toDouble(),r[3].toDouble()):QRectF{};
+        if(!device||!strictAuthority()||!currentNativeGeometryMatches(false)||
+           !qIsFinite(windowPoint.x())||!qIsFinite(windowPoint.y())||!viewport.contains(windowPoint)){
+            qInfo()<<"strict physical contact not eligible for scroll origin"<<windowPoint;
+            return;
         }
-        return QObject::eventFilter(watched,event);
+        physicalEligible=true;physicalDevice=device;physicalId=id;physicalPosition=windowPoint;
+        physicalToken=currentToken;physicalContext=strictContext;physicalCapture=strictCaptureSerial;
+        qInfo()<<"strict actual pre-dispatch scroll press captured"<<physicalToken<<physicalPosition
+               <<"point_id"<<id<<"device_type"<<int(device->type());
+    }
+    void invalidatePhysicalMotion(const QString &why){
+        if(!physicalBlocked){
+            physicalBlocked=true;++physicalDenials;invalidateStrictCaptures();
+            qInfo()<<"strict physical input denied"<<why;
+        }
+        clearPhysicalOrigin();
+        // Any ambiguous additional contact during a native motion cannot
+        // inherit the original motion or authorize a new scroll action.
+        if(nativeMotionActive()||!strictOrigin.isEmpty())recoverUnadmittedMovement(why);
+    }
+    void observePhysicalEvent(QEvent *event){
+        const bool wasDown=strictPhysicalDown(),wasEligible=physicalEligible,wasBlocked=physicalBlocked;
+        const QString wasToken=physicalToken;
+        switch(event->type()){
+        case QEvent::TouchBegin:{
+            auto *ev=static_cast<QTouchEvent*>(event);const auto *device=ev->pointingDevice();
+            if(!device){recoverUnadmittedMovement("touch begin has no pointing device");return;}
+            const bool alreadyDown=strictPhysicalDown();
+            if(touchDevices.size()>=4&&!touchDevices.contains(device)){strictFailure("native touch device bound exceeded");return;}
+            touchDevices.insert(device);
+            const auto points=ev->points();
+            if(alreadyDown||points.size()!=1||points.front().state()!=QEventPoint::State::Pressed||
+               device->type()!=QInputDevice::DeviceType::TouchScreen){
+                invalidatePhysicalMotion("ambiguous/indirect touch begin");break;
+            }
+            if(nativeMotionActive()||!strictOrigin.isEmpty()){
+                recoverUnadmittedMovement("new physical contact during native motion");break;
+            }
+            // At the actual Pressed event QEventPoint::position is the
+            // original window-local press, not a later moving handler point.
+            recordPhysicalPress(device,points.front().id(),points.front().position());
+            break;
+        }
+        case QEvent::TouchUpdate:{
+            auto *ev=static_cast<QTouchEvent*>(event);const auto *device=ev->pointingDevice();
+            if(!touchDevices.contains(device)||touchDevices.size()!=1||!mouseDevices.isEmpty()||
+               ev->points().size()!=1||
+               (physicalEligible&&(device!=physicalDevice||ev->points().front().id()!=physicalId)))
+                invalidatePhysicalMotion("ambiguous/stale touch update");
+            break;
+        }
+        case QEvent::TouchEnd:
+        case QEvent::TouchCancel:{
+            auto *ev=static_cast<QTouchEvent*>(event);const auto *device=ev->pointingDevice();
+            if(touchDevices.contains(device)){
+                if(event->type()==QEvent::TouchCancel){
+                    invalidatePhysicalMotion("actual native touch cancellation");
+                }else if(physicalEligible&&(device!=physicalDevice||ev->points().size()!=1||
+                        ev->points().front().id()!=physicalId||ev->points().front().state()!=QEventPoint::State::Released)){
+                    invalidatePhysicalMotion("touch end identity mismatch");
+                }
+                touchDevices.remove(device);clearPhysicalOrigin();
+            }
+            // An old release after a hidden-context retirement has no
+            // current identity, and never changes the new epoch.
+            break;
+        }
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonDblClick:{
+            auto *ev=static_cast<QMouseEvent*>(event);
+            if(ev->source()!=Qt::MouseEventNotSynthesized||ev->button()!=Qt::LeftButton)break;
+            const bool alreadyDown=strictPhysicalDown();
+            const auto *device=ev->pointingDevice();
+            if(!device){recoverUnadmittedMovement("mouse press has no pointing device");return;}
+            if(device->type()!=QInputDevice::DeviceType::Mouse)break; // touch-to-mouse duplicate
+            // Keep ALL observed physical device terminals, not just the
+            // newest pointer. A second mouse must never replace the first
+            // contact or unblock its held release.
+            if(mouseDevices.size()>=4&&!mouseDevices.contains(device)){
+                strictFailure("native mouse device bound exceeded");return;
+            }
+            mouseDevices.insert(device);
+            if(alreadyDown||nativeMotionActive()||!strictOrigin.isEmpty()){
+                invalidatePhysicalMotion("ambiguous/new mouse contact during native motion");break;
+            }
+            recordPhysicalPress(device,0,ev->position());break;
+        }
+        case QEvent::MouseMove:{
+            auto *ev=static_cast<QMouseEvent*>(event);
+            if(ev->source()!=Qt::MouseEventNotSynthesized||!ev->pointingDevice()||
+               ev->pointingDevice()->type()!=QInputDevice::DeviceType::Mouse)break;
+            if(!mouseDevices.isEmpty()&&(!mouseDevices.contains(ev->pointingDevice())||
+               !(ev->buttons()&Qt::LeftButton)||mouseDevices.size()!=1||!touchDevices.isEmpty()))
+                invalidatePhysicalMotion("mouse move identity mismatch");
+            break;
+        }
+        case QEvent::MouseButtonRelease:{
+            auto *ev=static_cast<QMouseEvent*>(event);
+            if(ev->source()!=Qt::MouseEventNotSynthesized||ev->button()!=Qt::LeftButton||
+               !ev->pointingDevice()||ev->pointingDevice()->type()!=QInputDevice::DeviceType::Mouse)break;
+            if(mouseDevices.remove(ev->pointingDevice())){
+                if(physicalDevice==ev->pointingDevice())clearPhysicalOrigin();
+                if(!mouseDevices.isEmpty()){
+                    // The other mouse still has an observed physical press.
+                    // Invalidate authority; no release can transfer ownership.
+                    invalidatePhysicalMotion("mouse terminal with another mouse still held");
+                    if(!strictPhysicalDown()||strictAuthority()||!strictPhysicalOrigin().isEmpty())
+                        strictFailure("ambiguous mouse release rearmed while another device was held");
+                }
+            }else if(!mouseDevices.isEmpty())invalidatePhysicalMotion("mouse release identity mismatch");
+            break;
+        }
+        default:return;
+        }
+        // Do not let ambiguous contact clicks reuse a previously
+        // captured native action. Rearm only after the actual terminal
+        // event, with captures already invalidated.
+        if(!strictPhysicalDown())physicalBlocked=false;
+        // Do not schedule an extra scene turn for every pointer update.
+        if(wasDown!=strictPhysicalDown()||wasEligible!=physicalEligible||
+           wasBlocked!=physicalBlocked||wasToken!=physicalToken)emit changed();
+    }
+    bool eventFilter(QObject *watched,QEvent *event) override {
+        if(strictTrial&&watched==strictWindow){
+            if(event->type()==QEvent::Expose||event->type()==QEvent::Hide||
+               event->type()==QEvent::Show||event->type()==QEvent::WindowStateChange){
+                if(event->type()==QEvent::Hide||!effectiveExposure())strictWindowVisibility(false);
+                QTimer::singleShot(0,this,[this]{syncStrictExposure();});
+            }else observePhysicalEvent(event);
+        }
+        // Never accept, consume, or grab the actual original Qt event.
+        return false;
     }
     bool currentNativeGeometryMatches(bool intermediate) const {
         if(!effectiveExposure()||!strictPort)return false;
@@ -137,7 +299,7 @@ public:
             (intermediate||(!port->property("moving").toBool()&&qAbs(y-currentScroll.value("offset").toDouble())<=0.1));
     }
     bool strictAuthority() const{
-        return !strictTrial||(effectiveExposure()&&strictWindowVisible&&strictContextState=="ready"&&presentationAcknowledged()&&!nativeMotionActive()&&strictOrigin.isEmpty());
+        return !strictTrial||(effectiveExposure()&&strictWindowVisible&&!recovering&&!physicalBlocked&&strictContextState=="ready"&&presentationAcknowledged()&&!nativeMotionActive()&&strictOrigin.isEmpty());
     }
     void invalidateStrictCaptures(){
         if(strictCaptureSerial==std::numeric_limits<quint64>::max()){strictFailure("native capture generation exhausted");return;}
@@ -145,9 +307,28 @@ public:
     }
     void resumeStrictContext(){
         if(!strictWindowVisible||strictContextState!="suspended")return;
+        if(recovering){
+            if(recoveryResumed)return;
+            if(strictPhysicalDown()||!currentNativeGeometryMatches(false))return;
+            recoveryResumed=true;
+            qInfo()<<"strict native recovery idle; one context resume";
+        }
         if(strictContext==std::numeric_limits<quint64>::max()){strictFailure("native context exhausted");return;}
         ++strictContext;strictContextState="resuming";
         send({{"type","context_resume"}});
+    }
+    void recoverUnadmittedMovement(const QString &why){
+        if(!strictTrial)return;
+        if(recovering){
+            if(recoveryResumed)strictFailure("native movement diverged during one recovery frame: "+why);
+            return;
+        }
+        recovering=true;recoveryResumed=false;++recoveryStarts;clearPhysicalOrigin();
+        recoveryClock.restart();recoveryTimer.start();
+        qInfo()<<"strict native motion quarantined"<<why<<"physical_down"<<strictPhysicalDown();
+        // One retirement only. The original toolkit contact stays down
+        // until actual terminal event; no resume while dragging/flicking.
+        suspendStrictContext();
     }
     void suspendStrictContext(){
         if(!strictTrial||strictContextState=="suspending"||strictContextState=="suspended")return;
@@ -164,8 +345,12 @@ public:
     void strictWindowVisibility(bool visible){
         if(!strictTrial||strictWindowVisible==visible)return;
         strictWindowVisible=visible;
-        if(!visible)suspendStrictContext();
-        else resumeStrictContext();
+        if(!visible){
+            // Hide retires the physical window lifetime. A later release
+            // is stale even if the platform delivers it after re-show.
+            forgetPhysicalLifetime();recovering=false;recoveryResumed=false;recoveryTimer.stop();
+            suspendStrictContext();
+        }else resumeStrictContext();
         emit changed();
     }
     // Qt blocks the GUI during synchronization. Only the identity actually
@@ -220,24 +405,33 @@ public:
     quint64 observedBeginRefusals()const{return strictBeginRefusals;}
     QPointF observedBeginPoint()const{return strictLastBeginPoint;}
     bool observedBeginMovement()const{return strictLastBeginMoved;}
+    QInputDevice::DeviceType observedBeginDevice()const{return strictLastBeginDevice;}
     Q_INVOKABLE void strictScrollBegin(const QString &token,double x,double y,bool valid){
         if(!strictTrial)return;
-        const bool authorized=strictAuthority()&&valid&&token==currentToken&&qIsFinite(x)&&qIsFinite(y);
+        if(recovering){
+            if(recoveryResumed)strictFailure("new native movement during recovery presentation");
+            return;
+        }
+        const auto capture=strictPhysicalOrigin();
+        const bool authorized=strictAuthority()&&valid&&!capture.isEmpty()&&token==currentToken&&
+            token==capture.value("token").toString()&&qIsFinite(x)&&qIsFinite(y)&&
+            qAbs(x-capture.value("x").toDouble())<=0.1&&qAbs(y-capture.value("y").toDouble())<=0.1;
         // Suspend activation synchronously with actual physical movement,
         // before asynchronous Rust Begin acceptance can arrive.
         invalidateStrictCaptures();scrollHeld=true;scrollSettlementPending=true;emit changed();
         if(!authorized){
             qInfo()<<"strict unadmitted native movement; retire and restore exact frame";
-            suspendStrictContext();return;
+            recoverUnadmittedMovement("no matching pre-dispatch physical origin");return;
         }
         wakeTimer.stop();
         strictLastBeginPoint=QPointF(x,y);
+        strictLastBeginDevice=physicalDevice?physicalDevice->type():QInputDevice::DeviceType::Unknown;
         auto *port=strictPort?strictPort():nullptr;
         strictLastBeginMoved=port&&(port->property("moving").toBool()||
             qAbs(port->property("contentY").toDouble()-currentScroll.value("offset").toDouble())>0.1);
         qInfo()<<"strict actual captured native press position"<<strictLastBeginPoint
-               <<"physical native movement"<<strictLastBeginMoved;
-        strictOrigin=token;strictOperation="begin";strictSequence=0;
+               <<"physical native movement"<<strictLastBeginMoved<<"device_type"<<int(strictLastBeginDevice);
+        strictOrigin=token;strictOperation="begin";strictSequence=0;++beginRequests;
         send({{"type","motion_begin"},{"token",token},{"origin","touch"},{"x",x},{"y",y}});
         emit changed();
     }
@@ -384,7 +578,7 @@ public:
             if(!effectiveExposure()){syncStrictExposure();return;}
             if(!strictAuthority()||token!=currentToken)return;
             if(!currentNativeGeometryMatches(false)){
-                suspendStrictContext();return;
+                recoverUnadmittedMovement("native action geometry divergence");return;
             }
             if(token!=currentToken||!strictAuthority()||actionIdentity(node,generation).isEmpty()){
                 qInfo()<<"strict captured native action rejected locally";return;
@@ -514,7 +708,7 @@ public:
                 strictFailure("rendered native content extent differs from actual shared scroll");return;
             }
             if(!currentNativeGeometryMatches(strictIntermediateScene)){
-                lock.unlock();suspendStrictContext();return;
+                lock.unlock();recoverUnadmittedMovement("pre-ACK native geometry divergence");return;
             }
             if(!strictIntermediateScene&&(renderedMoving||qAbs(renderedOffset-requested)>0.1)){
                 qInfo()<<"strict native final frame not yet settled"<<renderedOffset<<requested;return;
@@ -763,7 +957,14 @@ public:
                     // The toolkit may move again between swap and Rust ACK.
                     // Do not rearm the admitted frame if it no longer matches.
                     if(!currentNativeGeometryMatches(strictIntermediateScene)){
-                        suspendStrictContext();continue;
+                        recoverUnadmittedMovement("ACK receipt native geometry divergence");continue;
+                    }
+                    if(recovering){
+                        if(!recoveryResumed||strictPhysicalDown()||!currentNativeGeometryMatches(false)){
+                            strictFailure("recovery ACK did not prove idle native geometry");return;
+                        }
+                        recovering=false;recoveryResumed=false;recoveryTimer.stop();
+                        qInfo()<<"strict actual fresh acknowledged recovery frame; native authority rearmed";
                     }
                     acknowledgedSerial=sceneSerial;
                     const bool restoredFrame=currentScroll.value("strict_restore").toBool();
@@ -804,7 +1005,7 @@ public:
                 if(v.value("status")=="RejectedStale"){
                     ++strictBeginRefusals;
                     qInfo()<<"strict native Begin refused; retire context before resuming"<<strictLastBeginPoint;
-                    suspendStrictContext();continue;
+                    recoverUnadmittedMovement("Rust Begin refused actual captured origin");continue;
                 }
                 if(v.value("status")!="Applied"){strictFailure("unexpected Begin status");return;}
                 strictMotion=v.value("motion").toString();strictOperation.clear();
@@ -877,12 +1078,23 @@ signals:
     void strictMotionReady();
 private:
     const bool strictTrial=qgetenv("EXACT_WATCH_SCROLL_EPOCH_TRIAL")=="1";
+    QTimer recoveryTimer;
+    QElapsedTimer recoveryClock;
+    bool recovering=false,recoveryResumed=false,physicalEligible=false,physicalBlocked=false;
+    quint64 physicalDenials=0,recoveryStarts=0,beginRequests=0;
+    QSet<const QPointingDevice*> touchDevices,mouseDevices;
+    const QPointingDevice *physicalDevice=nullptr;
+    int physicalId=-1;
+    QPointF physicalPosition;
+    QString physicalToken;
+    quint64 physicalContext=0,physicalCapture=0;
     QQuickView *strictWindow=nullptr;
     std::function<QQuickItem*()> strictPort;
     bool strictWindowVisible=false;
     quint64 strictBeginRefusals=0;
     QPointF strictLastBeginPoint;
     bool strictLastBeginMoved=false;
+    QInputDevice::DeviceType strictLastBeginDevice=QInputDevice::DeviceType::Unknown;
     quint64 strictContext=1,strictCaptureSerial=1;
     QString strictContextState="initial",strictRetiredContext,strictRetiredToken,strictRetiredAckToken,sentToken;
     QString strictTombstone,strictInFlightSequence;
@@ -1454,6 +1666,9 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
     });
     bool waiting=false, nativeDragInProgress=false;
     double strictOnceStartOffset=-1.;
+    QPoint strictOnceExpectedPoint;
+    quint64 strictOnceBeginBefore=0,strictOnceRecoveryBefore=0;
+    QInputDevice::DeviceType strictOnceExpectedDevice=QInputDevice::DeviceType::Unknown;
     QJsonObject rememberedEpochAction;
     QString lifecycleOldToken,lifecycleOldContext;
     QByteArray lifecycleOldRows;
@@ -1461,12 +1676,40 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
     QPoint heldReleasePoint;
     QString heldCaptureOwner;
     bool shapeBeginCheck=false;
+    bool physicalMultiCheck=false;
+    QString physicalMultiKind;
+    quint64 physicalMultiDenials=0,physicalMultiRecovery=0,physicalMultiBegins=0,physicalMultiSerial=0;
+    QString physicalMultiToken,physicalMultiContext;
+    QByteArray physicalMultiRows;
+    double physicalMultiOffset=0.;
     quint64 shapeBeginBefore=0;
     QPointF shapeBeginExpected;
 
     std::function<void()> driveExact;
     driveExact=[&]{
         if(waiting || captureScheduled || nativeDragInProgress || bridge.nativeMotionActive() || !bridge.presentationAcknowledged()) return;
+        if(physicalMultiCheck){
+            physicalMultiCheck=false;
+            const auto recoveries=bridge.observedRecoveryStarts()-physicalMultiRecovery;
+            const bool sameIdentity=bridge.token()==physicalMultiToken&&bridge.strictContextToken()==physicalMultiContext&&bridge.nativeSceneSerial()==physicalMultiSerial;
+            bool oldOk=false,newOk=false;
+            const auto oldContext=physicalMultiContext.toULongLong(&oldOk),newContext=bridge.strictContextToken().toULongLong(&newOk);
+            const bool oneFresh=oldOk&&newOk&&oldContext<std::numeric_limits<quint64>::max()&&
+                newContext==oldContext+1&&bridge.token()!=physicalMultiToken&&bridge.nativeSceneSerial()>physicalMultiSerial;
+            if(!bridge.strictAuthority()||bridge.strictPhysicalDown()||
+               bridge.observedPhysicalDenials()<=physicalMultiDenials||bridge.observedBeginRequests()!=physicalMultiBegins||
+               recoveries>1||(recoveries==0&&!sameIdentity)||(recoveries==1&&!oneFresh)||
+               bridge.strictRowsSnapshot()!=physicalMultiRows||
+               qAbs(bridge.scrollPort().value("offset").toDouble()-physicalMultiOffset)>0.1){
+                qCritical()<<"actual ambiguous multitouch mutated state or admitted motion"<<recoveries;app.exit(31);return;
+            }
+            const QJsonObject result{{"action",physicalMultiKind},{"denials_delta",double(bridge.observedPhysicalDenials()-physicalMultiDenials)},
+                {"begin_delta",double(bridge.observedBeginRequests()-physicalMultiBegins)},{"recoveries",double(recoveries)},
+                {"same_state",bridge.strictRowsSnapshot()==physicalMultiRows&&qAbs(bridge.scrollPort().value("offset").toDouble()-physicalMultiOffset)<=0.1},
+                {"same_presentation",sameIdentity},{"fresh_ack",oneFresh},{"physical_down",bridge.strictPhysicalDown()},
+                {"offset_before",physicalMultiOffset},{"offset_after",bridge.scrollPort().value("offset").toDouble()}};
+            qInfo().noquote()<<"actual ambiguous physical input receipt"<<QJsonDocument(result).toJson(QJsonDocument::Compact);
+        }
         if(!lifecycleOldToken.isEmpty()){
             if(bridge.token()==lifecycleOldToken||bridge.strictContextToken()==lifecycleOldContext||
                (lifecycleRowsMustMatch&&bridge.strictRowsSnapshot()!=lifecycleOldRows)){
@@ -1500,8 +1743,17 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
         }
         if(strictOnceStartOffset>=0.){
             const double now=bridge.scrollPort().value("offset").toDouble();
-            if(now<=strictOnceStartOffset+1.){qCritical()<<"actual native single gesture did not scroll"<<now<<strictOnceStartOffset;app.exit(31);return;}
-            qInfo()<<"actual native single gesture settled"<<strictOnceStartOffset<<now;strictOnceStartOffset=-1.;
+            if(now<=strictOnceStartOffset+1.||bridge.observedBeginRequests()!=strictOnceBeginBefore+1||
+               bridge.observedRecoveryStarts()!=strictOnceRecoveryBefore||!bridge.observedBeginMovement()||
+               bridge.observedBeginDevice()!=strictOnceExpectedDevice||
+               QLineF(bridge.observedBeginPoint(),strictOnceExpectedPoint).length()>0.1){
+                qCritical()<<"actual native single gesture did not prove original contact and scroll"<<now<<strictOnceStartOffset
+                           <<bridge.observedBeginPoint()<<strictOnceExpectedPoint
+                           <<int(bridge.observedBeginDevice())<<int(strictOnceExpectedDevice);app.exit(31);return;
+            }
+            qInfo()<<"actual native single gesture settled"<<strictOnceStartOffset<<now
+                   <<"pre-dispatch physical contact verified"<<strictOnceExpectedPoint;
+            strictOnceStartOffset=-1.;
         }
         if(nextAction<actions.size()){
             auto label=actions[nextAction];
@@ -1510,6 +1762,64 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                 const auto port=bridge.scrollPort().value("rect").toList();
                 if(port.size()!=4){app.exit(31);return;}
                 const QRectF clip(port[0].toDouble(),port[1].toDouble(),port[2].toDouble(),port[3].toDouble());
+                if(label=="epoch:multi-touch-no-origin"||label=="epoch:multi-mouse-no-transfer"){
+                    ++nextAction;waiting=true;nativeDragInProgress=true;
+                    physicalMultiCheck=true;physicalMultiKind=label;physicalMultiDenials=bridge.observedPhysicalDenials();
+                    physicalMultiRecovery=bridge.observedRecoveryStarts();physicalMultiBegins=bridge.observedBeginRequests();
+                    physicalMultiToken=bridge.token();physicalMultiContext=bridge.strictContextToken();
+                    physicalMultiSerial=bridge.nativeSceneSerial();physicalMultiRows=bridge.strictRowsSnapshot();
+                    physicalMultiOffset=bridge.scrollPort().value("offset").toDouble();
+                    if(label=="epoch:multi-mouse-no-transfer"){
+                        // Two explicit public Qt mouse devices exercise
+                        // the actual window observer/terminal authority.
+                        // This is a synthetic adapter negative, not a
+                        // physical two-mouse hardware qualification.
+                        static auto *first=new QPointingDevice("Exact lab mouse A",0x575701,QInputDevice::DeviceType::Mouse,
+                            QPointingDevice::PointerType::Generic,QInputDevice::Capability::Position,1,3,QString{},QPointingDeviceUniqueId{},&app);
+                        static auto *second=new QPointingDevice("Exact lab mouse B",0x575702,QInputDevice::DeviceType::Mouse,
+                            QPointingDevice::PointerType::Generic,QInputDevice::Capability::Position,1,3,QString{},QPointingDeviceUniqueId{},&app);
+                        const QPointF pt=clip.center();
+                        auto sendMouse=[&](QEvent::Type type,const QPointingDevice *device,Qt::MouseButtons buttons){
+                            QMouseEvent event(type,pt,pt,view.mapToGlobal(pt.toPoint()),Qt::LeftButton,buttons,
+                                              Qt::NoModifier,Qt::MouseEventNotSynthesized,device);
+                            QCoreApplication::sendEvent(&view,&event);
+                        };
+                        sendMouse(QEvent::MouseButtonPress,first,Qt::LeftButton);
+                        if(bridge.observedMouseDownCount()!=1||!bridge.strictPhysicalDown()||bridge.strictPhysicalOrigin().isEmpty()){
+                            qCritical()<<"first explicit mouse did not capture native owner";app.exit(31);return;
+                        }
+                        sendMouse(QEvent::MouseButtonPress,second,Qt::LeftButton);
+                        if(bridge.observedMouseDownCount()!=2||bridge.strictAuthority()||!bridge.strictPhysicalOrigin().isEmpty()){
+                            qCritical()<<"second explicit mouse transferred native authority";app.exit(31);return;
+                        }
+                        sendMouse(QEvent::MouseButtonRelease,second,Qt::NoButton);
+                        if(bridge.observedMouseDownCount()!=1||!bridge.strictPhysicalDown()||bridge.strictAuthority()||
+                           !bridge.strictPhysicalOrigin().isEmpty()){
+                            qCritical()<<"second explicit mouse terminal unblocked first held lifetime";app.exit(31);return;
+                        }
+                        qInfo()<<"actual two-device synthetic mouse terminal retained first held lifetime";
+                        sendMouse(QEvent::MouseButtonRelease,first,Qt::NoButton);
+                        if(bridge.observedMouseDownCount()!=0||bridge.strictPhysicalDown()){
+                            qCritical()<<"all explicit mouse terminals did not drain";app.exit(31);return;
+                        }
+                        nativeDragInProgress=false;
+                        QTimer::singleShot(0,&app,[&]{QTimer::singleShot(0,&app,[&]{waiting=false;driveExact();});});return;
+                    }
+                    const QPoint a(qRound(clip.center().x()-20),qRound(clip.top()+clip.height()*0.75)),
+                                 b(qRound(clip.center().x()+20),a.y());
+                    const QPoint delta(0,-qRound(clip.height()*0.35));
+                    static auto *multiDevice=QTest::createTouchDevice(QInputDevice::DeviceType::TouchScreen);
+                    auto sequence=QTest::touchEvent(&view,multiDevice,false);
+                    sequence.press(0,a,&view).press(1,b,&view).commit();
+                    for(int i=1;i<=8;++i){
+                        QTest::qWait(20);sequence.move(0,a+delta*i/8,&view).move(1,b+delta*i/8,&view).commit();
+                    }
+                    sequence.release(0,a+delta,&view).release(1,b+delta,&view).commit();
+                    nativeDragInProgress=false;
+                    // Drain actual event loop before checking the exact
+                    // shared action/geometry state, no fake direct wire press.
+                    QTimer::singleShot(0,&app,[&]{QTimer::singleShot(0,&app,[&]{waiting=false;driveExact();});});return;
+                }
                 if(label=="epoch:hide-native"||label=="epoch:minimize-native"||label.startsWith("epoch:held-hide:")){
                     ++nextAction;waiting=true;
                     lifecycleOldToken=bridge.token();lifecycleOldContext=bridge.strictContextToken();
@@ -1668,7 +1978,12 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                 const QPoint a(r[0].toInt()+r[2].toInt()/2,r[1].toInt()+r[3].toInt()*(toBottom?0.86:0.16));
                 const QPoint b(a.x(),r[1].toInt()+r[3].toInt()*(toBottom?0.16:0.86));
                 const bool paced=bridge.strictEpoch()||qgetenv("EXACT_WATCH_CONTOUR_PROFILE")=="1";
-                if(once){strictOnceStartOffset=offset;++nextAction;}
+                if(once){
+                    strictOnceStartOffset=offset;strictOnceExpectedPoint=a;
+                    strictOnceBeginBefore=bridge.observedBeginRequests();strictOnceRecoveryBefore=bridge.observedRecoveryStarts();
+                    strictOnceExpectedDevice=touchDrag?QInputDevice::DeviceType::TouchScreen:QInputDevice::DeviceType::Mouse;
+                    ++nextAction;
+                }
                 nativeDragInProgress=paced;
                 static auto *dragTouchDevice=QTest::createTouchDevice(QInputDevice::DeviceType::TouchScreen);
                 auto touchSequence=QTest::touchEvent(&view,dragTouchDevice,false);

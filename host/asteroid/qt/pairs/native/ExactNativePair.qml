@@ -86,6 +86,9 @@ Application {
             captureEpoch: pairBridge.captureEpoch
             strictAuthority: pairBridge.strictAuthority
             strictMode: pairBridge.strictMode
+            strictPhysicalOrigin: pairBridge.strictPhysicalOrigin
+            strictPhysicalDown: pairBridge.strictPhysicalDown
+            strictRecoveryPending: pairBridge.strictRecoveryPending
             rowModel: pairBridge.rowModel
             scrollModel: pairBridge.scrollModel
             scrollPort: pairBridge.scrollPort

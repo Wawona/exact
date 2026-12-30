@@ -10,6 +10,9 @@ Item {
     property string captureEpoch: ""
     property bool strictAuthority: true
     property bool strictMode: false
+    property var strictPhysicalOrigin: ({})
+    property bool strictPhysicalDown: false
+    property bool strictRecoveryPending: false
     required property var rowModel
     required property var scrollModel
     required property var scrollPort
@@ -401,7 +404,7 @@ Item {
         contentHeight: visible ? root.scrollPort.content_height : 0
         clip: true
         property bool awaitingStrictFinal: false
-        interactive: !root.strictMode || (!awaitingStrictFinal && (root.strictAuthority || motionOrigin !== null))
+        interactive: !root.strictMode || (!root.strictRecoveryPending && !awaitingStrictFinal && (root.strictAuthority || motionOrigin !== null))
         flickableDirection: Flickable.VerticalFlick
         boundsBehavior: Flickable.StopAtBounds
         Repeater {
@@ -418,7 +421,6 @@ Item {
             if (!root.strictMode || motionOrigin === null) return
             const origin = motionOrigin.token
             motionOrigin = null
-            contactOrigin = null
             root.strictScrollCancel(origin)
             cancelFlick()
             awaitingStrictFinal = root.nativeScrollSettling
@@ -426,11 +428,13 @@ Item {
         property bool applyingSharedOffset: false
         function syncOffset() {
             applyingSharedOffset = true
-            if (visible && root.strictMode && root.scrollPort.strict_restore) {
+            if (visible && root.strictMode && (root.scrollPort.strict_restore || root.strictRecoveryPending)) {
                 motionOrigin = null
-                contactOrigin = null
                 cancelFlick()
-                contentY = root.scrollPort.offset
+                // A real ongoing drag cannot be canceled by cancelFlick().
+                // Stay noninteractive and wait for its actual terminal event.
+                if (!root.strictRecoveryPending || !root.strictPhysicalDown)
+                    contentY = root.scrollPort.offset
             } else if (visible && !moving && !root.nativeScrollSettling && Math.abs(contentY-root.scrollPort.offset)>0.01)
                 contentY=root.scrollPort.offset
             applyingSharedOffset = false
@@ -439,42 +443,24 @@ Item {
         Connections {
             target:root
             function onScrollPortChanged(){nativeScroll.syncOffset()}
+            function onStrictPhysicalDownChanged(){if(root.strictRecoveryPending)nativeScroll.syncOffset()}
+            function onStrictRecoveryPendingChanged(){nativeScroll.syncOffset()}
             function onNativeScrollSettlingChanged(){
                 if (!root.nativeScrollSettling) nativeScroll.awaitingStrictFinal = false
                 nativeScroll.syncOffset()
             }
         }
-        // Observe actual native contact without taking Flickable's grab.
+        // The public QWindow event observer captures the original native
+        // contact before Qt Quick delivery. No second QML point handler or
+        // gesture authority, and no pointer grab or changed stock controls.
         property var motionOrigin: null
-        property var contactOrigin: null
-        PointHandler {
-            id: scrollContact
-            target: null
-            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchScreen | PointerDevice.Stylus
-            onActiveChanged: {
-                if (!root.strictMode) return
-                if (active && nativeScroll.motionOrigin !== null) {
-                    // A different physical contact interrupts the existing
-                    // kinetic lifetime; it cannot lend samples to its ID.
-                    nativeScroll.interruptStrictMotion()
-                    return
-                }
-                if (active && root.strictAuthority) {
-                    // Scene coordinates keep the original press invariant even
-                    // if Flickable's content item moves before Begin.
-                    const p = root.mapFromItem(null, point.scenePressPosition.x, point.scenePressPosition.y)
-                    nativeScroll.contactOrigin = { token: root.presentationToken, x:p.x, y:p.y }
-                } else if (!nativeScroll.moving) {
-                    nativeScroll.contactOrigin = null
-                }
-            }
-        }
         function beginStrictMotionIfNeeded() {
             if (!root.strictMode || applyingSharedOffset || root.scrollPort.strict_restore ||
-                (motionOrigin !== null && root.nativeScrollSettling)) return
-            const valid = motionOrigin === null && contactOrigin !== null && !awaitingStrictFinal
+                root.strictRecoveryPending || (motionOrigin !== null && root.nativeScrollSettling)) return
+            const origin = root.strictPhysicalOrigin
+            const valid = motionOrigin === null && origin && origin.token !== undefined && !awaitingStrictFinal
             if (valid) {
-                motionOrigin = contactOrigin
+                motionOrigin = origin
                 root.strictScrollBegin(motionOrigin.token,motionOrigin.x,motionOrigin.y,true)
             } else root.strictScrollBegin("",0,0,false)
         }
@@ -517,7 +503,6 @@ Item {
                     root.scrollRequested(motionOrigin.token,root.scrollPort.node,root.scrollPort.generation,contentY)
                 else root.strictScrollCancel(motionOrigin.token)
                 motionOrigin = null
-                contactOrigin = null
                 awaitingStrictFinal = root.nativeScrollSettling
                 if (!awaitingStrictFinal) syncOffset()
             } else syncOffset()
