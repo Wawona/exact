@@ -32,8 +32,16 @@ internal object ExactDynamicPalette {
 
     internal const val IDX_SURFACE = 3
     internal const val IDX_ON_SURFACE = 4
+    internal const val IDX_SURFACE_CONTAINER_LOW = 6
 
+    /** The system scheme, except that a watch's dark page roles are stock Wear's black. */
     fun read(context: Context): IntArray {
+        val words = readSystem(context)
+        if (!context.isWearDevice()) return words
+        return words.withBlackWearPage(ROLES_PER_SCHEME, intArrayOf(IDX_SURFACE, IDX_SURFACE_CONTAINER_LOW))
+    }
+
+    private fun readSystem(context: Context): IntArray {
         if (Build.VERSION.SDK_INT < 31) return baseline()
         return try {
             if (Build.VERSION.SDK_INT >= 34) readApi34(context) else readApi31(context)

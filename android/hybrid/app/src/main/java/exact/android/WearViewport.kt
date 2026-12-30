@@ -16,6 +16,16 @@ internal fun Context.isWearDevice(): Boolean =
 internal fun prefersDarkSurface(isWear: Boolean, uiMode: Int): Boolean =
     isWear || (uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
+/** Stock Wear Material 3 paints every screen on black (its colour scheme's
+ * background), not the phone's tinted surface. A watch's dynamic palette keeps
+ * its button and card containers and gets black for the page roles: `roles`
+ * are indices into the dark scheme, which starts at `darkOffset`.
+ */
+internal fun IntArray.withBlackWearPage(darkOffset: Int, roles: IntArray): IntArray =
+    copyOf().also { words -> roles.forEach { words[darkOffset + it] = WEAR_PAGE_ARGB } }
+
+internal const val WEAR_PAGE_ARGB: Int = 0xFF000000.toInt()
+
 /*
  * Round watches get no shape inset. The root fills the circle, as a Wear
  * TransformingLazyColumn does. Lists keep rows off the edge with their own
