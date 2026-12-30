@@ -15,6 +15,7 @@ mod adaptive_metrics;
 mod band_calls;
 mod swipe;
 mod scroll;
+mod native_scroll_epoch;
 mod pager;
 #[cfg(all(feature = "native-views", exact_native))]
 mod native_views;
@@ -22,6 +23,7 @@ mod native_views;
 pub use native_views::{NativeViewRegistry,NativeViewMount};
 pub use pager::NativePageIndicator;
 pub use scroll::{NativeScrollRow, NativeScrollScene, NativeScrollTarget};
+pub use native_scroll_epoch::{NativeScrollPresentation,NativeScrollMotion,NativeScrollOrigin,NativeScrollMotionStats};
 pub use swipe::{NativeSwipePoint, NativeSwipeTarget};
 pub use band_calls::WatchBandCalls;
 
@@ -111,6 +113,7 @@ pub struct WatchSession<C: Calls = (), H: Http = ()> {
     native_contour_prepared:bool,
     native_contour_leases:Vec<scroll::ContourLease>,
     native_passive_shape:Option<scroll::NativePassiveShapeState>,
+    native_scroll_epoch:Option<native_scroll_epoch::NativeScrollEpochState>,
     band_region: Option<std::rc::Rc<std::cell::RefCell<WatchRegion>>>,
 }
 
@@ -162,6 +165,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             native_contour_prepared:false,
             native_contour_leases:Vec::new(),
             native_passive_shape:None,
+            native_scroll_epoch:None,
             band_region: None,
         })
     }
@@ -234,6 +238,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             native_contour_prepared:false,
             native_contour_leases:Vec::new(),
             native_passive_shape:None,
+            native_scroll_epoch:None,
             band_region: None,
         };
         session.frame_safe()?;
@@ -289,12 +294,13 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         region: WatchRegion,
         min_control_size: (u32, u32),
     ) -> Result<(), String> {
-        if self.pending_native_list.is_some() {
+        if self.pending_native_list.is_some()&&self.native_scroll_epoch.is_none() {
             return Err("native list frame pending".into());
         }
         let insets = region
             .rectangular_content_insets(min_control_size.0, min_control_size.1)
             .ok_or("no content region admits the native control size")?;
+        self.retire_native_scroll_context()?;
         self.clear_native_stock_adaptive_metrics()?;
         if let Some(shared) = &self.band_region { *shared.borrow_mut() = region.clone(); }
         self.host.resize_with_safe_area(
@@ -314,6 +320,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
 
     /// Most recent shared plan frame (CPU reference, not native QML).
     pub fn frame(&mut self) -> Result<&Frame, String> {
+        self.retire_native_scroll_context()?;
         if self.pending_native_list.is_some() {
             return Err("native list frame pending".into());
         }
@@ -327,6 +334,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// remains a separate visual gate. This is deliberately opt-in: unchanged
     /// rectangular demos can be captured as stress references without promotion.
     pub fn frame_safe(&mut self) -> Result<&Frame, String> {
+        self.retire_native_scroll_context()?;
         if self.pending_native_list.is_some() {
             return Err("native list frame pending".into());
         }
@@ -385,6 +393,9 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// a CPU texture to QML. Native frame-swapped acknowledgement is required
     /// before control intent from this scene can be dispatched.
     pub fn stage_native_list(&mut self) -> Result<NativeListModel, String> {
+        if self.native_scroll_epoch.is_some(){
+            return Err("native scroll epoch trial does not admit unversioned list routes".into());
+        }
         if self.pending_native_list.is_some() {
             return Err("native list frame already pending".into());
         }
@@ -450,6 +461,9 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             std::collections::HashMap<u32,Vec<NativeCaptionRun>>),String>{
         #[cfg(all(feature = "native-views", exact_native))]
         let mut mounts=Vec::new();
+        if self.native_scroll_epoch.is_some(){
+            return Err("native scroll epoch trial does not admit unversioned grid routes".into());
+        }
         if self.pending_native_list.is_some() {
             return Err("native grid frame already pending".into());
         }
@@ -589,6 +603,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// Complete the native reference presentation only for its exact scene.
     /// Stale tokens leave the current pending native frame untouched.
     pub fn acknowledge_native_list(&mut self, token: NativeSceneIdentity) -> Result<(), String> {
+        if self.native_scroll_epoch.is_some(){return Err("native scroll presentation epoch required".into());}
         #[cfg(all(feature = "native-views", exact_native))]
         if self.pending_native_view_receipts{return Err("native view receipts required".into());}
         self.finish_native_presentation(token)
@@ -615,6 +630,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// Acknowledge a native child scene only after each actual toolkit mount.
     #[cfg(all(feature = "native-views", exact_native))]
     pub fn acknowledge_native_views(&mut self,registry:&mut NativeViewRegistry,scene:NativeSceneIdentity,actual:&[(u32,u32)])->Result<(),String>{
+        if self.native_scroll_epoch.is_some(){return Err("native child epoch receipts not admitted by scroll trial".into());}
         if !self.pending_native_view_receipts{return Err("no native view frame pending".into());}
         registry.validate_mounts(scene,actual)?;
         self.finish_native_presentation(scene)?;
@@ -624,7 +640,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// Deliver an app-owned native child event through the actual shown lease.
     #[cfg(all(feature = "native-views", exact_native))]
     pub fn native_view_event(&mut self,registry:&NativeViewRegistry,target:NativeActionTarget,name:&str,args:Vec<serde_json::Value>)->Result<NativeActionResult,String>{
-        if self.pending_native_list.is_some(){return Ok(NativeActionResult::RejectedStale);}
+        if self.native_scroll_epoch.is_some()||self.pending_native_list.is_some(){return Ok(NativeActionResult::RejectedStale);}
         let verdict=registry.authorize(target);
         if verdict!=NativeActionResult::Applied{return Ok(verdict);}
         self.host.dispatch_native_view_event(target,name,args)
@@ -633,6 +649,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// Apply the actual toolkit appearance before staging a native frame.
     /// The core palette resolves semantic text/fill roles for all apps.
     pub fn set_native_dark(&mut self,dark:bool)->Result<(),String>{
+        self.retire_native_scroll_context()?;
         if self.pending_native_list.is_some(){return Err("native frame already pending".into());}
         self.host.set_dark(dark);
         Ok(())
@@ -654,7 +671,9 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         if !now_ms.is_finite() {
             return Err("nonfinite native clock".into());
         }
-        self.host.wake(now_ms)
+        self.host.wake(now_ms)?;
+        if self.native_scroll_epoch.is_some()&&self.host.stale(){self.retire_native_scroll_context()?;}
+        Ok(())
     }
 
     /// Forward typed native control intent after the shared frame has been
@@ -664,7 +683,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         target: NativeActionTarget,
         request: NativeActionRequest,
     ) -> Result<NativeActionResult, String> {
-        if self.pending_native_list.is_some(){return Ok(NativeActionResult::RejectedStale);}
+        if self.native_scroll_epoch.is_some()||self.pending_native_list.is_some(){return Ok(NativeActionResult::RejectedStale);}
         if let Some(guard)=&self.presented_scroll_guard {
             if target.scene==guard.scene && !guard.visible.contains(&target.node) {
                 return Ok(NativeActionResult::RejectedUnavailable);
@@ -678,6 +697,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         &mut self,
         scene: NativeSceneIdentity,
     ) -> Result<NativeActionResult, String> {
+        if self.native_scroll_epoch.is_some(){return Ok(NativeActionResult::RejectedStale);}
         self.host.dispatch_native_back(scene)
     }
 
@@ -688,7 +708,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
 
     /// Begin touch only within the actual physical panel, not clipped corners.
     pub fn touch_down(&mut self, id: i32, x: f32, y: f32) -> bool {
-        if !self.region.admits_app_touch(f64::from(x), f64::from(y)) {
+        if self.native_scroll_epoch.is_some()||!self.region.admits_app_touch(f64::from(x), f64::from(y)) {
             return false;
         }
         self.host.touch_down(id, x, y);
@@ -697,6 +717,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
 
     /// Continue a touch, including drags that leave the visible panel.
     pub fn touch_move(&mut self, id: i32, x: f32, y: f32) -> Result<(), String> {
+        if self.native_scroll_epoch.is_some(){return Err("unversioned native touch refused".into());}
         if !x.is_finite() || !y.is_finite() {
             self.host.touch_cancel();
             return Err("nonfinite touch movement".into());
@@ -706,11 +727,13 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
 
     /// Release a touch even if it ends outside the physical panel.
     pub fn touch_up(&mut self, id: i32) -> Result<(), String> {
+        if self.native_scroll_epoch.is_some(){return Err("unversioned native touch refused".into());}
         self.host.touch_up(id)
     }
 
     /// Cancel active touch on native lifecycle interruption.
     pub fn touch_cancel(&mut self) {
+        if self.native_scroll_epoch.is_some(){return;}
         self.host.touch_cancel()
     }
 }

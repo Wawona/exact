@@ -35,6 +35,8 @@ pub struct NativeScrollRow {
 pub struct NativeScrollScene {
     /// Shared scene and ordered semantic model.
     pub model:NativeListModel,
+    /// Independent actual native frame epoch, present only in opt-in mode.
+    pub presentation:Option<crate::NativeScrollPresentation>,
     /// The single admitted vertical port.
     pub target:NativeScrollTarget,
     /// Actual layout rows, including off-screen content.
@@ -47,6 +49,7 @@ pub struct NativeScrollScene {
 
 pub(crate) struct ScrollGuard {
     pub scene:NativeSceneIdentity,
+    pub presentation:Option<crate::NativeScrollPresentation>,
     pub target:NativeScrollTarget,
     pub visible:BTreeSet<u32>,
 }
@@ -84,6 +87,18 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
     /// rows from the shared snapshot. Off-screen rows may be mounted but
     /// cannot dispatch until fully visible in an acknowledged safe frame.
     pub fn stage_native_scroll_scene(&mut self)->Result<NativeScrollScene,String>{
+        if self.native_scroll_epoch.as_ref().is_some_and(|state|state.active()){
+            return Err("native movement stages only through its coalesced drain".into());
+        }
+        self.stage_native_scroll_scene_inner()
+    }
+
+    pub(crate) fn stage_native_scroll_scene_inner(&mut self)->Result<NativeScrollScene,String>{
+        if self.pending_native_list.is_some(){return Err("native frame already pending".into());}
+        if let Some(state)=self.native_scroll_epoch.as_mut(){state.ensure_can_stage()?;}
+        if self.native_scroll_epoch.is_some()&&self.native_contour_enabled{
+            return Err("native movement cannot compose legacy contour mode".into());
+        }
         if self.native_passive_shape.is_some(){self.prepare_native_passive_shape()?;}
         let result=self.stage_native_scroll_internal(
             #[cfg(all(feature = "native-views", exact_native))]
@@ -110,6 +125,7 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
     #[cfg(all(feature = "native-views", exact_native))]
     pub fn stage_native_scroll_with_views(&mut self, registry:&mut crate::NativeViewRegistry)
         -> Result<NativeScrollScene,String>{
+        if self.native_scroll_epoch.is_some(){return Err("native child epoch receipts not admitted by scroll trial".into());}
         if self.native_passive_shape.is_some(){self.prepare_native_passive_shape()?;}
         self.stage_native_scroll_internal(Some(registry))
     }
@@ -122,10 +138,12 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
     /// Continuous native motion/input admission is a separate qualification.
     pub fn stage_native_passive_shape_scene(&mut self)->Result<NativeScrollScene,String>{
         if self.pending_native_list.is_some()||self.native_contour_enabled
+            ||self.native_scroll_epoch.as_ref().is_some_and(|state|state.active())
             ||!self.native_adaptive_metric_leases.is_empty()||!self.native_symbol_minima.is_empty()
             ||self.native_adaptive_metrics.is_none(){
             return Err("native passive shape requires an isolated measured stock provider".into());
         }
+        if let Some(state)=self.native_scroll_epoch.as_mut(){state.ensure_can_stage()?;}
         if self.native_passive_shape.is_none(){self.native_passive_shape=Some(Default::default());}
         self.stage_native_scroll_scene()
     }
@@ -173,9 +191,12 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
         Ok(())
     }
 
-    /// Enable the native adaptive-list contour trial independently of the
-    /// actual platform's stock kinetic scroll. Disabled until qualified.
-    pub fn enable_native_contour_trial(&mut self){self.native_contour_enabled=true;}
+    /// Enable the legacy native adaptive-list contour trial independently
+    /// of stock kinetic scroll. A strict epoch session refuses this
+    /// incompatible opt-in rather than exposing a legacy input path.
+    pub fn enable_native_contour_trial(&mut self){
+        if self.native_scroll_epoch.is_none(){self.native_contour_enabled=true;}
+    }
     /// Whether the current measured native scroll owner has contour rows.
     pub fn native_contour_live(&self)->bool{self.native_contour_enabled&&!self.native_contour_leases.is_empty()}
 
@@ -608,10 +629,12 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
             registry.stage(model.scene,Vec::new())?;
             self.pending_native_view_receipts=true;
         }
+        let presentation=self.native_scroll_epoch.as_mut()
+            .map(|state|state.issue(model.scene,target)).transpose()?;
         self.host.hold_presentation();
-        self.pending_scroll_guard=Some(ScrollGuard{scene:model.scene,target,visible});
+        self.pending_scroll_guard=Some(ScrollGuard{scene:model.scene,presentation,target,visible});
         self.pending_native_list=Some((model.scene,staged));
-        Ok(NativeScrollScene{model,target,rows,captions,paint})
+        Ok(NativeScrollScene{model,presentation,target,rows,captions,paint})
     }
 
     /// Deliver settled native vertical offset; an unacknowledged frame or
@@ -619,7 +642,7 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
     pub fn native_scroll(&mut self,scene:NativeSceneIdentity,node:u32,generation:u32,offset:f64)
         ->Result<NativeActionResult,String>{
         use NativeActionResult::*;
-        if self.pending_native_list.is_some(){return Ok(RejectedStale);}
+        if self.native_scroll_epoch.is_some()||self.pending_native_list.is_some(){return Ok(RejectedStale);}
         let Some(guard)=&self.presented_scroll_guard else{return Ok(RejectedUnavailable)};
         if guard.scene!=scene || guard.target.node!=node || guard.target.generation!=generation{
             return Ok(RejectedStale);

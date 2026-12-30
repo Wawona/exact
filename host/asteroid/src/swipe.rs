@@ -72,6 +72,12 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
     /// Actual recognition/commit thresholds belong to the shared gesture DSL.
     pub fn native_swipe(&mut self, scene:NativeSceneIdentity,node:u32,generation:u32,
         points:&[NativeSwipePoint])->Result<NativeActionResult,String>{
+        if self.native_scroll_epoch.is_some(){return Ok(NativeActionResult::RejectedStale);}
+        self.native_swipe_internal(scene,node,generation,points)
+    }
+
+    pub(crate) fn native_swipe_internal(&mut self,scene:NativeSceneIdentity,node:u32,generation:u32,
+        points:&[NativeSwipePoint])->Result<NativeActionResult,String>{
         use NativeActionResult::*;
         if self.pending_native_list.is_some() || self.native_actions().scene!=scene {
             return Ok(RejectedStale);

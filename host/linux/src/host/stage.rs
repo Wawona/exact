@@ -590,6 +590,22 @@ where
         self.stale = false;
     }
 
+    /// Discard an actually staged but never displayed native frame. The
+    /// last displayed frame stays installed, but its input is stale until
+    /// a new frame is acknowledged. No old revision is falsely displayed.
+    pub fn discard_staged_native_presentation(&mut self)->Result<(),String>{
+        if !self.awaiting_display{return Err("no staged native frame to discard".into());}
+        if let Some(revision)=self.unshown.take(){
+            if self.engine.refuse(self.acknowledgement(revision))!=Verdict::Accepted{
+                self.unshown=Some(revision);self.stale=true;
+                return Err("unable to retire unshown native frame".into());
+            }
+        }
+        self.awaiting_display=false;
+        self.stale=true;
+        self.settle()
+    }
+
     /// A guarded reset can retire a hidden frame that GTK will never paint.
     #[cfg(all(target_os = "linux", feature = "commands"))]
     pub(crate) fn revoke_presentation(&mut self) -> Result<(), String> {

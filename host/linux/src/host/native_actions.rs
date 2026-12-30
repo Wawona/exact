@@ -349,6 +349,21 @@ where
             && !self.stale
     }
 
+    /// Whether the acknowledged native scene is still the current actual
+    /// host presentation. Independent native frame epochs must also match
+    /// at the toolkit handoff; this is only the core scene authority.
+    pub fn native_presentation_is_current(&self,scene:NativeSceneIdentity)->bool{
+        self.native_action_presented(scene)
+    }
+
+    /// Real logical vertical scroll limit for a live acknowledged owner.
+    /// A displayed port and current node generation are required.
+    pub fn native_scroll_maximum(&self,scene:NativeSceneIdentity,node:u32,generation:u32)->Option<f32>{
+        if !self.native_action_presented(scene)||self.live_generation(node)!=Some(generation){return None;}
+        self.presented.as_ref()?.scrollers.iter().find(|s|s.node==node)?;
+        self.port(node).map(|(_,most)|most)
+    }
+
     /// Dispatch stock control intent through the shared engine. The toolkit
     /// cannot write a second preference state or invoke a retired node.
     pub fn dispatch_native_action(

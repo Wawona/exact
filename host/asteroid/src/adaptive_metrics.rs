@@ -36,10 +36,11 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
     /// isolated trial cannot be combined with the previous contour-width
     /// lease until the two style transactions are composed centrally.
     pub fn set_native_stock_adaptive_metrics(&mut self,metrics:NativeStockAdaptiveMetrics)->Result<(),String>{
-        if self.pending_native_list.is_some()||self.native_contour_enabled
+        if (self.pending_native_list.is_some()&&self.native_scroll_epoch.is_none())||self.native_contour_enabled
             ||!metrics.valid_for(self.region.viewport().size())||metrics.generation<=self.native_adaptive_metric_generation{
             return Err("invalid, stale or incompatible native adaptive metric provider".into());
         }
+        self.retire_native_scroll_context()?;
         self.native_adaptive_metric_generation=metrics.generation;
         self.native_adaptive_metrics=Some(metrics);
         Ok(())
@@ -47,6 +48,7 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
     /// Revoke the provider and restore current authored styles. An old
     /// generation cannot be replayed after a viewport measurement changes.
     pub fn clear_native_stock_adaptive_metrics(&mut self)->Result<(),String>{
+        self.retire_native_scroll_context()?;
         if self.pending_native_list.is_some(){return Err("native frame pending".into());}
         self.revoke_native_passive_shape()?;
         self.clear_adaptive_metric_layout()?;
