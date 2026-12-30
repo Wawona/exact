@@ -1166,6 +1166,7 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                     receipt.deliveries = host.deliveries();
                 }
                 receipt.id += 1;
+                geometry_trace::scene(receipt.id,surface.view.size,surface.view.snapshot,&controls);
                 *serial = receipt.id;
                 receipt.hold = hold.take();
                 let frame = Frame {

@@ -16,6 +16,7 @@ pub(super) fn watch_size(
             let w = port.hadjustment().page_size() as i32;
             let h = port.vadjustment().page_size() as i32;
             if w > 0 && h > 0 {
+                geometry_trace::size_edge("gtk-adjustment-page-size",w,h);
                 notify(w, h);
             }
         }

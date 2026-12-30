@@ -36,6 +36,7 @@ mod forms;
 #[cfg(feature = "facts")]
 pub use facts::run_facts;
 mod gesture;
+mod geometry_trace;
 mod height;
 mod layers;
 #[cfg(feature = "commands")]
@@ -131,6 +132,7 @@ struct GroundData {
     pending: Cell<Option<u64>>,
     first: Cell<bool>,
     aim: RefCell<Vec<native::aim::Request>>,
+    geometry_trace: RefCell<Option<Box<geometry_trace::Pending>>>,
 }
 
 #[glib::object_subclass]
@@ -438,12 +440,14 @@ impl WindowState {
             );
         }
         let controls = frame.controls;
+        geometry_trace::controls("gtk-before-arrange", frame.receipt.id, frame.size, &controls);
         #[cfg(feature = "commands")]
         let controls = if let Some(workspace) = &mut self.workspace {
             workspace.arrange(controls, frame.size, frame.dialog.is_some())?
         } else {
             controls
         };
+        geometry_trace::controls("gtk-after-arrange", frame.receipt.id, frame.size, &controls);
         let aim = native::aim::bind(frame.aim, &controls, frame.dialog.is_some());
         let mut pending: Option<scroll::NewRow> = None;
         let mut controls = controls.into_iter();
@@ -682,6 +686,7 @@ impl WindowState {
             update(mounts, order, frame.receipt);
         }
         self.ground.set_size_request(extent.0, extent.1);
+        ground.geometry_trace.replace(geometry_trace::capture(frame.receipt.id, &self.window, &self.body, self.widgets.iter().map(|(t,n)|(*t,&n.widget))));
         ground.drawn.set(false);
         let receipt = Some(frame.receipt.id);
         #[cfg(feature = "origin")]
@@ -1235,6 +1240,11 @@ async fn session(
             if !clock.can_present() {
                 clock.pending.take();
                 return;
+            }
+            // Observe the allocation that just painted, before aim can request
+            // a new scroll allocation. The pending receipt remains untouched.
+            if let Some(receipt) = clock.pending.get() {
+                if let Some(trace) = clock.geometry_trace.take() { (*trace).painted(receipt); }
             }
             // Scroll only once GTK has allocated the target in this revision.
             native::aim::run(clock.aim.take());
