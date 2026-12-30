@@ -500,7 +500,15 @@ fn desktop_worker_refuses_covered_navigation_and_resumes_committed_page() {
     let owner = target(&host, "nav-list");
     let beta = target(&host, "beta");
     let cover = target(&host, "cover");
+    // Boot has an applied revision awaiting presentation. A direct press may
+    // settle the engine, but Host::take cannot expose the next revision until
+    // the current frame has actually been presented and acknowledged.
+    host.frame().unwrap();
+    assert_eq!(host.url(), "/");
+    assert!(host.surface().nav.sheet.is_none());
     host.press(cover.node).unwrap();
+    assert_eq!(host.url(), "/covered");
+    assert!(host.surface().nav.sheet.is_some());
     let close = Target {
         visit: 2,
         ..target(&host, "close-cover")
