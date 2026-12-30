@@ -891,6 +891,8 @@ fn rust_bindings(schema: &ModuleSchema, slice: &str, linux: bool) -> Result<Gene
 }
 
 mod linux;
+mod windows;
+pub use windows::generate_windows;
 
 /// Emit the worker and GTK bindings of a Linux package (LLP 1231.000 D29).
 pub fn generate_linux(schema: &ModuleSchema) -> Result<String, String> {

@@ -7,21 +7,7 @@ use std::collections::BTreeMap;
 
 pub(super) fn glyph(name: &str) -> Result<Vec<u8>, String> {
     let art = exact_schema::symbol_path(name).ok_or("missing portable symbol path")?;
-    let mut glyph = exact_vector::lower::template(art.view_box, art.d, art.even_odd)?;
-    if !art.filled {
-        use record::{Cap, Join, Paint};
-        for shape in glyph
-            .nodes
-            .iter_mut()
-            .filter_map(|node| node.shape.as_mut())
-        {
-            shape.fill = Paint::None;
-            shape.stroke = Paint::Current;
-            shape.width = 2.;
-            shape.cap = Cap::Round;
-            shape.join = Join::Round;
-        }
-    }
+    let glyph = exact_vector::symbol::styled(art.view_box, art.d, art.even_odd, art.filled)?;
     record::try_encode(&glyph)
 }
 

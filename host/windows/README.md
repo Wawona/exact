@@ -102,6 +102,13 @@ that permission. Keep the provider separate from any plan loader.
 [Test without a window](tests/window.rs) with `Display::with_calls`.
 Deliver `Input::Tick` when the wake callback fires.
 
+A resource can feed a keyed `for` of buttons. The shared regions keep
+each row's node by key when the answer reorders, inserts or removes
+rows, and selection follows the key. A pointer message captured on an
+earlier frame is cancelled. [Keyed rows](tests/keyed_rows.rs) checks
+this through `Display::with_calls`. A row with a `symbol:` image or a
+text input is still refused before a window opens.
+
 ## Use a TypeScript function
 
 Enable `script` for a trusted product with bundled TypeScript. Compile
@@ -2638,3 +2645,160 @@ the user's selection, composition and undo history.
 DirectWrite, text services, UI Automation, GPU composition and signed
 app delivery still need qualification under
 [LLP 1197](../../llp/1197-the-windows-host-in-exact3.rfc.md).
+
+## Present native provider views
+
+Enable `native-views` on `exact-windows` and build with `--cfg exact_native`.
+The window then admits a `NativeView` from a local package next to its
+routes and mounted fields. The binding and mount lifecycle are the shared
+`exact-windows-views` crate (`views::{Registry, Mounts, Windowing}`), which
+`exact-windows-form` also uses, so neither host keeps a second registry.
+
+- Only `Program::for_window` (and `run_with_calls`) admits a native view,
+  and only when the provider's `Sources::native_views` returns the
+  providers this build compiled in. Previews, headless displays and builds
+  without that capability refuse the plan with
+  `Windows preview cannot display NativeView`. Nothing stands in for an
+  absent provider.
+- Every view binds to its package's current provider before the window
+  opens. A missing, ambiguous, stale (implementation digest), changed
+  (schema digest) or foreign provider refuses the plan.
+- Each mount gets a host-owned `WS_CHILD` frame of the window, and the
+  provider creates exactly one child in it. A child outside its frame, a
+  provider error or panic, or a missing, undeclared or mistyped property
+  retires the view and destroys its child. A route visit or conditional
+  instance is a new generation, so it is a new mount, and late events from
+  the old one are dropped.
+- A provider child is an opaque window, so a view is presented only where
+  the frame would show it whole: inside the window, inside the actual render
+  clip of every clipping ancestor (overflow boxes, rounded clips, and every
+  ancestor scroll port, not only the nearest), fully opaque, not covered by
+  anything painted after it, and inside the topmost open modal if one is
+  open. Otherwise its mount retires. Overlapping a control or another view
+  fails the frame.
+- A stock control's `WM_COMMAND` is captured by its frame while the control
+  sends it, with the frame's mount token, and verified as a direct child of
+  that frame on the window's thread in this process. The window's message is
+  only a doorbell; each capture is routed by its token, so a late
+  notification from a retired mount, one whose handles were reused by a newer
+  mount, or a forged or foreign one reaches nothing. The view's typed events
+  are checked against the declared event by the engine.
+- Tab and Shift+Tab stop at each presented view in the page's reading order,
+  both from host controls and from mounted fields: the keyboard enters the
+  provider's child, and Tab or Shift+Tab in the child goes on from the view's
+  place (no click needed, no trap). Focus inside a retired frame returns to
+  the window. Only this window's own frames take the Tab key.
+- `head` titles in the native scene need scene admission. With
+  `--cfg exact_native --cfg exact_scene_admission` the core lowers
+  `node.Head` and `prop.headTitle` into the scene's document-title rows (the
+  rows the Apple host presents), and the host takes its window title from
+  those rows with its usual route rules: the innermost live route's head, a
+  covered, hidden or removed head never, a root head as the default, and
+  conflicting live heads fail the frame. A carried title with no equal row
+  fails the frame rather than being dropped. A head paints nothing. Under
+  `--cfg exact_native` alone a plan with `head` is still refused before any
+  window opens with `implement missing format-7 constructs: {"node.Head": N,
+  "prop.headTitle": N}`. See `tests/native_head_titles.rs`.
+
+`tests/native_views.rs`, `tests/native_views_clips.rs` and `tests/native_head_titles.rs` run on every
+platform (engine staging cases under `--cfg exact_native`). On Windows its `win32` module
+mounts a real stock BUTTON child. `tests/native_views_lab.ps1` runs those
+tests and an out-of-process UI Automation check on a native Windows desktop,
+from a fresh, verified `git archive` export of the commit.
+
+## Package an app's providers into the general host
+
+A local package's Windows provider is one rooted `modules/<pkg>/windows/lib.rs`
+that implements the generated typed `Implementation` of each view. To link an
+app and its providers into a real general-host binary, build
+`exact-windows-app` with `EXACT_WINDOWS_APP` set to the app folder, for a
+Windows target, in the scene the plan needs:
+
+```powershell
+$env:EXACT_WINDOWS_APP = "$PWD\host\windows\tests\fixtures\package"
+$env:RUSTFLAGS = '--cfg exact_native --cfg exact_scene_admission'
+cargo build -p exact-windows --bin exact-windows-app --features provider-package,directwrite,system-theme
+.\target\debug\exact-windows-app.exe
+```
+
+- `build.rs` compiles the app's plan and runs the same generator as
+  `exact-windows-form` (`exact_module_schema::local::windows_presenter`). The
+  generated bindings name only the shared `exact_windows_views` crate. Each
+  provider source is compiled into the binary as an inline module together
+  with the release digests. There is no loader, no second registry and no
+  runtime code import.
+- The build refuses a target other than Windows, native views without
+  `--cfg exact_native`, `head` titles without `--cfg exact_scene_admission`, a
+  package with no Windows provider, and a provider source that reaches another
+  file (`include!`, `include_str!`, `include_bytes!` by any name, `#[path]`
+  also inside `cfg_attr`, `mod name;`, `extern crate`). The check reads Rust
+  tokens with a conservative in-tree lexer (nested comments, string, raw and
+  character literals, raw identifiers), so a quoted `//` or `/*` cannot hide
+  code; source it cannot classify, unbalanced delimiters or non-ASCII code are
+  refused. Each provider file is captured once and must be a regular file
+  inside the app; the build recomputes the release implementation digest from
+  those exact bytes and refuses bytes the release did not digest. The
+  containment is a path check before the read, not bound to the opened file,
+  so the app tree must not be rewritten by another process during the build
+  (a concurrent swap can only yield bytes the release digested). This bounds
+  what files compile; it is no sandbox for the trusted provider Rust. Rust
+  enforces the rest: a missing type, a missing
+  method, a signature that is not the generated one, or a crate the binary
+  does not link is a compile error.
+- The binary embeds the package identity (`MANIFEST`: format, target, app, plan
+  SHA-256, release SHA-256, and for each provider its package, schema digest,
+  implementation digest, source SHA-256 and view tags; the typed
+  `local::WindowsPackageManifest`). Before the plan is admitted or any window
+  opens, `views::admit_artifact` decodes it strictly (JSON objects only, so no
+  positional array record; no unknown, repeated or mistyped entry, each view
+  once) and requires the plan bytes and the compiled bindings, including the compiled source SHA-256, to be exactly those, every
+  digest 64 lowercase hex digits. `--plan <file>` runs another
+  plan artifact through the same check, so a mismatched artifact is refused.
+  The window is then admitted with `Program::for_window` (`run_window`), which
+  binds every view to its current provider or refuses.
+- Without an additional lock, a provider can use only crates the binary already
+  links (`exact_windows_views`, `windows`, `windows_core`).
+- The canonical `exact-windows-app` package also supports opt-in local Rust
+  crates. Put `modules/<pkg>/windows/crates.lock.json`, with format
+  `exact.windows.provider-crates.v1`, beside the rooted `lib.rs`. Each crate
+  is `windows/crates/<name>/Cargo.toml` and `windows/crates/<name>/src/lib.rs`.
+  The lock records SHA-256 digests of the provider, each crate manifest and
+  source, and each dependency list together with the dependencies' transitive
+  content. These files also enter the existing release implementation digest;
+  the v1 provider package identity and binding ABI remain unchanged.
+  Crate manifests are a restricted subset: they require `build = false`,
+  produce only rlibs, and may depend only on sibling crates in the same
+  provider by `{ path = "../<name>" }`. The build captures verified bytes and
+  invokes the toolchain's rustc directly. It does not run Cargo on provider
+  crates, resolve network dependencies, or run provider build scripts.
+  The provider uses each declared direct crate by its name. Undeclared files,
+  symbolic links, duplicate, unknown, missing, cyclic and unreachable
+  dependencies are refused. These crates are compiled as part of the same
+  binary; this adds no loader. They cannot use foreign interfaces or native
+  link attributes. The single-file `exact-windows-form` presenter refuses a
+  provider that declares this extension. `OUT_DIR/provider-crates/closure.json`
+  records the compiled closure: the compiler identity (`rustc -vV` and the
+  compiler binary's SHA-256), target, profile, panic strategy, environment and
+  each crate's exact compiler arguments, artifact digest and dep-info. It is
+  evidence about those rlibs only, not a claim that a linked debug or release
+  PE image is deterministic. The public `windows_crate_build::compile` seam
+  revalidates every crate it is given (source digest, the source closure
+  restrictions and exact dependency identities) before it writes a snapshot or
+  runs the compiler, and requires strict dep-info (the source's `.d` and
+  `.rlib` records and nothing else). This trust boundary assumes no
+  concurrent writer and is not a security sandbox. This is a framework
+  capability, not evidence of native Windows runtime or product support.
+- `tests/provider_crate_link.rs` is the ordinary host suite and never compiles
+  for a Windows target. The actual `x86_64-pc-windows-gnu` cross compile is
+  the dedicated gate `cargo test --locked -p exact-windows --features
+  provider-crate-gnu-gate --test provider_crate_gnu_gate`. It requires the
+  `x86_64-pc-windows-gnu` Rust standard library (`rustup target add
+  x86_64-pc-windows-gnu`; no MinGW linker) and fails, rather than skips, when
+  it is missing. It gives no MSVC or native Windows runtime evidence.
+
+`tests/provider_package.rs` checks the generated source and identity
+exactly, the refusals, and the decoded artifact's staged view and native
+title on every platform. Step 6 of `tests/native_views_lab.ps1` builds and runs
+the packaged app on a native Windows desktop. It refuses a mismatched artifact,
+then uses UI Automation to check the dynamic window title, Toggle the provider
+CheckBox and rename it through the mounted field.

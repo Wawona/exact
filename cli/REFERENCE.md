@@ -1383,7 +1383,7 @@ Usage: exact check [host] [path] [--sdk <string>] [--profile <string>] [--host-p
 Checks the entry and imports. Omit the host to check configured hosts and
 add --strict for preview. Use --stdin with --stdin-as for editor buffers.
 
-Hosts: web, ios, macos, android, linux; optional (with none, checks Contract and configured hosts).
+Hosts: web, ios, macos, android, linux, windows; optional (with none, checks Contract and configured hosts).
 Target: <path>, optional. Contract file to check (default app.contract).
 Arguments:
   --sdk <string>  optional. iOS SDK for dataActor.

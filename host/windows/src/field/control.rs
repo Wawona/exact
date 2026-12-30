@@ -47,6 +47,17 @@ pub unsafe fn wheel_lines(remainder: &Cell<i32>, w: WPARAM, page: i32) -> Result
 /// The window owns focus traversal, presentation and the ordered edit queue.
 pub trait FieldHost {
     fn closing(&self) -> bool;
+    fn mounted_edit(&self, _id: super::FieldId, edit: Edit) -> Result<()> {
+        self.edit(edit)
+    }
+    fn mounted_action(
+        &self,
+        _id: super::FieldId,
+        _action: super::FieldAction,
+        _displayed: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn edit(&self, edit: Edit) -> Result<()>;
     fn submit(&self, field: Field, displayed: u64, revision: u64) -> Result<()>;
     unsafe fn focused(&self, hwnd: HWND) -> Result<()>;
@@ -168,6 +179,8 @@ impl Pending {
 
 pub struct Control {
     pub id: Field,
+    pub mounted: Option<super::FieldId>,
+    last_selection: RefCell<(std::ops::Range<usize>, bool)>,
     pub hwnd: HWND,
     pub area: Cell<RECT>,
     pub revision: Cell<u64>,
@@ -250,6 +263,11 @@ impl Control {
         };
         Ok(Self {
             id: face.field,
+            mounted: face.mounted,
+            last_selection: RefCell::new((
+                face.initial.encode_utf16().count()..face.initial.encode_utf16().count(),
+                false,
+            )),
             hwnd,
             private,
             access,
@@ -308,7 +326,13 @@ impl Control {
 
     fn post(&self, window: &dyn FieldHost, mut edit: Edit) -> Result<()> {
         edit.displayed = self.revision.get();
-        window.edit(edit)?;
+        if let Some(id) = self.mounted {
+            let caret = edit.replaced.start + edit.inserted.encode_utf16().count();
+            self.last_selection.replace((caret..caret, edit.composing));
+            window.mounted_edit(id, edit)?;
+        } else {
+            window.edit(edit)?;
+        }
         if self.active.borrow().is_some() {
             unsafe { window.reveal_area(self.area.get(), None)? };
         }
@@ -349,6 +373,25 @@ impl Control {
         let changed = !edits.is_empty();
         for edit in edits {
             self.post(window, edit)?;
+        }
+        if let Some(id) = self.mounted {
+            let selection = store.selection();
+            let composing = store.is_composing();
+            let previous = self.last_selection.replace((selection.clone(), composing));
+            if previous.1 && !composing {
+                window.mounted_action(
+                    id,
+                    super::FieldAction::EndComposition,
+                    self.revision.get(),
+                )?;
+            }
+            if previous.0 != selection {
+                window.mounted_action(
+                    id,
+                    super::FieldAction::Select(selection),
+                    self.revision.get(),
+                )?;
+            }
         }
         if let Some(access) = &self.access {
             access.composition(&store);
@@ -1038,6 +1081,9 @@ impl Control {
                 window.reveal_area(self.area.get(), None)?;
                 if !self.buffer(window, Input::Move(motion, shift, count))? {
                     self.navigate(motion, shift, count)?;
+                    if self.mounted.is_some() {
+                        self.flush(window)?;
+                    }
                     self.paint()?;
                 }
             }
@@ -1127,6 +1173,11 @@ impl Control {
                 self.store().clear_caret()?;
                 drop(self.active.take());
                 self.flush(window)?;
+                if let Some(id) = self.mounted {
+                    if !window.closing() {
+                        window.mounted_action(id, super::FieldAction::Blur, self.revision.get())?;
+                    }
+                }
                 self.draw(Draw::Full)?;
             }
             WM_UNICHAR if w.0 == UNICODE_NOCHAR as usize => return Ok(LRESULT(1)),
@@ -1151,6 +1202,10 @@ impl Control {
                 if changed {
                     self.paint()?;
                 }
+            }
+            WM_MOUSEWHEEL if self.mounted.is_some() && !self.multiline => {
+                let parent = GetParent(self.hwnd)?;
+                PostMessageW(Some(parent), WM_MOUSEWHEEL, w, l)?;
             }
             WM_MOUSEWHEEL if self.multiline => {
                 let lines = wheel_lines(&self.wheel, w, i32::MAX)?;

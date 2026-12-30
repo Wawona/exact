@@ -1,4 +1,5 @@
 mod button;
+mod native_view;
 mod navigation;
 use navigation::NativeList;
 #[cfg(feature = "documents")]
@@ -166,6 +167,7 @@ struct PaintReply {
     fields: Vec<Face>,
     buttons: Vec<Button>,
     navigation: Vec<NavigationList>,
+    views: Vec<exact_windows_form::views::NativeView>,
     revision: u64,
     view: Option<Viewport>,
 }
@@ -212,6 +214,10 @@ fn engine(
                         }
                         Event::Edit(_) | Event::Press { .. } | Event::Submit { .. } => (),
                         Event::Back => form.back()?,
+                        #[cfg(exact_native)]
+                        Event::Native { id, value } => form.message(id, value)?,
+                        #[cfg(not(exact_native))]
+                        Event::Native { .. } => (),
                         Event::Paint(size) => pending = Some(size),
                         #[cfg(feature = "documents")]
                         Event::Save => saves.write(&mut form, false),
@@ -260,6 +266,7 @@ fn engine(
                     fields: page.fields,
                     buttons: page.buttons,
                     navigation: page.navigation,
+                    views: page.views,
                     revision: page.revision,
                     view: displayed,
                 })
@@ -331,6 +338,7 @@ struct Window {
     outbox: RefCell<Queue>,
     received: Receiver<PaintReply>,
     children: RefCell<Rc<Children>>,
+    views: RefCell<Option<exact_windows_form::views::Mounts<native_view::Win32>>>,
     installing: Cell<bool>,
     #[cfg(feature = "gpu-fields")]
     device: exact_windows_editor::tsf::FieldDevice,
@@ -473,6 +481,7 @@ impl Window {
             outbox: RefCell::new(queue),
             received,
             children: RefCell::default(),
+            views: RefCell::default(),
             installing: Cell::default(),
             #[cfg(feature = "gpu-fields")]
             device: Default::default(),
@@ -768,6 +777,7 @@ impl Window {
         for (list, face) in children.navigation.iter().zip(&page.navigation) {
             list.install(view, face, page.revision)?;
         }
+        self.place_views(view, &page.views)?;
         if changed {
             // Tab and accessibility follow sibling order, including an insertion
             // between two controls that kept their original windows.
@@ -795,6 +805,74 @@ impl Window {
             self.reveal()?;
         }
         Ok(())
+    }
+
+    /// Mount, update and retire provider views to match the page, in window pixels.
+    unsafe fn place_views(
+        &self,
+        view: Viewport,
+        staged: &[exact_windows_form::views::NativeView],
+    ) -> Result<()> {
+        let mut views = self.views.borrow_mut();
+        let Some(mounts) = views.as_mut() else {
+            return if staged.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    E_FAIL,
+                    "no Windows provider is bound for this plan's views",
+                ))
+            };
+        };
+        let staged: Vec<_> = staged
+            .iter()
+            .map(|v| {
+                let r = view.physical(v.area);
+                exact_windows_form::views::NativeView {
+                    area: Rect {
+                        x: r.left,
+                        y: r.top,
+                        w: r.right - r.left,
+                        h: r.bottom - r.top,
+                    },
+                    ..v.clone()
+                }
+            })
+            .collect();
+        mounts
+            .reconcile(&staged)
+            .map_err(|e| Error::new(E_FAIL, e))?;
+        let messages = mounts.take();
+        drop(views);
+        self.deliver(messages)
+    }
+
+    fn deliver(&self, messages: Vec<exact_windows_form::views::Message>) -> Result<()> {
+        for message in messages {
+            self.post(Event::Native {
+                id: message.id,
+                value: message.value,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A provider frame captured a stock child's `WM_COMMAND` for this window.
+    /// The message is only a doorbell; its parameters are not trusted. Each
+    /// captured notification carries the mount token its frame was bound
+    /// with, so a late or forged one reaches no newer mount.
+    unsafe fn native_command(&self) -> Result<()> {
+        let captured = exact_windows_form::views::win32::take(self.hwnd.0 as isize);
+        let messages = match self.views.borrow_mut().as_mut() {
+            Some(mounts) => {
+                for notification in captured {
+                    mounts.deliver(notification);
+                }
+                mounts.take()
+            }
+            None => return Ok(()),
+        };
+        self.deliver(messages)
     }
 
     unsafe fn reconcile(&self, old: &Children, page: &PaintReply) -> Result<Children> {
@@ -929,6 +1007,7 @@ impl Window {
         }
         match msg {
             READY => self.install()?,
+            native_view::NATIVE_COMMAND => self.native_command()?,
             SETTINGS_CHANGED => self.refresh_settings()?,
             WM_QUERYENDSESSION => return Ok(LRESULT(1)),
             WM_CLOSE | WM_ENDSESSION if msg == WM_CLOSE || w.0 != 0 => {
@@ -1143,6 +1222,7 @@ unsafe fn mount(window: &Window, _plan: &FormPlan) -> Result<()> {
     if RegisterClassW(&class) == 0 {
         return Err(Error::from_thread());
     }
+    native_view::register()?;
     SetWindowTextW(window.hwnd, w!("Exact   ·   Form preview"))?;
     SetWindowLongPtrW(window.hwnd, GWLP_USERDATA, window as *const _ as isize);
     window.refresh_settings()
@@ -1231,6 +1311,7 @@ unsafe fn pump<T>(window: &Window, worker: &thread::JoinHandle<T>) -> Result<()>
 pub(super) unsafe fn run(
     hwnd: HWND,
     plan: FormPlan,
+    views: exact_windows_form::views::Registry,
     #[cfg(feature = "documents")] file: Option<crate::files::Document>,
 ) -> std::result::Result<(), String> {
     let handle = hwnd.0 as usize;
@@ -1249,6 +1330,15 @@ pub(super) unsafe fn run(
         window.initial_caret.set(Some(*at));
     }
     mount(&window, &plan).map_err(|e| e.to_string())?;
+    if plan.uses_views() {
+        window
+            .views
+            .replace(Some(exact_windows_form::views::Mounts::new(
+                native_view::frames()?,
+                hwnd.0 as isize,
+                views,
+            )));
+    }
     let view = Viewport::read(hwnd).map_err(|e| e.to_string())?;
     let worker = thread::Builder::new()
         .stack_size(8 << 20)

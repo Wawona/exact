@@ -2256,7 +2256,7 @@ description = """
 Checks the entry and imports. Omit the host to check configured hosts and
 add --strict for preview. Use --stdin with --stdin-as for editor buffers."""
 handler = "crate::ops::check::run"
-hosts = ["web", "ios", "macos", "android", "linux"]
+hosts = ["web", "ios", "macos", "android", "linux", "windows"]
 without_host = "checks Contract and configured hosts"
 target = { name = "path", required = false, help = "Contract file to check (default app.contract)." }
 flags = [

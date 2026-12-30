@@ -39,7 +39,7 @@ pub fn launch(plan: FormPlan) -> Result<(), String> {
         };
         return unsafe {
             exact_windows::with_window(Some(crate::desktop::root), |raw| {
-                crate::desktop::run(HWND(raw), plan, Some(file))
+                crate::desktop::run(HWND(raw), plan, Default::default(), Some(file))
             })
         };
     }
@@ -55,7 +55,7 @@ pub fn launch(plan: FormPlan) -> Result<(), String> {
                 distribute(paths, |path| open_window(Some(path.as_os_str())))?.map(Document::Open)
             };
             let Some(file) = file else { return Ok(()) };
-            crate::desktop::run(hwnd, plan, Some(file))
+            crate::desktop::run(hwnd, plan, Default::default(), Some(file))
         })
     }
 }

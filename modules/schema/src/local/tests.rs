@@ -1116,3 +1116,201 @@ fn emitted_type_references_reserve_their_host_names() {
         );
     }
 }
+
+#[test]
+fn seeded_windows_provider_is_one_rooted_typed_view_bound_to_the_release() {
+    let app = App::new();
+    let id = "local/probe";
+    app.file(
+        "app.json",
+        r#"{"packages":["local/barcode","local/scanner","local/probe"]}"#,
+    );
+    let view = "module:\n  view probe-view:\n    prop label: string\n    prop note: string?\n    prop level: number\n    prop on: boolean\n    event change(value: string)\n";
+    app.file("modules/probe/module.contract", view);
+    app.file("modules/probe/web/index.mjs", "export {};");
+    let windows = || load(&app.0, id, Target::Windows);
+    let record = || release_for(&app.0, Target::Windows, "probe.app", &[id]).unwrap();
+
+    // Missing provider: the remedy names the one file that can satisfy it.
+    let missing = windows().unwrap_err();
+    assert!(
+        missing.contains("needs a windows provider at modules/probe/windows/lib.rs"),
+        "{missing}"
+    );
+    let file = "modules/probe/windows/lib.rs";
+    app.file(file, "pub struct First;");
+    let schema = windows().unwrap();
+    let binding = schema.providers[0]
+        .targets
+        .iter()
+        .find(|t| t.target == Target::Windows)
+        .unwrap();
+    assert_eq!(binding.binding.as_deref(), Some("windows/lib.rs"));
+    assert!(inputs(&app.0, id)
+        .unwrap()
+        .contains(&app.0.join(file).canonicalize().unwrap()));
+    let doc: Value = serde_json::from_str(&declaration(&app.0, id).unwrap()).unwrap();
+    assert!(doc["targetRefusals"].get("windows").is_none(), "{doc}");
+
+    // Stale lifecycle: unrelated hosts do not move the Windows release; a
+    // changed Windows provider needs a new binary.
+    let original = record();
+    assert!(original
+        .surface
+        .entries
+        .iter()
+        .any(|e| e.symbol_name == "probe-view"));
+    app.file("modules/probe/web/index.mjs", "// unrelated");
+    app.file("modules/probe/linux/lib.rs", "// unrelated");
+    assert_eq!(record(), original);
+    app.file(file, "pub struct Second;");
+    assert!(original.check(&record()).is_err());
+
+    // Non-owned or extra provider inputs.
+    let dir = app.0.join("modules/probe/windows");
+    for extra in ["Cargo.toml", "build.rs", "probe.rs", "extra/file"] {
+        app.file(&format!("modules/probe/windows/{extra}"), "");
+        let err = windows().unwrap_err();
+        assert!(
+            err.contains("Windows providers take only lib.rs"),
+            "{extra} {err}"
+        );
+        assert!(load(&app.0, id, Target::Web).is_ok());
+        fs::remove_file(dir.join(extra)).unwrap();
+    }
+    fs::remove_dir(dir.join("extra")).unwrap();
+    #[cfg(unix)]
+    {
+        fs::remove_file(dir.join("lib.rs")).unwrap();
+        std::os::unix::fs::symlink("../module.contract", dir.join("lib.rs")).unwrap();
+        assert!(windows().is_err());
+        fs::remove_file(dir.join("lib.rs")).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        let outside = app.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("lib.rs"), "pub struct Outside;").unwrap();
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+        assert!(windows().is_err());
+        fs::remove_file(&dir).unwrap();
+        app.file(file, "pub struct Second;");
+    }
+    windows().unwrap();
+
+    // Only typed views cross the Windows seam.
+    for (bad, why) in [
+        (
+            view.replace("prop label: string", "prop label: bytes"),
+            "property label",
+        ),
+        (
+            view.replace("event change(value: string)", "event change(value: bytes)"),
+            "event change",
+        ),
+        (format!("{view}    command focus() once\n"), "commands"),
+        (
+            view.replace("module:\n", "module:\n  requires clipboard.write\n"),
+            "grants",
+        ),
+        (format!("{view}  async read() -> string\n"), "operations"),
+        (
+            format!("{view}  stream ticks: string lossless(4)\n"),
+            "streams",
+        ),
+        (
+            format!("{view}  value ready: boolean\n"),
+            "published values",
+        ),
+        (
+            "module:\n  async read() -> string\n".to_string(),
+            "operations",
+        ),
+    ] {
+        app.file("modules/probe/module.contract", &bad);
+        let err = windows().unwrap_err();
+        assert!(err.contains(why) && err.contains("Windows"), "{bad}: {err}");
+        let doc: Value = serde_json::from_str(&declaration(&app.0, id).unwrap()).unwrap();
+        assert!(
+            doc["targetRefusals"]["windows"]
+                .as_str()
+                .is_some_and(|r| r.contains(why)),
+            "{doc}"
+        );
+    }
+    app.file("modules/probe/module.contract", "module:\n  view probe-view:\n    prop label: string\n  view broken-view:\n    prop label: string\n    prop label: string\n");
+    assert!(windows().is_err());
+    app.file("modules/probe/module.contract", view);
+    windows().unwrap();
+
+    // tvOS keeps its refusal and says why a folder cannot satisfy it.
+    app.file("modules/probe/tvos/lib.rs", "");
+    let tv = load(&app.0, id, Target::Tvos).unwrap_err();
+    assert!(tv.contains("no local module provider for tvos"), "{tv}");
+}
+
+#[test]
+fn windows_view_bindings_type_every_scalar_prop_and_event() {
+    let app = App::new();
+    let id = "local/probe";
+    app.file("app.json", r#"{"packages":["local/probe"]}"#);
+    app.file("modules/probe/web/index.mjs", "export {};");
+    app.file("modules/probe/windows/lib.rs", "");
+    app.file(
+        "modules/probe/module.contract",
+        "module:\n  view probe-view:\n    prop label: string\n    prop note: string?\n    prop level: number\n    prop on: boolean\n    prop hint: boolean?\n    event change(value: string)\n    event toggled(on: boolean)\n    event moved(by: number)\n    event cleared()\n",
+    );
+    let schema = load(&app.0, id, Target::Windows).unwrap();
+    let api = crate::codegen::generate_windows(&schema).unwrap();
+    let digest =
+        crate::digest::target_schema_digest(&schema, "default", "core", Target::Windows).unwrap();
+    let record = release_for(&app.0, Target::Windows, "probe.app", &[id]).unwrap();
+    assert!(record
+        .surface
+        .entries
+        .iter()
+        .all(|e| e.target_schema_digest == digest));
+    for expected in [
+        format!("pub const SCHEMA: &str = {digest:?};"),
+        "pub const PACKAGE: &str = \"local/probe\";".into(),
+        "pub label: String,".into(),
+        "pub note: Option<String>,".into(),
+        "pub level: f64,".into(),
+        "pub on: bool,".into(),
+        "pub hint: Option<bool>,".into(),
+        "note: fields.optional_string(\"note\")?,".into(),
+        "level: fields.float(\"level\")?,".into(),
+        "hint: fields.optional_bool(\"hint\")?,".into(),
+        "views::Fields::new(props, &[\"label\",\"note\",\"level\",\"on\",\"hint\",])?".into(),
+        "pub fn change(&self, value: String) { self.0.emit(\"change\", views::Payload::Text(value)) }".into(),
+        "pub fn toggled(&self, value: bool) { self.0.emit(\"toggled\", views::Payload::Bool(value)) }".into(),
+        "pub fn moved(&self, value: f64) { self.0.emit(\"moved\", views::Payload::Float(value)) }".into(),
+        "pub fn cleared(&self) { self.0.emit(\"cleared\", views::Payload::Unit) }".into(),
+        "(\"local-s5-probe-probe-view\", probe_view::open),".into(),
+        "use super::super::implementation::ProbeView;".into(),
+    ] {
+        assert!(api.contains(&expected), "{expected}\n{api}");
+    }
+    // Every refusal of the Windows seam is also a refusal to generate bindings.
+    let mut bad = schema.clone();
+    bad.views[0].props[0].ty = TypeRef::Bytes { max_bytes: None };
+    assert!(crate::codegen::generate_windows(&bad)
+        .unwrap_err()
+        .contains("property label"));
+    let mut bad = schema.clone();
+    bad.views.clear();
+    assert!(crate::codegen::generate_windows(&bad)
+        .unwrap_err()
+        .contains("exports no view"));
+    let mut bad = schema.clone();
+    bad.slices[0].grants.push(GrantSpec::Capability {
+        name: "clipboard.write".into(),
+    });
+    assert!(crate::codegen::generate_windows(&bad)
+        .unwrap_err()
+        .contains("grants"));
+    let mut bad = schema;
+    let twin = bad.views[0].clone();
+    bad.views.push(twin);
+    assert!(crate::codegen::generate_windows(&bad)
+        .unwrap_err()
+        .contains("two Windows views"));
+}

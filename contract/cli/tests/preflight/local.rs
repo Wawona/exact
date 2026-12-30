@@ -557,3 +557,140 @@ fn a_package_imports_a_local_provider_the_app_lists() {
     let errors = app.run(PREFLIGHT, 1);
     assert_eq!(errors[0]["id"], "contract-use-local", "{errors:?}");
 }
+
+/// Windows admits a local package through the same rooted provider seam as Linux:
+/// one typed `windows/lib.rs` beside `module.contract`, view-only. The harmless
+/// `local/probe` fixture builds for Windows; every negative control fails closed
+/// with no plan written and names an accurate remedy.
+#[test]
+fn windows_admits_a_typed_local_view_provider_and_fails_closed_otherwise() {
+    const VIEW: &str = "module:\n  view probe-view:\n    prop label: string\n    prop note: string?\n    event change(value: string)\n";
+    const APP: &str = "use probe-view from \"local/probe\"\n\ncomponent App:\n  view:\n    column:\n      probe-view label=\"Probe\" height=60\n      text \"Probe\"\n";
+    const PROVIDER: &str = include_str!(
+        "../../../../host/windows/form/tests/fixtures/probe/modules/probe/windows/lib.rs"
+    );
+    let windows_preflight: &[&str] = &["preflight", ".", "--json", "--target", "windows"];
+    let windows_build: &[&str] = &[
+        "build",
+        "app.contract",
+        "--json",
+        "-o",
+        "app.plan",
+        "--target",
+        "windows",
+    ];
+    let app = App::new();
+    let manifest = json!({"app":{"id":"example.probe","name":"Probe"},"packages":["local/probe"]});
+    let reset = |module: &str, app_contract: &str| {
+        let _ = std::fs::remove_dir_all(app.0.join("modules"));
+        for (file, text) in [
+            ("modules/probe/module.contract", module),
+            ("modules/probe/web/index.mjs", "export {};"),
+            ("modules/probe/windows/lib.rs", PROVIDER),
+        ] {
+            std::fs::create_dir_all(app.0.join(file).parent().unwrap()).unwrap();
+            app.write(file, text);
+        }
+        app.manifest(&manifest);
+        app.write("app.contract", app_contract);
+        let _ = std::fs::remove_file(app.0.join("app.plan"));
+    };
+    let refused = |why: &str| {
+        for args in [windows_preflight, windows_build] {
+            let errors = app.run(args, 1);
+            let text = serde_json::to_string(&errors).unwrap();
+            assert!(text.contains(why), "{args:?} expected {why:?}: {text}");
+            assert!(
+                !text.contains("implementation under modules/probe/windows/"),
+                "{text}"
+            );
+        }
+        assert!(
+            !app.0.join("app.plan").exists(),
+            "a refused Windows build writes no plan"
+        );
+    };
+
+    // Admission: the typed view fixture passes preflight and builds a Windows plan.
+    reset(VIEW, APP);
+    assert!(app.run(windows_preflight, 0).is_empty());
+    assert!(app.run(windows_build, 0).is_empty());
+    let plan = exact_plan::Plan::decode(&std::fs::read(app.0.join("app.plan")).unwrap()).unwrap();
+    assert_eq!(plan.views.len(), 1);
+    std::fs::remove_file(app.0.join("app.plan")).unwrap();
+
+    // Missing provider: the remedy names the one file that can satisfy it.
+    std::fs::remove_dir_all(app.0.join("modules/probe/windows")).unwrap();
+    refused("needs a windows provider at modules/probe/windows/lib.rs");
+    app.run(&["preflight", ".", "--json", "--target", "web"], 0);
+
+    // Malformed provider folder: only one rooted lib.rs is a Windows provider.
+    reset(VIEW, APP);
+    app.write("modules/probe/windows/probe.rs", "// extra\n");
+    refused("Windows providers take only lib.rs");
+
+    // Non-owned paths: a symlinked provider file or folder is not inside the app.
+    #[cfg(unix)]
+    {
+        reset(VIEW, APP);
+        let outside = app.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("lib.rs"), PROVIDER).unwrap();
+        let file = app.0.join("modules/probe/windows/lib.rs");
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(outside.join("lib.rs"), &file).unwrap();
+        refused("expected a regular file or directory inside the app");
+        let dir = app.0.join("modules/probe/windows");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+        refused("expected a regular file or directory inside the app");
+        std::fs::remove_file(&dir).unwrap();
+    }
+
+    // Malformed props and non-view surfaces stay refused on Windows.
+    for (module, why) in [
+        (
+            VIEW.replace("prop label: string", "prop label: bytes"),
+            "property label must be a boolean, int, float or string on Windows",
+        ),
+        (
+            format!("{VIEW}    command focus() once\n"),
+            "cannot use commands in view probe-view on Windows",
+        ),
+        (
+            VIEW.replace("module:\n", "module:\n  requires clipboard.write\n"),
+            "cannot use grants on Windows",
+        ),
+    ] {
+        reset(&module, APP);
+        refused(why);
+    }
+
+    // A Windows build checks each use against the typed props. (Preflight does not
+    // check local view props on any target; the build is the gate.)
+    for (attrs, id) in [
+        ("label=\"Probe\" missing=\"x\"", "lower-native-attr"),
+        ("note=\"x\"", "contract-view-prop"),
+        ("label=3", "contract-view-prop"),
+        ("label=\"Probe\" note=true", "contract-view-prop"),
+    ] {
+        reset(VIEW, &APP.replace("label=\"Probe\"", attrs));
+        let errors = app.run(windows_build, 1);
+        assert!(errors.iter().any(|e| e["id"] == id), "{attrs} {errors:?}");
+        assert!(!app.0.join("app.plan").exists());
+    }
+
+    // Malformed or unlisted manifests fail closed before any provider is read.
+    reset(VIEW, APP);
+    app.write("app.json", "{\"packages\":[\"local/probe\"");
+    for args in [windows_preflight, windows_build] {
+        app.run(args, 1);
+    }
+    app.manifest(&json!({"app":{"id":"example.probe","name":"Probe"},"packages":[]}));
+    let errors = app.run(windows_preflight, 1);
+    assert!(
+        errors.iter().any(|e| e["id"] == "contract-use-local"),
+        "{errors:?}"
+    );
+    assert!(!app.0.join("app.plan").exists());
+}

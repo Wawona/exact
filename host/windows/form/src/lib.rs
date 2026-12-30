@@ -2,6 +2,8 @@
 //! their live drafts across delayed frames and changes in reading order.
 mod admit;
 mod navigation;
+/// Provider views share one binding and mount lifecycle with the general host.
+pub use exact_windows_views as views;
 pub use navigation::{NavigationIcon, NavigationList, NavigationRow};
 #[cfg(feature = "documents")]
 mod document;
@@ -26,6 +28,8 @@ pub struct ButtonId {
     pub generation: u32,
     pub node: u32,
 }
+
+pub use views::ViewId;
 
 pub struct Button {
     pub id: ButtonId,
@@ -68,6 +72,7 @@ pub struct Page {
     pub buttons: Vec<Button>,
     pub navigation: Vec<NavigationList>,
     pub labels: Vec<Label>,
+    pub views: Vec<views::NativeView>,
     pub revision: u64,
 }
 
@@ -98,7 +103,9 @@ pub struct Form {
     fields: Vec<Mount>,
     buttons: Vec<(ButtonId, usize, u64)>,
     conditional: bool,
+    tabbed_routes: bool,
     keyed_navigation: std::collections::BTreeMap<String, navigation::KeyMode>,
+    keyed_lists: std::collections::BTreeSet<String>,
     mounted: Option<u64>,
     shown: Option<u64>,
     desired: ((u32, u32), f32),
@@ -107,8 +114,14 @@ pub struct Form {
 
 impl FormPlan {
     pub fn open(self, size: (u32, u32)) -> Result<Form, String> {
+        if !self.bound {
+            return Err(
+                "bind the plan's Windows native views to their providers before opening it".into(),
+            );
+        }
         let url = self.url.as_deref().unwrap_or("/");
         let conditional = !self.plan.regions.is_empty();
+        let tabbed_routes = self.plan.routes.iter().any(|route| route.tab);
         #[cfg(windows)]
         let measure = exact_windows::LabelMeasurer::new().map_err(|e| e.to_string())?;
         #[cfg(windows)]
@@ -136,7 +149,9 @@ impl FormPlan {
             fields: Vec::new(),
             buttons: Vec::new(),
             conditional,
+            tabbed_routes,
             keyed_navigation: self.keyed_navigation,
+            keyed_lists: self.keyed_lists,
             mounted: None,
             shown: None,
             desired: (size, 1.),
@@ -313,9 +328,9 @@ impl Form {
     }
 
     fn validate_navigation_keys(&self) -> Result<(), String> {
-        navigation::validate_keys(self.host.snapshot(), &self.keyed_navigation, |node| {
-            self.host.companion().nodes.get(&node)?.id.as_deref()
-        })
+        let authored = |node| self.host.companion().nodes.get(&node)?.id.as_deref();
+        navigation::validate_keys(self.host.snapshot(), &self.keyed_navigation, authored)?;
+        navigation::validate_rows(self.host.snapshot(), &self.keyed_lists, authored)
     }
 
     pub fn submit(&mut self, field: Field, displayed: u64, revision: u64) -> Result<(), String> {
@@ -397,6 +412,7 @@ impl Form {
         let mut fields = Vec::new();
         let mut labels = Vec::new();
         let mut buttons = Vec::new();
+        let mut views = Vec::new();
         let mut mounts = self.fields.iter();
         let painted = self.host.stage_with(|node, kind, area| {
             match kind {
@@ -415,6 +431,22 @@ impl Form {
                         caption: snap.name(node).unwrap_or_default(),
                     })
                 }
+                Kind::NativeView => views.push(views::NativeView {
+                    id: ViewId {
+                        session: snap.header.session,
+                        generation: snap.item(node).unwrap().node.generation,
+                        node,
+                    },
+                    area,
+                    #[cfg(exact_native)]
+                    payload: snap
+                        .row::<exact_scene::NativeViewData>(node)
+                        .map(|(_, data)| data.clone())
+                        .unwrap_or_default(),
+                    // Admission refuses native views outside the native scene.
+                    #[cfg(not(exact_native))]
+                    payload: String::new(),
+                }),
                 Kind::Field => {
                     let mount = mounts.next();
                     let mut face = Face::project(
@@ -479,12 +511,37 @@ impl Form {
         {
             return Err("the form changed its field mounts".into());
         }
-        if buttons
-            .iter()
-            .map(|b| (b.id, b.index))
-            .ne(self.buttons.iter().map(|&(id, index, _)| (id, index)))
+        let same_buttons = if self.tabbed_routes {
+            let mut reading = Vec::new();
+            for node in snap.reading_order() {
+                let row = snap.item(node).unwrap().node;
+                if Kind::of(row.kind) == Some(Kind::Button)
+                    || (Kind::of(row.kind) == Some(Kind::Pressable)
+                        && snap.role(node) == Some(exact_scene::Role::Option))
+                {
+                    reading.push(ButtonId {
+                        session: snap.header.session,
+                        generation: row.generation,
+                        node,
+                    });
+                }
+            }
+            let mounted: Vec<_> = self.buttons.iter().map(|b| b.0).collect();
+            let mut staged: Vec<_> = buttons.iter().map(|b| b.id).collect();
+            let mut reading_set = reading.clone();
+            staged.sort_by_key(|id| (id.session, id.generation, id.node));
+            reading_set.sort_by_key(|id| (id.session, id.generation, id.node));
+            reading == mounted && staged == reading_set
+        } else {
+            buttons
+                .iter()
+                .map(|b| (b.id, b.index))
+                .eq(self.buttons.iter().map(|&(id, index, _)| (id, index)))
+        };
+        if !same_buttons
             || buttons.iter().any(|b| b.caption.is_empty())
             || painted.controls.len() != fields.len() + buttons.len()
+            || views.iter().any(|v| v.payload.is_empty())
         {
             return Err("the form changed its controls".into());
         }
@@ -534,6 +591,23 @@ impl Form {
                 );
             }
         }
+        // A provider's child is a native window too: it gets its own room.
+        for (i, view) in views.iter().enumerate() {
+            let r = view.area;
+            if r.w <= 0
+                || r.h <= 0
+                || r.x < 0
+                || r.x.saturating_add(r.w) > window.w
+                || r.y.saturating_add(r.h) > content_height - offset
+                || painted
+                    .controls
+                    .iter()
+                    .any(|c| !c.rect.intersect(r).is_empty())
+                || views[..i].iter().any(|o| !o.area.intersect(r).is_empty())
+            {
+                return Err("give each native view room inside the window without overlap".into());
+            }
+        }
         let navigation = navigation::project(snap, &buttons, window, |node| {
             match self
                 .host
@@ -565,8 +639,19 @@ impl Form {
             fields,
             buttons,
             labels,
+            views,
             revision: snap.header.revision,
         })
+    }
+
+    /// Deliver a typed event a mounted native view raised. An event for a retired
+    /// session, node or generation is dropped by the engine, not applied.
+    #[cfg(exact_native)]
+    pub fn message(&mut self, id: ViewId, value: String) -> Result<(), String> {
+        if id.session != self.host.snapshot().header.session {
+            return Ok(());
+        }
+        self.host.message(id.node, id.generation, value)
     }
 
     /// Acknowledging this frame can release another revision immediately.

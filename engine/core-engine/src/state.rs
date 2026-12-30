@@ -694,7 +694,12 @@ impl<const SELECT: u32> PublicationState<SELECT> {
                         })
                 }
             })
-            .flatten();
+            .flatten()
+            // Without node edits an in-place update keeps the held entry rows, but a
+            // route write can change a retained visit's tab selection and order without
+            // mounting anything (reselecting a visited tab). Publish such a turn from a
+            // whole projection so the entries follow the router.
+            .filter(|_| EDITS || !self.status.routed());
         let keyed = |row: &exact_core::scene_delta::TextNode| {
             let held = numbers.held(row.id);
             let last = self.last.as_ref();

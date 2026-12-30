@@ -10,6 +10,9 @@ mod desktop;
 mod files;
 
 #[cfg(windows)]
+include!(concat!(env!("OUT_DIR"), "/providers.rs"));
+
+#[cfg(windows)]
 fn launch() -> Result<(), String> {
     use exact_windows_form::{AppPlan, FormPlan};
 
@@ -20,7 +23,7 @@ fn launch() -> Result<(), String> {
 
     const APPS: bool = cfg!(feature = "apps");
     let mut args = std::env::args_os().skip(1);
-    let plan = match args.next() {
+    let mut plan = match args.next() {
         None => FormPlan::profile()?,
         Some(path) => {
             if args.len() > usize::from(APPS) {
@@ -39,11 +42,14 @@ fn launch() -> Result<(), String> {
             }
         }
     };
+    // Refuse a plan whose native views have no bound, current provider before any window opens.
+    let views = plan.bind_views(providers::package().as_ref())?;
     unsafe {
         exact_windows::with_window(Some(desktop::root), |hwnd| {
             desktop::run(
                 windows::Win32::Foundation::HWND(hwnd),
                 plan,
+                views,
                 #[cfg(feature = "documents")]
                 None,
             )

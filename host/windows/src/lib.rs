@@ -22,8 +22,17 @@ mod choose;
 pub mod clipboard;
 #[cfg(feature = "fields")]
 pub mod field;
+#[cfg(feature = "native-views")]
+mod native_views;
+/// Typed provider views: the one registry and mount lifecycle the Windows hosts share.
+#[cfg(feature = "native-views")]
+pub use exact_windows_views as views;
+#[cfg(all(feature = "native-views", feature = "fields"))]
+pub use native_views::ViewFields;
 #[cfg(feature = "picture-preview")]
 mod picture;
+pub mod symbols;
+mod titles;
 #[cfg(feature = "picture-preview")]
 pub use picture::PicturePreview;
 #[cfg(feature = "player")]
@@ -42,6 +51,8 @@ pub use win32::run_animated;
 pub use win32::run_desktop;
 #[cfg(all(windows, feature = "picker-result"))]
 pub use win32::run_picker;
+#[cfg(all(windows, feature = "native-views"))]
+pub use win32::run_window;
 #[cfg(windows)]
 pub use win32::{run, run_program, run_with_calls, with_window};
 
@@ -270,6 +281,15 @@ pub trait Sources: Calls + Send + std::panic::UnwindSafe + 'static {
     /// Number of permanent native editors. Two requires paired-fields.
     #[cfg(feature = "fields")]
     const INPUTS: usize = Self::SINGLE_INPUT as usize;
+    /// Choose permanent editors or editors following mounted route and conditional instances.
+    #[cfg(feature = "fields")]
+    const FIELDS: field::Configuration = field::Configuration::Permanent;
+    /// Durable store for declared persisted root state. Mounted fields bound
+    /// to persisted state are refused without one.
+    #[cfg(feature = "fields")]
+    fn field_settings(&self) -> Option<Arc<dyn field::Backing>> {
+        None
+    }
     /// Offer F3 and Shift+F3 to the root from one permanent search input.
     #[cfg(feature = "fields")]
     const FIND_KEYS: bool = false;
@@ -323,6 +343,13 @@ pub trait Sources: Calls + Send + std::panic::UnwindSafe + 'static {
     /// Allow an application with a chosen-document write grant to export text.
     #[cfg(feature = "text-export")]
     const TEXT_EXPORT: bool = false;
+    /// The typed providers this window's build compiled in. Only a window
+    /// admitted with [`Program::for_window`] binds them; previews never do, and
+    /// a plan with a native view and no capability is refused.
+    #[cfg(feature = "native-views")]
+    fn native_views(&self) -> Option<views::Package> {
+        None
+    }
 }
 
 impl Sources for () {
@@ -453,6 +480,9 @@ pub struct Program {
     url: String,
     #[cfg(all(windows, feature = "directwrite"))]
     directwrite: bool,
+    /// Bound providers, present only for a window that admitted native views.
+    #[cfg(feature = "native-views")]
+    views: Option<views::Registry>,
 }
 
 impl Program {
@@ -477,7 +507,60 @@ impl Program {
         Self::checked(plan, url, &())
     }
 
-    fn checked<C: Sources>(plan: Plan, url: &str, _calls: &C) -> Result<Self, String> {
+    /// Decode with the built-in native configuration for mounted fields.
+    #[cfg(feature = "fields")]
+    pub fn decode_mounted_fields(bytes: &[u8], url: &str) -> Result<Self, String> {
+        let plan = Plan::decode_admitted::<{ LINKS.admitted_tables_mask() }>(bytes)
+            .map_err(|e| format!("rebuild with contract build --target windows: {e:?}"))?;
+        Self::checked(plan, url, &field::MountedFields)
+    }
+
+    /// Decode mounted fields whose persisted root state is kept in `backing`.
+    /// Run the program with the same field::PersistentFields configuration.
+    #[cfg(feature = "fields")]
+    pub fn decode_persistent_fields(
+        bytes: &[u8],
+        url: &str,
+        backing: Arc<dyn field::Backing>,
+    ) -> Result<Self, String> {
+        let plan = Plan::decode_admitted::<{ LINKS.admitted_tables_mask() }>(bytes)
+            .map_err(|e| format!("rebuild with contract build --target windows: {e:?}"))?;
+        Self::checked(plan, url, &field::PersistentFields(backing))
+    }
+
+    /// Admit a plan for a native window with this provider. This is the only
+    /// path that admits `NativeView`: the provider must supply the capability,
+    /// the scene must be native, and every view must bind to its current,
+    /// typed provider. The window thread owns the mounts.
+    #[cfg(feature = "native-views")]
+    pub fn for_window<C: Sources>(plan: Plan, calls: &C) -> Result<Self, String> {
+        Self::checked_in(plan, "/", calls, true)
+    }
+
+    /// Decode a packaged plan and admit it with [`Program::for_window`].
+    #[cfg(feature = "native-views")]
+    pub fn decode_for_window<C: Sources>(bytes: &[u8], calls: &C) -> Result<Self, String> {
+        let plan = Plan::decode_admitted::<{ LINKS.admitted_tables_mask() }>(bytes)
+            .map_err(|e| format!("rebuild with contract build --target windows: {e:?}"))?;
+        Self::for_window(plan, calls)
+    }
+
+    /// Whether this program presents native provider views.
+    #[cfg(feature = "native-views")]
+    pub fn uses_views(&self) -> bool {
+        self.views.is_some()
+    }
+
+    fn checked<C: Sources>(plan: Plan, url: &str, calls: &C) -> Result<Self, String> {
+        Self::checked_in(plan, url, calls, false)
+    }
+
+    fn checked_in<C: Sources>(
+        plan: Plan,
+        url: &str,
+        _calls: &C,
+        _window: bool,
+    ) -> Result<Self, String> {
         #[cfg(feature = "paired-arrows")]
         wheel::check_arrows::<C>(&plan)?;
         #[cfg(feature = "picture-preview")]
@@ -498,7 +581,19 @@ impl Program {
                 .ok_or("Windows preview has no HTTP carrier")?
                 .admit(&plan, _calls.local_post())?;
         }
-        let links = if C::NAMES.is_empty() && offline {
+        // A local package's provider views link the package's declared sources.
+        #[cfg(feature = "native-views")]
+        let capability = _window.then(|| _calls.native_views()).flatten();
+        #[cfg(feature = "native-views")]
+        let local_views = capability.is_some()
+            && plan
+                .views
+                .iter()
+                .any(|row| plan.str(row.package).starts_with("local/"));
+        #[cfg(not(feature = "native-views"))]
+        let local_views = false;
+        let plain = C::NAMES.is_empty() && offline && !local_views;
+        let links = if plain {
             LINKS
         } else if pictures {
             exact_core_link::dynamic_images(StyleColumn::Neutral)
@@ -592,17 +687,46 @@ impl Program {
         } else {
             links
         };
-        let admission = if C::NAMES.is_empty() && offline {
+        // This painter turns symbol images itself; the shared tables link `rotate`
+        // only for canvas presenters.
+        let links = Links {
+            image_turns: !pictures && symbols::turns_only_symbols(&plan),
+            ..links
+        };
+        let admission = if plain {
             links.admit_selected::<false>(&plan)?
         } else {
             links.admit_selected::<true>(&plan)?
         };
         #[cfg(feature = "fields")]
-        if C::INPUTS != 0 {
+        if C::FIELDS == field::Configuration::Mounted {
+            if C::INPUTS != 0 || C::FIND_KEYS || C::CTRL_ENTER.is_some() {
+                return Err("choose either permanent or mounted Windows fields".into());
+            }
+            #[cfg(feature = "before-unload")]
+            if guarded {
+                return Err("mounted Windows fields do not support beforeunload guards".into());
+            }
+            let stored = _calls.field_settings().is_some();
+            for (index, node) in plan.nodes.iter().enumerate() {
+                if node.node_type == NodeType::TextInput as u8 {
+                    let binding = field::admit::mounted(&plan, &node)
+                        .map_err(|e| format!("Windows field #{index}: {e}"))?;
+                    if binding.persistent && !stored {
+                        return Err(format!(
+                            "Windows field #{index}: persisted state `{}` requires a field settings store",
+                            plan.str(plan.slot(binding.slot).name)
+                        ));
+                    }
+                }
+            }
+        } else if C::INPUTS != 0 {
             field::admit::permanent(&plan, C::INPUTS)?;
         }
-        let mut caption = false;
-        for node in plan.nodes.iter() {
+        let mut root_head = false;
+        #[cfg(feature = "native-views")]
+        let mut native_views = 0;
+        for (_index, node) in plan.nodes.iter().enumerate() {
             use NodeType::*;
             match NodeType::from_wire(node.node_type) {
                 #[cfg(feature = "follow-end")]
@@ -617,27 +741,9 @@ impl Program {
                 }
                 Some(View | Text | List | Pressable | Control) => (),
                 Some(Image) if pictures => (),
+                Some(Image) => symbols::admit(&plan, &node)?,
                 Some(Head) => {
-                    if caption
-                        || node.arm.is_some()
-                        || !node.parent.is_some_and(|id| {
-                            let parent = plan.node(id);
-                            parent.parent.is_none()
-                                && parent.arm.is_none()
-                                && parent.node_type == View as u8
-                        })
-                        || node.bindings.len != 1
-                        || !node.bindings.iter().all(|id| {
-                            let b = plan.binding(id);
-                            b.kind == exact_plan::BindingKind::Prop
-                                && b.id == exact_core_plan::vocab::PropId::HeadTitle as u16
-                        })
-                    {
-                        return Err(
-                            "put one permanent head with only a title under the root view".into(),
-                        );
-                    }
-                    caption = true;
+                    titles::admit(&plan, &node, &mut root_head)?;
                 }
                 #[cfg(feature = "player")]
                 Some(Video) if audio && exact_core_plan::native_tables::is_audio(&plan, &node) => {
@@ -648,12 +754,33 @@ impl Program {
                     video = false;
                 }
                 #[cfg(feature = "fields")]
-                Some(TextInput) if C::INPUTS != 0 => (),
+                Some(TextInput) if C::INPUTS != 0 || C::FIELDS == field::Configuration::Mounted => {
+                    ()
+                }
                 Some(TextInput) => return Err("Windows text services are unavailable".into()),
+                #[cfg(feature = "native-views")]
+                Some(NativeView) if capability.is_some() => {
+                    native_views::admit(&plan, exact_plan::NodesId(_index as u32), &node)?;
+                    native_views += 1;
+                }
                 Some(kind) => return Err(format!("Windows preview cannot display {kind:?}")),
                 None => return Err("unknown node type".into()),
             }
         }
+        titles::conflicts(&plan)?;
+        // Bind before any window opens: an unbound, stale or mismatched
+        // provider refuses the plan.
+        #[cfg(feature = "native-views")]
+        let views = if native_views == 0 {
+            None
+        } else {
+            Some(views::Registry::bind(&plan, capability.as_ref())?)
+        };
+        #[cfg(windows)]
+        let caption = plan
+            .nodes
+            .iter()
+            .any(|n| n.node_type == NodeType::Head as u8);
         if let Some(name) =
             exact_core_plan::app_source_names(&plan).find(|name| !C::NAMES.contains(name))
         {
@@ -713,6 +840,8 @@ impl Program {
             url: url.into(),
             #[cfg(all(windows, feature = "directwrite"))]
             directwrite: false,
+            #[cfg(feature = "native-views")]
+            views,
         })
     }
 }
@@ -736,6 +865,10 @@ pub enum Input {
     FieldFocus(bool),
     #[cfg(feature = "fields")]
     FieldTab(bool),
+    /// Tab, or Shift+Tab when `true`, pressed in a mounted provider view's
+    /// child: the keyboard leaves that view for the page's next stop.
+    #[cfg(feature = "native-views")]
+    ViewTab(views::ViewId, bool),
     Expose,
     Tick,
     Close,
@@ -756,6 +889,8 @@ pub struct Targets {
     caption: Option<Arc<std::sync::Mutex<Option<Vec<u16>>>>>,
     #[cfg(all(windows, feature = "fields"))]
     field: Arc<std::sync::Mutex<win32::entry::Pending>>,
+    #[cfg(all(windows, feature = "native-views"))]
+    views: Arc<std::sync::Mutex<native_views::Pending>>,
     version: Arc<AtomicU64>,
     #[cfg(all(windows, feature = "copy-text"))]
     copies: Arc<std::sync::Mutex<win32::copies::Pending>>,
@@ -773,6 +908,9 @@ pub struct Message {
     navigation: Option<std::sync::Weak<()>>,
     #[cfg(feature = "fields")]
     field: Option<field::Event>,
+    /// A typed event a mounted provider view raised.
+    #[cfg(feature = "native-views")]
+    view: Option<views::Message>,
     #[cfg(all(windows, feature = "copy-text"))]
     press: Option<u64>,
     #[cfg(all(windows, feature = "text-export"))]
@@ -804,6 +942,8 @@ impl Targets {
             navigation: None,
             #[cfg(feature = "fields")]
             field: None,
+            #[cfg(feature = "native-views")]
+            view: None,
             #[cfg(all(windows, feature = "copy-text"))]
             press: None,
             #[cfg(all(windows, feature = "text-export"))]
@@ -819,6 +959,11 @@ impl Targets {
 struct Viewport {
     #[cfg(feature = "fields")]
     entries: [Option<field::Entry>; field::LIMIT],
+    #[cfg(feature = "fields")]
+    mounted: field::Registry,
+    /// What the last staged frame showed of the window's provider views.
+    #[cfg(feature = "native-views")]
+    views: Option<native_views::Projection>,
     targets: Targets,
     text: TextLayer,
     wheel_since: u64,
@@ -936,6 +1081,20 @@ impl<C: Sources> Display<C> {
         Self::start(&program, calls, pixels, dpi, targets, wake)
     }
 
+    /// The engine half of a native window admitted with [`Program::for_window`].
+    /// The caller is the window thread: it owns the provider mounts and feeds
+    /// back their events with [`Display::view_message`].
+    #[cfg(feature = "native-views")]
+    pub fn for_window(
+        program: &Program,
+        calls: C,
+        pixels: (u32, u32),
+        dpi: u32,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        Self::start(program, calls, pixels, dpi, Targets::default(), wake)
+    }
+
     fn start(
         program: &Program,
         calls: C,
@@ -959,8 +1118,18 @@ impl<C: Sources> Display<C> {
             .unwrap_or_else(|| Box::new(display::font::Measurer));
         #[cfg(not(all(windows, feature = "directwrite")))]
         let platform = Box::new(display::font::Measurer);
+        #[cfg(feature = "fields")]
+        let settings = calls
+            .field_settings()
+            .map(|backing| Arc::new(field::Settings::new(backing)));
+        #[cfg(feature = "fields")]
+        let store = settings
+            .clone()
+            .map(|s| s as Arc<dyn exact_core_plan::RootSettings>);
+        #[cfg(not(feature = "fields"))]
+        let store: Option<Arc<dyn exact_core_plan::RootSettings>> = None;
         let host = if C::NAMES.is_empty() && program.app.plan().fetches.is_empty() {
-            Host::boot_window_measured(
+            Host::boot_window_settings(
                 &program.app,
                 (id, &program.url),
                 (calls, ()),
@@ -968,13 +1137,14 @@ impl<C: Sources> Display<C> {
                 program.links,
                 wake,
                 platform,
+                store,
             )?
         } else {
             let wake = Arc::new(wake);
             let notify = Arc::downgrade(&wake);
             #[cfg(feature = "picture-preview")]
             let pictures = calls.preview().cloned();
-            let mut host = Host::boot_window_measured(
+            let mut host = Host::boot_window_settings(
                 &program.app,
                 (id, &program.url),
                 (calls, ()),
@@ -982,6 +1152,7 @@ impl<C: Sources> Display<C> {
                 program.links,
                 move || wake(),
                 platform,
+                store,
             )?;
             #[cfg(feature = "picture-preview")]
             if let Some(preview) = pictures {
@@ -1030,6 +1201,13 @@ impl<C: Sources> Display<C> {
             view: Viewport {
                 #[cfg(feature = "fields")]
                 entries: field::mount(&host)?,
+                #[cfg(feature = "fields")]
+                mounted: field::Registry::with_settings(settings),
+                #[cfg(feature = "native-views")]
+                views: program
+                    .views
+                    .is_some()
+                    .then(native_views::Projection::default),
                 targets,
                 text: TextLayer::default(),
                 wheel_since: 1,
@@ -1053,6 +1231,10 @@ impl<C: Sources> Display<C> {
 
     fn receive(&mut self, message: Message) -> Result<Option<Input>, String> {
         let input = self.view.accept(&message);
+        #[cfg(feature = "native-views")]
+        if let (Some(_), Some(event)) = (input, message.view) {
+            self.view_message(event)?;
+        }
         #[cfg(feature = "fields")]
         if let (Some(_), Some(event)) = (input, message.field) {
             self.deliver_field(event, message.version)?;
@@ -1202,6 +1384,61 @@ fn position<C: Sources>(host: &Host<C>, view: Option<&Viewport>, x: i32, y: i32)
     )
 }
 
+/// One node the paint walk reached, from the first `NativeView` on, in paint
+/// order: where it was laid out, the actual render clip its clipping ancestors
+/// left it, and its accumulated opacity (255 is opaque).
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "native-views"), allow(dead_code))]
+pub(crate) struct Seen {
+    pub node: u32,
+    pub view: bool,
+    pub rect: display::Rect,
+    pub clip: display::frame::Clip,
+    pub alpha: u32,
+}
+
+/// Note a node the walk reached: every `NativeView`, and everything painted
+/// after the first one (which may cover it).
+pub(crate) fn note(
+    seen: &mut Vec<Seen>,
+    node: u32,
+    kind: exact_scene::Kind,
+    rect: display::Rect,
+    clip: display::frame::Clip,
+    alpha: u32,
+) {
+    let view = kind == exact_scene::Kind::NativeView;
+    if view || !seen.is_empty() {
+        seen.push(Seen {
+            node,
+            view,
+            rect,
+            clip,
+            alpha,
+        });
+    }
+}
+
+/// Paint everything on the CPU and note where each `NativeView` landed.
+struct Record<'a> {
+    seen: &'a mut Vec<Seen>,
+}
+
+impl display::paint::Native for Record<'_> {
+    fn delegate_clipped(
+        &mut self,
+        id: u32,
+        kind: exact_scene::Kind,
+        rect: display::Rect,
+        clip: display::frame::Clip,
+        alpha: u32,
+        _palette: display::paint::Palette,
+    ) -> bool {
+        note(self.seen, id, kind, rect, clip, alpha);
+        false
+    }
+}
+
 fn dispatch_frame<const HARDWARE: bool, const COLLECT: bool, C: Sources>(
     host: &mut Host<C>,
     input: Input,
@@ -1269,6 +1506,9 @@ fn dispatch_frame<const HARDWARE: bool, const COLLECT: bool, C: Sources>(
             host.wheel(x, y, dy)?;
         }
         #[cfg(feature = "fields")]
+        Input::FieldFocus(_) | Input::FieldTab(_) if C::FIELDS == field::Configuration::Mounted => {
+        }
+        #[cfg(feature = "fields")]
         input @ (Input::FieldFocus(_) | Input::FieldTab(_)) => {
             if let Some(field) = view.as_ref().and_then(|v| v.entries[0].as_ref()) {
                 field.route(host, input)?;
@@ -1286,8 +1526,37 @@ fn dispatch_frame<const HARDWARE: bool, const COLLECT: bool, C: Sources>(
         {
             ()
         }
+        #[cfg(feature = "fields")]
+        Input::Stroke(key, _, _)
+            if key != "Tab"
+                && C::FIELDS == field::Configuration::Mounted
+                && view.as_ref().is_some_and(|v| v.mounted.focused(host)) => {}
         Input::Stroke(key, held, repeat) => {
-            if host.stroke(key, held, repeat)? != display::After::Stay {
+            // A visible mounted field's aria-keyshortcuts focuses it when no
+            // field owns the keyboard.
+            #[cfg(feature = "fields")]
+            let taken = C::FIELDS == field::Configuration::Mounted
+                && match view.as_deref_mut() {
+                    Some(v) => v.mounted.shortcut(host, key, held, repeat)?,
+                    None => false,
+                };
+            #[cfg(not(feature = "fields"))]
+            let taken = false;
+            #[cfg(feature = "native-views")]
+            let after = |host: &mut Host<C>| {
+                let projection = view.as_deref().and_then(|v| v.views.as_ref());
+                native_views::stroke(host, projection, key, held, repeat)
+            };
+            #[cfg(not(feature = "native-views"))]
+            let after = |host: &mut Host<C>| host.stroke(key, held, repeat);
+            if !taken && after(host)? != display::After::Stay {
+                return Ok(false);
+            }
+        }
+        #[cfg(feature = "native-views")]
+        Input::ViewTab(id, back) => {
+            let projection = view.as_deref().and_then(|v| v.views.as_ref());
+            if native_views::leave(host, projection, id, back)? != display::After::Stay {
                 return Ok(false);
             }
         }
@@ -1367,6 +1636,12 @@ fn dispatch_frame<const HARDWARE: bool, const COLLECT: bool, C: Sources>(
         } else {
             None
         };
+        // Where each provider view was painted, for a window that presents them.
+        let mut seen: Vec<Seen> = Vec::new();
+        #[cfg(feature = "native-views")]
+        let capturing = view.as_ref().is_some_and(|v| v.views.is_some());
+        #[cfg(not(feature = "native-views"))]
+        let capturing = false;
         let (mut painted, text) = match (effects, view.as_deref_mut()) {
             #[cfg(all(windows, feature = "directwrite"))]
             (
@@ -1378,11 +1653,23 @@ fn dispatch_frame<const HARDWARE: bool, const COLLECT: bool, C: Sources>(
             ) => {
                 commands.clear();
                 labels.grid = display::frame::Grid::new(host.size(), dest);
+                let effect = |id: u32| effects.as_ref().map_or_else(Effect::default, |e| e.get(id));
+                #[cfg(feature = "native-views")]
+                let painted = host.stage_native_layers::<HARDWARE>(
+                    pixels,
+                    &mut native_views::Capture {
+                        inner: labels,
+                        seen: &mut seen,
+                    },
+                    COLLECT.then_some(&mut commands),
+                    effect,
+                );
+                #[cfg(not(feature = "native-views"))]
                 let painted = host.stage_native_layers::<HARDWARE>(
                     pixels,
                     labels,
                     COLLECT.then_some(&mut commands),
-                    |id| effects.as_ref().map_or_else(Effect::default, |e| e.get(id)),
+                    effect,
                 );
                 let pending = std::mem::take(&mut labels.pending);
                 labels.check()?;
@@ -1393,23 +1680,64 @@ fn dispatch_frame<const HARDWARE: bool, const COLLECT: bool, C: Sources>(
                     },
                 )
             }
+            (Some(effects), _) if capturing => (
+                host.stage_native_layers::<HARDWARE>(
+                    pixels,
+                    &mut Record { seen: &mut seen },
+                    Some(&mut commands),
+                    |id| effects.get(id),
+                ),
+                TextLayer::default(),
+            ),
             (Some(effects), _) => (
                 host.stage_layers::<HARDWARE>(pixels, &mut commands, |id| effects.get(id)),
+                TextLayer::default(),
+            ),
+            // The static path can reuse the previous walk; native views need this one.
+            (None, _) if batch.is_some() && capturing => (
+                host.stage_native_layers::<HARDWARE>(
+                    pixels,
+                    &mut Record { seen: &mut seen },
+                    Some(&mut commands),
+                    |_| Effect::default(),
+                ),
                 TextLayer::default(),
             ),
             (None, _) if batch.is_some() => (
                 host.stage_static_layers::<HARDWARE>(pixels, &mut commands),
                 TextLayer::default(),
             ),
-            (None, _) => (host.stage_in(pixels, |_, _, _| false), TextLayer::default()),
+            (None, _) => (
+                host.stage_native(pixels, &mut Record { seen: &mut seen }, |_| {
+                    Effect::default()
+                }),
+                TextLayer::default(),
+            ),
         };
+        painted.symbols.check()?;
+        host.active_title()?;
+        #[cfg(feature = "native-views")]
+        if let Some(projection) = view.as_deref_mut().and_then(|v| v.views.as_mut()) {
+            projection.stage(host, &painted, std::mem::take(&mut seen))?;
+        }
+        let _ = (capturing, seen);
+        #[cfg(feature = "fields")]
+        if C::FIELDS == field::Configuration::Mounted {
+            if let Some(v) = view.as_deref_mut() {
+                v.mounted.sync(host, &painted.controls)?;
+            }
+        }
         #[cfg(feature = "fields")]
         let mounted = |node| {
             view.as_ref().is_some_and(|v| {
-                v.entries
-                    .iter()
-                    .flatten()
-                    .any(|entry| entry.matches(host, node))
+                if C::FIELDS == field::Configuration::Mounted {
+                    v.mounted.contains(node)
+                } else {
+                    v.entries
+                        .iter()
+                        .flatten()
+                        .any(|entry| entry.matches(host, node))
+                }
             })
         };
         #[cfg(feature = "paired-fields")]
@@ -1431,9 +1759,18 @@ fn dispatch_frame<const HARDWARE: bool, const COLLECT: bool, C: Sources>(
                 if mounted(control.node) {
                     return false;
                 }
-                host.snapshot()
-                    .item(control.node)
-                    .is_some_and(|item| item.node.flags & exact_scene::flag::EDITABLE != 0)
+                host.snapshot().item(control.node).is_some_and(|item| {
+                    #[cfg(feature = "fields")]
+                    if C::FIELDS == field::Configuration::Mounted
+                        && view.is_some()
+                        && (!host.field_active(control.node)
+                            || control.rect.intersect(control.clip).is_empty())
+                    {
+                        // Hidden or fully clipped editors are not installed.
+                        return false;
+                    }
+                    item.node.flags & exact_scene::flag::EDITABLE != 0
+                })
             })
         {
             return Err(
@@ -1442,6 +1779,8 @@ fn dispatch_frame<const HARDWARE: bool, const COLLECT: bool, C: Sources>(
         }
         let (frame, quads) = show(painted.frame, commands, dest, text.clone())?;
         if let Some(v) = view.as_mut() {
+            #[cfg(feature = "fields")]
+            v.mounted.presented();
             let revision = host.snapshot().header.revision;
             // Focus ink alone must not cancel a button-up already in the queue.
             let changed = v.revision != revision

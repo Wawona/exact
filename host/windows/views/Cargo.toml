@@ -1,0 +1,30 @@
+[package]
+name = "exact-windows-views"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Typed native child views shared by the Windows hosts"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(exact_native)'] }
+
+[lib]
+bench = false
+
+[dependencies]
+display = { package = "exact-linux", path = "../../linux" }
+exact-core-plan = { path = "../../../engine/core-plan" }
+exact-module-schema = { path = "../../../modules/schema" }
+exact-plan = { path = "../../../plan" }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

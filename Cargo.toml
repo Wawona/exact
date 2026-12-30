@@ -95,6 +95,7 @@ members = [
     "host/windows/editor",
     "host/windows/form",
     "host/windows/password",
+    "host/windows/views",
     "web/motion",
     "js/admit",
     "js/api",

@@ -32,6 +32,8 @@ pub(crate) mod shortcut;
 pub(crate) mod entry;
 #[cfg(feature = "system-theme")]
 mod theme;
+#[cfg(feature = "native-views")]
+mod views;
 #[cfg(feature = "system-theme")]
 pub use theme::app_dark_mode;
 
@@ -94,6 +96,15 @@ pub fn run_program(program: Program) -> Result<(), String> {
 /// Launch the plan built into a product with the provider for this window.
 pub fn run_with_calls<C: crate::Sources>(plan: Plan, calls: C) -> Result<(), String> {
     let program = Program::checked(plan, "/", &calls)?;
+    launch(product(program, calls))
+}
+
+/// Decode a packaged plan, admit it for a native window with this provider and
+/// its typed views ([`Program::decode_for_window`]), and run it. Admission,
+/// provider binding and every refusal happen before the window opens.
+#[cfg(feature = "native-views")]
+pub fn run_window<C: crate::Sources>(bytes: &[u8], calls: C) -> Result<(), String> {
+    let program = Program::decode_for_window(bytes, &calls)?;
     launch(product(program, calls))
 }
 
@@ -256,6 +267,13 @@ struct Port {
     find_keys: bool,
     #[cfg(feature = "fields")]
     children: [std::cell::OnceCell<crate::field::Control>; crate::field::LIMIT],
+    #[cfg(feature = "fields")]
+    mounted_children: std::cell::RefCell<Vec<std::rc::Rc<crate::field::Control>>>,
+    #[cfg(feature = "fields")]
+    mounted_class: std::cell::Cell<bool>,
+    /// The provider views mounted in this window, in host-owned frames.
+    #[cfg(feature = "native-views")]
+    views: std::cell::RefCell<Option<crate::views::Mounts<crate::views::win32::Frames>>>,
     hwnd: HWND,
     targets: Targets,
     tx: Sender<Message>,
@@ -263,11 +281,16 @@ struct Port {
 
 impl Drop for Port {
     fn drop(&mut self) {
+        // Window teardown retires every provider view and destroys its frame
+        // while the window still exists.
+        #[cfg(feature = "native-views")]
+        drop(self.views.borrow_mut().take());
         unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) };
         #[cfg(feature = "fields")]
-        if self.children[0].get().is_some() {
+        if self.children[0].get().is_some() || self.mounted_class.get() {
             unsafe {
-                for control in self.controls() {
+                let mounted = std::mem::take(&mut *self.mounted_children.borrow_mut());
+                for control in self.controls().chain(mounted.iter().map(|c| c.as_ref())) {
                     SetWindowLongPtrW(control.hwnd.0, GWLP_USERDATA, 0);
                     DestroyWindow(control.hwnd.0);
                 }
@@ -348,6 +371,8 @@ unsafe fn pump<C: crate::Sources>(hwnd: HWND, app: App<C>) -> Result<(), String>
     });
     #[cfg(feature = "before-unload")]
     let (guard, decisions) = closing::pair(app.program.guarded);
+    #[cfg(feature = "native-views")]
+    let mounts = views::mounts(hwnd, &app.program)?;
     let port = Box::new(Port {
         #[cfg(feature = "slider")]
         drag: Default::default(),
@@ -361,6 +386,12 @@ unsafe fn pump<C: crate::Sources>(hwnd: HWND, app: App<C>) -> Result<(), String>
         find_keys: C::FIND_KEYS,
         #[cfg(feature = "fields")]
         children: Default::default(),
+        #[cfg(feature = "fields")]
+        mounted_children: Default::default(),
+        #[cfg(feature = "fields")]
+        mounted_class: Default::default(),
+        #[cfg(feature = "native-views")]
+        views: std::cell::RefCell::new(mounts),
         hwnd,
         targets: targets.clone(),
         tx,
@@ -419,8 +450,10 @@ unsafe fn pump<C: crate::Sources>(hwnd: HWND, app: App<C>) -> Result<(), String>
                 transport::update(&mut panel, &port);
             }
             _ => {
+                #[cfg(feature = "native-views")]
+                views::keyboard(&port, &mut msg);
                 #[cfg(feature = "fields")]
-                if C::INPUTS != 0 {
+                if C::INPUTS != 0 || C::FIELDS == crate::field::Configuration::Mounted {
                     match port.field_key(&msg) {
                         Ok(true) => continue,
                         Ok(false) => (),
@@ -516,6 +549,10 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LR
             }
         }
         return 0;
+    }
+    #[cfg(feature = "native-views")]
+    if let Some(result) = views::message(&*sender, hwnd, message, wparam, lparam) {
+        return result;
     }
     #[cfg(feature = "fields")]
     if let Some(result) = (*sender).field_message(hwnd, message, wparam, lparam) {
@@ -946,8 +983,12 @@ fn engine<C: crate::Sources>(
                 }
             }
             #[cfg(feature = "fields")]
-            if C::INPUTS != 0 && !minimized {
+            if (C::INPUTS != 0 || C::FIELDS == crate::field::Configuration::Mounted) && !minimized {
                 entry::publish(handle, &mut display)?;
+            }
+            #[cfg(feature = "native-views")]
+            if !minimized {
+                crate::native_views::publish(handle, &display)?;
             }
             #[cfg(feature = "before-unload")]
             if requested {

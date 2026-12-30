@@ -1,0 +1,18 @@
+use check-box from "local/check"
+
+component Package:
+  state name = "Ready"
+  state on = false
+  state count = 0
+  action rename(value: string):
+    name = value
+  action flip(value: bool):
+    on = value
+    count = count + 1
+  view:
+    main width="100%" height="100%":
+      head title=`Package ${name} (${count})`
+      column gap=8 padding=16:
+        input type="text" value=name input=rename aria-label="Name" testId="name" height=36
+        check-box label=name checked=on toggle=flip testId="check" height=32
+        text `Toggled ${count}` testId="count" height=24

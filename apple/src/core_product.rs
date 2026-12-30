@@ -38,6 +38,7 @@ const LINKS: exact_core_plan::Links = {
         clipboard: None,
         style_column: None,
         uikit_row_inset: None,
+        image_turns: false,
         run: None,
         styles: None,
         routes: None,

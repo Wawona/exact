@@ -6,6 +6,9 @@ license.workspace = true
 description = "Win32 carrier trial over the shared CPU painter"
 publish = false
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(exact_native)', 'cfg(exact_scene_admission)'] }
+
 [lib]
 test = false
 bench = false
@@ -15,6 +18,22 @@ name = "exact-windows"
 path = "src/main.rs"
 test = false
 bench = false
+
+# A packaged general-host app with its typed Windows providers linked in (D2).
+[[bin]]
+name = "exact-windows-app"
+path = "src/app.rs"
+required-features = ["provider-package"]
+test = false
+bench = false
+
+# The dedicated actual Windows GNU cross gate for locked provider crates. It is
+# not part of the ordinary host suite and needs the x86_64-pc-windows-gnu Rust
+# standard library; see the test's header for its prerequisites.
+[[test]]
+name = "provider_crate_gnu_gate"
+path = "tests/provider_crate_gnu_gate.rs"
+required-features = ["provider-crate-gnu-gate"]
 
 [[bin]]
 name = "exact-files"
@@ -72,6 +91,20 @@ fields = [
     "windows/Win32_UI_WindowsAndMessaging",
 ]
 field-markdown = ["fields", "exact-windows-editor/markdown"]
+# Typed provider views in host-owned child frames (needs --cfg exact_native to admit any).
+native-views = ["dep:exact-windows-views", "dep:exact-core-engine"]
+# A generic provider package (D2): with EXACT_WINDOWS_APP=<app folder>, build.rs
+# compiles the app's plan and generates the bindings of every local package's
+# rooted windows/lib.rs into the exact-windows-app binary, for a Windows target only.
+provider-package = [
+    "native-views",
+    "fields",
+    "dep:contract",
+    "dep:exact-module-schema",
+    "dep:exact-core-plan",
+]
+# Enables only the dedicated provider_crate_gnu_gate test target.
+provider-crate-gnu-gate = []
 file-picker = [
     "windows/Win32_System_Com",
     "windows/Win32_UI_Shell_Common",
@@ -172,23 +205,32 @@ base64 = { version = "0.23", optional = true }
 exact-linux-api = { path = "../linux/api", optional = true }
 image = { version = "0.25.10", default-features = false, optional = true }
 exact-windows-editor = { path = "editor", optional = true }
+exact-windows-views = { path = "views", optional = true }
+# Typed view events decode against the plan's declared module events.
+exact-core-engine = { path = "../../engine/core-engine", features = ["app-modules"], optional = true }
 serde_json = { version = "1", optional = true }
 exact-fs = { path = "../../fs", optional = true }
 exact-grants = { path = "../../grants", optional = true }
 getrandom = { version = "0.4", optional = true }
-display = { package = "exact-linux", path = "../linux" }
+display = { package = "exact-linux", path = "../linux", features = ["fluent-symbols"] }
 exact-plan = { path = "../../plan" }
 exact-scene = { path = "../../scene" }
 exact-core-link = { path = "../../engine/core-link" }
 exact-core-plan = { path = "../../engine/core-plan" }
+exact-schema = { path = "../../kernel/schema" }
 
 [build-dependencies]
 exact-core-link = { path = "../../engine/core-link", optional = true }
+exact-core-plan = { path = "../../engine/core-plan", optional = true }
+exact-module-schema = { path = "../../modules/schema", optional = true }
 contract = { path = "../../contract/cli", optional = true }
 exact-js-ts-build = { path = "../../js/ts-build", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 windows = { version = "0.62.2", optional = true, features = ["Win32_Graphics_Direct3D_Fxc"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 tempfile = { version = "3", optional = true }
@@ -218,6 +260,8 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 png = "0.18"
+exact-module-schema = { path = "../../modules/schema" }
+serde_json = "1"
 exact-js-ibex-compile = { path = "../../js/ibex-compile" }
 contract = { path = "../../contract/cli" }
 tempfile = "3"

@@ -836,11 +836,92 @@ where
             || self.menus.hidden(&self.snapshot, &self.companion, node)
     }
 
+    /// The title of the active navigation route, or the document's default.
     pub fn title(&self) -> Option<&str> {
-        self.companion
+        self.active_title().ok().flatten()
+    }
+
+    /// Every declared head title and its node. Where the scene admits `head`
+    /// (`--cfg exact_native --cfg exact_scene_admission`), these are the native
+    /// scene's own document-title rows, which the core lowers from `node.Head` and
+    /// `prop.headTitle` and the Apple host presents too. A carried title with no
+    /// equal row is refused rather than dropped. Elsewhere they are the
+    /// companion's carried column, unchanged.
+    fn declared_titles(&self) -> Result<Vec<(u32, &str)>, String> {
+        #[cfg(all(exact_native, exact_scene_admission))]
+        {
+            let rows = self.snapshot.rows::<exact_scene::DocumentTitle>();
+            for (&id, meta) in &self.companion.nodes {
+                let Some(carried) = meta.head_title.as_deref() else {
+                    continue;
+                };
+                let row = rows.get(&u64::from(id)).map(|(_, title)| title.as_str());
+                if self.snapshot.item(id).is_some() && row != Some(carried) {
+                    return Err(format!(
+                        "head title at node {id} has no native document-title row"
+                    ));
+                }
+            }
+            Ok(rows
+                .values()
+                .map(|(row, title)| (row.node, title.as_str()))
+                .collect())
+        }
+        #[cfg(not(all(exact_native, exact_scene_admission)))]
+        Ok(self
+            .companion
             .nodes
-            .values()
-            .find_map(|m| m.head_title.as_deref())
+            .iter()
+            .filter_map(|(&id, meta)| Some((id, meta.head_title.as_deref()?)))
+            .collect())
+    }
+
+    /// Derive the active title independently of mounting order.
+    /// A head in a covered route is inactive. A route overrides the default
+    /// outside it or the title of an enclosing route. Two active parallel
+    /// owners, or two owners in one route, conflict when their titles differ.
+    pub fn active_title(&self) -> Result<Option<&str>, String> {
+        let scene = &self.snapshot;
+        let entries: std::collections::HashSet<u32> =
+            scene.entries().into_iter().map(|(e, _)| e.node).collect();
+        let mut live: Vec<(u32, Option<u32>, Vec<u32>, &str)> = Vec::new();
+        for (id, title) in self.declared_titles()? {
+            if scene.item(id).is_none()
+                || self.navigation.covered(scene, id)
+                || scene.navigation_covered(id)
+                || self.menus.hidden(scene, &self.companion, id)
+            {
+                continue;
+            }
+            let chain: Vec<u32> = std::iter::successors(Some(id), |&n| scene.parent(n)).collect();
+            let owner = chain.iter().skip(1).copied().find(|n| entries.contains(n));
+            live.push((id, owner, chain, title));
+        }
+
+        // An outer declaration supplies the title only when no nested route
+        // declares one. Keep every innermost active declaration.
+        let encloses = |outer: Option<u32>, inner: Option<u32>, inner_chain: &[u32]| {
+            matches!((outer, inner), (None, Some(_)))
+                || outer.is_some_and(|a| Some(a) != inner && inner_chain.contains(&a))
+        };
+        let mut selected: Vec<(u32, &str)> = Vec::new();
+        for (i, (id, owner, _, title)) in live.iter().enumerate() {
+            if live
+                .iter()
+                .enumerate()
+                .any(|(j, (_, other, chain, _))| i != j && encloses(*owner, *other, chain))
+            {
+                continue;
+            }
+            if let Some((other, _)) = selected.iter().find(|(_, t)| t != title) {
+                return Err(format!(
+                    "conflicting live head titles at nodes {other} and {id}"
+                ));
+            }
+            selected.push((*id, *title));
+        }
+        let current = selected.first().map(|(_, title)| *title);
+        Ok(current)
     }
 
     pub fn submit(&mut self, node: u32) -> Result<(), String> {
@@ -849,6 +930,22 @@ where
             self.settle()?;
         }
         Ok(())
+    }
+
+    /// Post a typed message a native child view raised at `node` in `generation`.
+    /// The engine decodes it against the view's declared events and drops it when
+    /// the node or generation has retired.
+    #[cfg(exact_native)]
+    pub fn message(&mut self, node: u32, generation: u32, value: String) -> Result<(), String> {
+        use exact_engine_api::{Engine, Event};
+        let target = exact_scene::Target::new(self.snapshot.header.revision, node, generation);
+        self.engine.post(Event::Native {
+            target,
+            kind: exact_scene::NativeEvent::Message,
+            request: 0,
+            value,
+        });
+        self.settle()
     }
 
     pub fn commands<K: Clone + Ord>(

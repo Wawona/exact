@@ -75,6 +75,53 @@ pub(super) fn validate_keys<'a>(
     Ok(())
 }
 
+/// A keyed list row is the listitem of one live key holding its one button. The
+/// same unique, bounded keys are checked before projection and dispatch, so a
+/// data change that makes a displayed list ambiguous refuses the old press.
+pub(super) fn validate_rows<'a>(
+    scene: &Snapshot,
+    lists: &BTreeSet<String>,
+    authored_id: impl Fn(u32) -> Option<&'a str>,
+) -> Result<(), String> {
+    if lists.is_empty() {
+        return Ok(());
+    }
+    let safe = |s: &str| {
+        !s.trim().is_empty() && !s.contains(['\0', '\r', '\n']) && s.encode_utf16().count() <= 256
+    };
+    for node in scene.reading_order() {
+        if scene.role(node) != Some(Role::List) {
+            continue;
+        }
+        let Some(label) = scene.name(node).filter(|label| lists.contains(label)) else {
+            continue;
+        };
+        let mut keys = BTreeSet::new();
+        for &child in &scene.item(node).ok_or("keyed list scene item")?.children {
+            let key = authored_id(child).ok_or("keyed list row id is missing")?;
+            let item = scene.item(child).ok_or("keyed list row missing")?;
+            let &[button] = item.children.as_slice() else {
+                return Err(format!(
+                    "keyed list {label:?} row must hold exactly one button"
+                ));
+            };
+            let caption = scene.name(button).unwrap_or_default();
+            if scene.role(child) != Some(Role::Listitem)
+                || scene.item(button).and_then(|b| Kind::of(b.node.kind)) != Some(Kind::Button)
+                || !keys.insert(key.to_owned())
+                || !safe(key)
+                || !safe(&caption)
+            {
+                return Err(
+                    "native keyed list rows require unique nonempty bounded keys and bounded captions"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn project(
     scene: &Snapshot,
     buttons: &[Button],
