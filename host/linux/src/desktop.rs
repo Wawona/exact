@@ -1278,7 +1278,7 @@ async fn session(
         // the actual GTK after-paint independently and never emit Presented.
         if let Some(trace) = clock.native_scroll_trace.borrow().as_ref() {
             trace.native_scroll_painted();
-        }
+        };
     });
     #[cfg(feature = "origin")]
     let mut dismissed = None;
