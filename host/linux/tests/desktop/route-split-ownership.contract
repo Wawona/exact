@@ -1,0 +1,36 @@
+// Actual generic one-owner native split diagnostic; historical plain fixture retained.
+routes nav:
+  home "/" split width=312 minWidth=600:
+    item "/item"
+component App:
+  state selected = "Alpha"
+  action alpha:
+    selected = "Alpha"
+  action beta:
+    selected = "Beta"
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` navigationSplit="none" position="absolute" inset=0 width="100%" height="100%" display="flex" flex-direction="column":
+          head title="Flex Scroll Geometry"
+          row width="100%" flex=1 min-height=0 display="flex" flex-direction="row":
+            column width=272 min-width=240 flex-shrink=0 height="100%" display="flex" flex-direction="column":
+              scroll flex=1 min-height=0 width="100%" testId="catalog-port":
+                column width="100%" gap=4:
+                  button "Alpha" press=alpha width="100%" height=44 testId="alpha"
+                  button "Beta" press=beta width="100%" height=44 testId="beta"
+            column flex=1 min-width=0 min-height=0 height="100%" display="flex" flex-direction="column":
+              scroll flex=1 min-width=0 min-height=0 width="100%" testId="detail-port":
+                column width="100%" padding="24px 28px" gap=16 box-sizing="border-box":
+                  row width="100%" align-items="center" gap=14:
+                    column flex=1 min-width=0 gap=2:
+                      text selected role="heading" aria-level=2 font="-exact-title2" testId="detail-title"
+                      text "Selected item"
+                    button "Inspect" press=alpha testId="detail-action"
+                  column width="100%" gap=4:
+                    text "Properties" font="-exact-headline"
+                    row width="100%" align-items="center" gap=8 min-height=36:
+                      text "A long property name" flex=1
+                      text "Value"
+                    text "An ordinary long description should wrap at the measured detail width, not a zero or stale intrinsic width."
+                    text "Below the fold" height=1000 testId="detail-bottom"

@@ -432,6 +432,7 @@ where
             || (ROUTES
                 && next.width != self.window.viewport.width
                 && self.inspector_column().is_some());
+        let mut width_changed = width_changed;
         if let Some(session) = &mut self.session {
             #[cfg(not(exact_core_no_std))]
             if let Some(now) = live_now {
@@ -461,6 +462,8 @@ where
             }
             published = epoch != session.reader().epoch()
                 || (insets.is_some() && session.reads_safe_geometry());
+            width_changed |= ROUTES && !self.plan.route_splits.is_empty()
+                && session.split_opt_outs().is_some_and(|visits| visits != &self.view.entries.split_opt_outs);
             if width_changed {
                 self.reproject(self.window.split_geometry_at(next));
             }
@@ -609,7 +612,7 @@ where
         let next_split_geom =
             routing::viewport_geometry_from_fold(next, &core_env.fold, sample_in.preferences);
         let prev_split_geom = self.window.split_geometry();
-        let split_changed = ROUTES
+        let mut split_changed = ROUTES
             && (next_split_geom != prev_split_geom
                 || routing::width_class(next) != routing::width_class(self.window.viewport)
                 || routing::split_thresholds_crossed(&self.plan, self.window.viewport, next));
@@ -677,6 +680,8 @@ where
                 || ((core_env.safe_area != prev_env.safe_area
                     || core_env.regions != prev_env.regions)
                     && session.reads_safe_geometry());
+            split_changed |= ROUTES && !self.plan.route_splits.is_empty()
+                && session.split_opt_outs().is_some_and(|visits| visits != &self.view.entries.split_opt_outs);
             if split_changed {
                 self.reproject(next_split_geom);
             }

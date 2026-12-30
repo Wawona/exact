@@ -314,6 +314,23 @@ pub fn active_split_layout(
     rtl: bool,
     has_placeholder: bool,
 ) -> ActiveSplitLayout {
+    active_split_layout_with_pane_requests(router, projected, splits, geom, outlet_x,
+        outlet_width, rtl, has_placeholder, |_| false)
+}
+
+/// An explicitly authored stack has no split column even if its route declares
+/// a preferred split. The same visit policy must be used for structural projection.
+pub fn active_split_layout_with_pane_requests(
+    router: &Router,
+    projected: &[ProjectedVisit],
+    splits: &[SplitSpec],
+    geom: ViewportGeometry,
+    outlet_x: u32,
+    outlet_width: u32,
+    rtl: bool,
+    has_placeholder: bool,
+    mut split_disabled: impl FnMut(u64) -> bool,
+) -> ActiveSplitLayout {
     let mut start = 0usize;
     let mut end = 0usize;
     for tab in &router.tabs {
@@ -339,7 +356,8 @@ pub fn active_split_layout(
         }
         let col = item.column.min(2);
         max_col = max_col.max(col);
-        let spec_width = item.route.checked_sub(1).and_then(|route_idx| {
+        let spec_width = (!split_disabled(item.visit_id)).then_some(item.route)
+            .and_then(|route| route.checked_sub(1)).and_then(|route_idx| {
             splits
                 .iter()
                 .find(|s| s.route == route_idx as usize && s.is_open(geom))
@@ -476,7 +494,21 @@ pub fn project_stacks_with_presentation_requests(
     presentations: &[StackPresentation],
     splits: &[SplitSpec],
     geom: ViewportGeometry,
+    requested: impl FnMut(u64) -> Option<StackPresentation>,
+) -> Vec<ProjectedVisit> {
+    project_stacks_with_pane_requests(table, router, presentations, splits, geom, requested, |_| false)
+}
+
+/// Resolve explicit per-visit split opt-outs, without changing declared/default
+/// split policy for any other visit, tab, or modal group.
+pub fn project_stacks_with_pane_requests(
+    table: &Table,
+    router: &Router,
+    presentations: &[StackPresentation],
+    splits: &[SplitSpec],
+    geom: ViewportGeometry,
     mut requested: impl FnMut(u64) -> Option<StackPresentation>,
+    mut split_disabled: impl FnMut(u64) -> bool,
 ) -> Vec<ProjectedVisit> {
     let width_class = geom.width_class();
     let total: usize = router.tabs.iter().map(|t| t.stack.len()).sum();
@@ -520,7 +552,7 @@ pub fn project_stacks_with_presentation_requests(
         let mut col_owner: [Option<usize>; 3] = [None; 3];
         let mut col_order: [u32; 3] = [0; 3];
         let mut col_top_out_idx: [Option<usize>; 3] = [None; 3];
-        let mut prev_base_route: Option<usize> = None;
+        let mut prev_base_route: Option<(usize, u64)> = None;
         for (idx, visit) in tab.stack.iter().enumerate() {
             let route_idx = lookup_route(visit.name.as_str());
             let route = route_idx.map_or(0, |i| i as u32 + 1);
@@ -550,12 +582,12 @@ pub fn project_stacks_with_presentation_requests(
                 modal_order += 1;
                 (0u8, ord)
             } else {
-                if let (Some(prev), Some(curr)) = (prev_base_route, route_idx) {
+                if let (Some((prev, prev_visit)), Some(curr)) = (prev_base_route, route_idx) {
                     let prev_split = splits
                         .iter()
                         .find(|s| s.route == prev)
                         .copied()
-                        .filter(|s| s.is_open(geom));
+                        .filter(|s| s.is_open(geom) && !split_disabled(prev_visit));
                     if prev_split.is_some()
                         && (col_owner[col].is_none() || col_owner[col] == Some(prev))
                         && is_descendant(table, prev, curr)
@@ -564,7 +596,7 @@ pub fn project_stacks_with_presentation_requests(
                         col = (col + 1).min(2);
                     }
                 }
-                prev_base_route = route_idx;
+                prev_base_route = route_idx.map(|route| (route, visit.id));
                 let ord = col_order[col];
                 col_order[col] += 1;
                 col_top_out_idx[col] = Some(out.len());
@@ -766,6 +798,47 @@ mod tests {
         assert_eq!(sheet_rows[0].modal_group, Some(0));
         assert_eq!(sheet_rows[0].presentation, StackPresentation::Sheet);
         assert!(sheet_rows[0].is_top);
+    }
+
+    #[test]
+    fn explicit_split_opt_out_is_per_visit_and_preserves_default_projection() {
+        let t = sample_table();
+        let (r, _) = Router::launch(&t, "/notes/1");
+        let owner = r.tabs[0].stack[0].id;
+        let detail = r.tabs[0].stack[1].id;
+        let inactive = r.tabs[1].stack[0].id;
+        let splits = [SplitSpec { route: 0, width: 312, min_width: 600 }];
+        for width in [540, 900, 1280, 900, 540] {
+            let geom = ViewportGeometry { width_px: width, ..ViewportGeometry::default() };
+            let requested = |_| None;
+            let baseline = project_stacks_for_viewport(&t, &r, &[], &splits, geom);
+            // Unrelated visits, including the next route and the inactive tab,
+            // cannot suppress the split owner.
+            let unrelated = project_stacks_with_pane_requests(
+                &t, &r, &[], &splits, geom, requested,
+                |id| id == detail || id == inactive,
+            );
+            assert_eq!(unrelated, baseline);
+            let original = active_split_layout(&r, &baseline, &splits, geom, 0, width, false, true);
+            let disabled = project_stacks_with_pane_requests(
+                &t, &r, &[], &splits, geom, requested, |id| id == owner,
+            );
+            let layout = active_split_layout_with_pane_requests(
+                &r, &disabled, &splits, geom, 0, width, false, true, |id| id == owner,
+            );
+            assert_eq!(layout.columns.len(), 1);
+            assert_eq!(layout.columns[0].width_px, width);
+            assert!(layout.placeholder.is_none());
+            assert!(disabled[0].inert);
+            assert_eq!(disabled[1].column, 0);
+            if width >= 600 {
+                assert_eq!(baseline[1].column, 1);
+                assert_eq!(original.columns[0].width_px, 312);
+                assert!(!baseline[0].inert);
+            } else {
+                assert_eq!(original.columns.len(), 1);
+            }
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@ use exact_scene::{Entry, Presentation, Rows};
 #[derive(Default)]
 pub(super) struct Entries {
     pub rows: Rows<Entry>,
+    pub(super) split_opt_outs: alloc::collections::BTreeSet<u64>,
     #[cfg(all(exact_native, exact_host_appkit))]
     pub history: Option<Box<crate::input::wheel::History>>,
     inspector: Option<Inspector>,
@@ -226,6 +227,7 @@ pub(super) fn projection<const DATA: bool, const ROUTES: bool, const SELECT: u32
     let router = routes.router(value).expect("validated router");
     let url = routes.spelled(value, |router| spelled(plan, router))??;
     let mut entries = Entries::default();
+    entries.split_opt_outs = session.split_opt_outs().cloned().unwrap_or_default();
     #[cfg(all(exact_native, exact_host_appkit))]
     if plan
         .handlers
@@ -240,13 +242,14 @@ pub(super) fn projection<const DATA: bool, const ROUTES: bool, const SELECT: u32
         .routes
         .iter()
         .position(|r| r.tab && r.name == router.tab);
-    let projected = exact_route::project_stacks_with_presentation_requests(
+    let projected = exact_route::project_stacks_with_pane_requests(
         &routes.table,
         &router,
         routes.presentations(),
         routes.splits(),
         geom,
         |visit| session.presentation_request(visit),
+        |visit| session.split_opted_out(visit),
     );
     #[cfg(exact_native)]
     let mut modal_group_counts: alloc::collections::BTreeMap<u32, u32> =
@@ -304,7 +307,7 @@ pub(super) fn projection<const DATA: bool, const ROUTES: bool, const SELECT: u32
     if !plan.route_splits.is_empty() {
         let (outlet_x, outlet_w, rtl, has_placeholder) = outlet_geometry(session, geom.width_px);
         if has_placeholder || (cfg!(exact_host_appkit) && pair.is_some()) {
-            let active = exact_route::active_split_layout(
+            let active = exact_route::active_split_layout_with_pane_requests(
                 &router,
                 &projected,
                 routes.splits(),
@@ -313,6 +316,7 @@ pub(super) fn projection<const DATA: bool, const ROUTES: bool, const SELECT: u32
                 outlet_w,
                 rtl,
                 has_placeholder,
+                |visit| session.split_opted_out(visit),
             );
             #[cfg(exact_host_appkit)]
             if let Some((detail, _)) = pair {

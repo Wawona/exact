@@ -488,17 +488,18 @@ where
         let Some(router) = routes.router(value) else {
             return single();
         };
-        let projected = exact_route::project_stacks_with_presentation_requests(
+        let projected = exact_route::project_stacks_with_pane_requests(
             &routes.table,
             &router,
             routes.presentations(),
             routes.splits(),
             geom,
             |visit| session.presentation_request(visit),
+            |visit| session.split_opted_out(visit),
         );
         let (outlet_x, outlet_w, rtl, has_placeholder) =
             crate::routing::outlet_geometry(session, geom.width_px);
-        exact_route::active_split_layout(
+        exact_route::active_split_layout_with_pane_requests(
             &router,
             &projected,
             routes.splits(),
@@ -507,6 +508,7 @@ where
             outlet_w,
             rtl,
             has_placeholder,
+            |visit| session.split_opted_out(visit),
         )
         .columns
     }

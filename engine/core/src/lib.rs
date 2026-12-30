@@ -61,6 +61,8 @@ pub struct SplitSites {
     pub presentations: alloc::collections::BTreeMap<SlotId, Text>,
     /// Every mounted or staged node carrying `navigationSplit="placeholder"`.
     pub placeholders: Vec<SlotId>,
+    /// Mounted or staged nodes explicitly opting out of a native split.
+    pub split_disabled: Vec<SlotId>,
     /// Every mounted or staged node carrying `NavigationBack`.
     pub outlets: Vec<SlotId>,
 }

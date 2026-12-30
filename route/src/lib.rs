@@ -36,8 +36,8 @@ pub use location::{
     protocol_location_of, search_param,
 };
 pub use project::{
-    active_split_layout, compute_column_rects, project_stacks, project_stacks_for_viewport,
-    project_stacks_for_width, project_stacks_with_presentation_requests, ActiveSplitLayout,
+    active_split_layout, active_split_layout_with_pane_requests, compute_column_rects, project_stacks, project_stacks_for_viewport,
+    project_stacks_for_width, project_stacks_with_presentation_requests, project_stacks_with_pane_requests, ActiveSplitLayout,
     ColumnRect, HingeRect, ProjectedVisit, SplitSpec, StackPresentation, ViewportGeometry,
     WidthClass, PLACEHOLDER_VISIT_BIT,
 };

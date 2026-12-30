@@ -598,3 +598,208 @@ fn moving_edge_keeps_the_controller_and_scroll_reader_while_the_policy_changes()
         assert!(scene.row::<NativeViewData>(list.node).is_none());
     }
 }
+
+
+/// The route declaration and authored split may coexist only when the mounted
+/// root explicitly opts out. No native width heuristic participates.
+#[test]
+fn explicit_split_opt_out_restores_authored_window_and_native_default() {
+    let source = r#"
+routes nav:
+  home "/" split width=312 minWidth=600:
+    item "/item"
+component App:
+  state authored = true
+  action toggle:
+    authored = !authored
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        if e.name == "home":
+          column navigationKey=`${e.id}` navigationSplit=(authored ? "none" : "") position="absolute" inset=0 width="100%" height="100%" display="flex" flex-direction="column" testId="owner":
+            button "Toggle" press=toggle testId="toggle"
+            row flex=1 min-height=0 width="100%" display="flex" flex-direction="row":
+              column width=272 flex-shrink=0 height="100%" testId="sidebar"
+              column flex=1 min-width=0 min-height=0 height="100%" display="flex" flex-direction="column":
+                scroll flex=1 min-width=0 min-height=0 width="100%" testId="detail":
+                  column width="100%":
+                    text "Detail"
+                    text "Below" height=1000
+        else:
+          column navigationKey=`${e.id}` position="absolute" inset=0 width="100%" height="100%":
+            text "Child"
+"#;
+    let plan = compile(source);
+    assert_eq!(plan.route_splits.len(), 1);
+    let mut engine = CoreEngine::new(&plan, 1, host(sample_at(540., 900.).viewport())).unwrap();
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    for width in [540., 900., 1280., 900., 540., 1280.] {
+        assert!(matches!(engine.resize_with_sample(sample_at(width, 900.)),
+            Verdict::Accepted | Verdict::Idle));
+        sync_snapshot(&mut engine, &mut scene);
+        assert_eq!(engine.column_rects().len(), 1);
+        assert_eq!(node_frame(&mut engine, &scene, "owner").2, width);
+        assert_eq!(node_frame(&mut engine, &scene, "sidebar").2, 272.);
+        assert_eq!(node_frame(&mut engine, &scene, "detail").2, width - 272.);
+    }
+    for authored in [false, true, false, true] {
+        let node = node_id(&mut engine, "toggle");
+        engine.post(exact_engine_api::Event::Press { node });
+        assert_eq!(engine.run(), Verdict::Accepted);
+        sync_snapshot(&mut engine, &mut scene);
+        let width = if authored { 1280. } else { 312. };
+        assert_eq!(engine.column_rects().len(), if authored { 1 } else { 2 });
+        assert_eq!(node_frame(&mut engine, &scene, "owner").2, width);
+        assert_eq!(node_frame(&mut engine, &scene, "detail").2, width - 272.);
+    }
+}
+
+/// A popped split owner must never opt out its freshly minted replacement;
+/// inactive tabs retain only their own live visit's explicit policy. Check
+/// published entries as well as layout columns using native scene semantics.
+#[test]
+fn explicit_split_policy_does_not_leak_across_tab_back_and_reopen() {
+    let source = r#"
+routes nav:
+  tab catalog "/" split width=312 minWidth=600:
+    detail "/detail" split width=240 minWidth=600:
+      leaf "/leaf"
+  tab settings "/settings" split width=300 minWidth=600:
+    section "/settings/section"
+component App:
+  state authored = true
+  action openDetail:
+    nav = push(nav, "/detail")
+  action openSettings:
+    nav = select(nav, "settings")
+  action openCatalog:
+    nav = select(nav, "catalog")
+  action backDetail:
+    authored = false
+    nav = back(nav)
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%":
+      for t in nav.tabs key=t.name:
+        column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0:
+          for e in t.stack key=e.id:
+            if e.name == "catalog":
+              column navigationKey=`${e.id}` position="absolute" inset=0 width="100%" height="100%" testId="catalog-owner":
+                button "Detail" press=openDetail testId="open-detail"
+            elif e.name == "detail":
+              column navigationKey=`${e.id}` navigationSplit=(authored ? "none" : "") position="absolute" inset=0 width="100%" height="100%" testId="detail-owner":
+                button "Settings" press=openSettings testId="open-settings"
+                button "Back" press=backDetail testId="back-detail"
+            elif e.name == "settings":
+              column navigationKey=`${e.id}` position="absolute" inset=0 width="100%" height="100%" testId="settings-owner":
+                button "Catalog" press=openCatalog testId="open-catalog"
+            else:
+              column navigationKey=`${e.id}` position="absolute" inset=0:
+                text "Leaf"
+"#;
+    let plan = compile(source);
+    assert_eq!(plan.route_splits.len(), 3);
+    // These are hostless style columns, not a claim of device runtime testing.
+    for column in [exact_core_plan::StyleColumn::Web, exact_core_plan::StyleColumn::Ios, exact_core_plan::StyleColumn::Mac] {
+        let mut inputs = host(sample_at(1280., 900.).viewport());
+        inputs.column = column;
+        let mut engine = CoreEngine::new(&plan, 1, inputs).unwrap();
+        engine.open("/").unwrap();
+        let mut scene = Snapshot::default();
+        sync_snapshot(&mut engine, &mut scene);
+        let press = |engine: &mut CoreEngine, scene: &mut Snapshot, id: &str| {
+            let node = node_id(engine, id);
+            engine.post(exact_engine_api::Event::Press { node });
+            assert_eq!(engine.run(), Verdict::Accepted, "{id}");
+            sync_snapshot(engine, scene);
+        };
+        assert_eq!(engine.column_rects().len(), 2);
+        press(&mut engine, &mut scene, "open-detail");
+        assert_eq!(engine.column_rects().len(), 2);
+        let detail = node_id(&mut engine, "detail-owner");
+        let first_visit = scene.entries().into_iter().find(|(e, _)| e.node == detail).unwrap().0;
+        assert_eq!(first_visit.column, 1);
+        let first_visit_id = first_visit.visit;
+        assert_eq!(node_frame(&mut engine, &scene, "detail-owner").2, 1280.-312.);
+        press(&mut engine, &mut scene, "open-settings");
+        assert_eq!(engine.column_rects().len(), 2);
+        assert_eq!(engine.column_rects()[0].width_px, 300);
+        assert_eq!(node_frame(&mut engine, &scene, "settings-owner").2, 300.);
+        press(&mut engine, &mut scene, "open-catalog");
+        let detail = node_id(&mut engine, "detail-owner");
+        assert!(scene.entries().into_iter().any(|(e, _)| e.node == detail && e.visit == first_visit_id && e.column == 1));
+        assert_eq!(engine.column_rects().len(), 2);
+        press(&mut engine, &mut scene, "back-detail");
+        assert!(!scene.entries().into_iter().any(|(e, _)| e.visit == first_visit_id));
+        press(&mut engine, &mut scene, "open-detail");
+        let detail = node_id(&mut engine, "detail-owner");
+        let reopened = scene.entries().into_iter().find(|(e, _)| e.node == detail).unwrap().0;
+        assert_ne!(reopened.visit, first_visit_id);
+        assert_eq!(reopened.column, 1);
+        assert_eq!(engine.column_rects().len(), 3);
+        assert_eq!(node_frame(&mut engine, &scene, "detail-owner").2, 240.);
+    }
+}
+
+/// Withdrawing the explicit split override must recover the same authored
+/// position, dimensions, padding and child's geometry as an unsplit control,
+/// including authored changes made while the native pane owns those styles.
+#[test]
+fn explicit_split_policy_restores_all_authored_pane_styles() {
+    let source = r#"
+routes nav:
+  home "/" split width=312 minWidth=600:
+    item "/item"
+component App:
+  state authored = false
+  state fitted = false
+  action toggle:
+    authored = !authored
+  action fit:
+    fitted = !fitted
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` navigationSplit=(authored ? "none" : "") position="absolute" top=(fitted ? 23 : 17) left=(fitted ? 31 : 19) right=15 bottom=24 width=(fitted ? "auto" : "75%") height=(fitted ? "auto" : "75%") box-sizing=(fitted ? "border-box" : "content-box") padding=8 testId="owner":
+          button "Toggle" press=toggle testId="toggle"
+          button "Fit" press=fit testId="fit"
+          column width="100%" height=30 testId="child"
+"#;
+    let candidate = compile(source);
+    let control = compile(&source.replace(" split width=312 minWidth=600", ""));
+    let mut actual = CoreEngine::new(&candidate, 1, host(sample_at(1280., 900.).viewport())).unwrap();
+    let mut expected = CoreEngine::new(&control, 2, host(sample_at(1280., 900.).viewport())).unwrap();
+    actual.open("/").unwrap();
+    expected.open("/").unwrap();
+    let mut a = Snapshot::default();
+    let mut b = Snapshot::default();
+    sync_snapshot(&mut actual, &mut a);
+    sync_snapshot(&mut expected, &mut b);
+    assert_eq!(actual.column_rects().len(), 2);
+    for _ in 0..2 {
+        // Write while split still owns geometry.
+        for (engine, scene) in [(&mut actual, &mut a), (&mut expected, &mut b)] {
+            let node = node_id(engine, "fit");
+            engine.post(exact_engine_api::Event::Press { node });
+            assert_eq!(engine.run(), Verdict::Accepted);
+            sync_snapshot(engine, scene);
+            let node = node_id(engine, "toggle");
+            engine.post(exact_engine_api::Event::Press { node });
+            assert_eq!(engine.run(), Verdict::Accepted);
+            sync_snapshot(engine, scene);
+        }
+        assert_eq!(actual.column_rects().len(), 1);
+        for id in ["owner", "child"] {
+            assert_eq!(node_frame(&mut actual, &a, id), node_frame(&mut expected, &b, id), "{id}");
+        }
+        for (engine, scene) in [(&mut actual, &mut a), (&mut expected, &mut b)] {
+            let node = node_id(engine, "toggle");
+            engine.post(exact_engine_api::Event::Press { node });
+            assert_eq!(engine.run(), Verdict::Accepted);
+            sync_snapshot(engine, scene);
+        }
+        assert_eq!(actual.column_rects().len(), 2);
+        assert_eq!(node_frame(&mut actual, &a, "owner").2, 312.);
+    }
+}

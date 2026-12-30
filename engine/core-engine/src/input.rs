@@ -1157,6 +1157,11 @@ where
     }
 
     pub(super) fn project_window(&mut self, routed: bool, offset_only: bool) -> WindowCommit {
+        let split_policy_changed = ROUTES && !self.plan.route_splits.is_empty()
+            && self.session.as_ref().and_then(|session| session.split_opt_outs())
+                .is_some_and(|visits| visits != &self.view.entries.split_opt_outs);
+        let routed = routed || split_policy_changed;
+        let offset_only = offset_only && !split_policy_changed;
         if routed {
             self.reproject(self.window.split_geometry());
         }

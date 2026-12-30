@@ -14,8 +14,8 @@ use core::cell::{Cell, RefCell};
 use core::ops::Deref;
 use exact_plan::{Items, Plan, RoutePresentation, Value};
 pub use exact_route::{
-    active_split_layout, compute_column_rects, encode_uri_component, open,
-    project_stacks_for_viewport, project_stacks_with_presentation_requests, replace_entity, reset,
+    active_split_layout, active_split_layout_with_pane_requests, compute_column_rects, encode_uri_component, open,
+    project_stacks_for_viewport, project_stacks_with_presentation_requests, project_stacks_with_pane_requests, replace_entity, reset,
     top, ActiveSplitLayout, ColumnRect, Entry, HingeRect, Router, SplitSpec, StackPresentation,
     Table, ViewportGeometry, WidthClass, PLACEHOLDER_VISIT_BIT,
 };

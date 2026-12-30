@@ -8,12 +8,12 @@
 //! O(1) with no splits, presentation requests, modal bounds or mounted owners.
 use super::State;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use exact_core::style_ir::{Display, StyleOperand, StylePropId, StyleValue};
 use exact_core::{CoreFault, SlotId, Turn};
 use exact_core_eval::routes::{
-    active_split_layout, project_stacks_with_presentation_requests, ColumnRect, StackPresentation,
+    active_split_layout_with_pane_requests, project_stacks_with_pane_requests, ColumnRect, StackPresentation,
     ViewportGeometry,
 };
 use exact_plan::{Plan, Value};
@@ -187,6 +187,7 @@ impl SavedPane {
 pub(super) struct PaneStyleState {
     pub(super) saved: BTreeMap<SlotId, SavedPane>,
     pub(super) requests: Option<BTreeMap<u64, StackPresentation>>,
+    split_disabled: BTreeSet<u64>,
     pub(super) modal_bounds: BTreeMap<u32, (i32, i32)>,
 }
 
@@ -210,6 +211,15 @@ impl<const DATA: bool, const SELECT: u32> super::Session<DATA, SELECT> {
             .as_ref()?
             .get(&visit)
             .copied()
+    }
+
+    /// Committed per-visit opt-outs used by both scene publication and layout.
+    pub fn split_opt_outs(&self) -> Option<&BTreeSet<u64>> {
+        self.state.as_ref().map(|state| &state.split_saved_styles.split_disabled)
+    }
+
+    pub fn split_opted_out(&self, visit: u64) -> bool {
+        self.split_opt_outs().is_some_and(|visits| visits.contains(&visit))
     }
 
     fn ignored_edges(&self, slot: SlotId) -> u8 {
@@ -659,13 +669,27 @@ pub(super) fn route_columns(
             }
         }
     }
-    let projected = project_stacks_with_presentation_requests(
+    // Only a live keyed route nested below a navigation outlet may opt out.
+    // The set is staged and rolled back together with all saved pane styles.
+    let split_disabled = &mut state.split_saved_styles.split_disabled;
+    split_disabled.clear();
+    if has_splits {
+        for &(slot, visit) in &sites.keyed {
+            if sites.split_disabled.binary_search(&slot).is_ok()
+                && enclosing_outlet(turn, slot, &sites.outlets).is_some()
+            {
+                split_disabled.insert(visit);
+            }
+        }
+    }
+    let projected = project_stacks_with_pane_requests(
         &routes.table,
         &router,
         routes.presentations(),
         routes.splits(),
         geom,
         |visit| requests.as_ref()?.get(&visit).copied(),
+        |visit| split_disabled.contains(&visit),
     );
     // An outlet can unmount while its modal group is still on the stack.
     let modal_bounds = &mut state.split_saved_styles.modal_bounds;
@@ -757,7 +781,7 @@ pub(super) fn route_columns(
             }
         }
         let rtl = turn.is_rtl(primary_outlet);
-        let active = active_split_layout(
+        let active = active_split_layout_with_pane_requests(
             &router,
             &projected,
             routes.splits(),
@@ -766,6 +790,7 @@ pub(super) fn route_columns(
             outlet_w,
             rtl,
             !outlet_placeholders.is_empty(),
+            |visit| split_disabled.contains(&visit),
         );
         if active.columns.len() == 1 {
             // A compact pane keeps its authored layout. Only its container

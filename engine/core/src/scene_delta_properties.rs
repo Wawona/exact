@@ -863,6 +863,7 @@ impl crate::Turn<'_> {
         let mut keyed = BTreeMap::<SlotId, u64>::new();
         let mut presentations = BTreeMap::new();
         let mut placeholders = BTreeSet::<SlotId>::new();
+        let mut split_disabled = BTreeSet::<SlotId>::new();
         let mut outlets = BTreeSet::<SlotId>::new();
         self.session.scene.reader.for_each_node(|node| {
             if let Some(Ok(visit)) = node
@@ -875,8 +876,10 @@ impl crate::Turn<'_> {
                 outlets.insert(node.id);
             }
             if let Some(set) = node.properties.carried() {
-                if matches!(set.get(split_prop), Some(ColValue::Str(t)) if *t == "placeholder") {
-                    placeholders.insert(node.id);
+                match set.get(split_prop) {
+                    Some(ColValue::Str(t)) if *t == "placeholder" => { placeholders.insert(node.id); }
+                    Some(ColValue::Str(t)) if *t == "none" => { split_disabled.insert(node.id); }
+                    _ => {}
                 }
                 if let Some(ColValue::Str(text)) = set.get(presentation) {
                     presentations.insert(node.id, text.clone());
@@ -890,6 +893,7 @@ impl crate::Turn<'_> {
                     keyed.remove(id);
                     presentations.remove(id);
                     placeholders.remove(id);
+                    split_disabled.remove(id);
                     outlets.remove(id);
                 }
                 Write::Property(id, PropertyWrite::String(StringProperty::NavigationKey, text)) => {
@@ -929,6 +933,11 @@ impl crate::Turn<'_> {
                             } else {
                                 placeholders.remove(id);
                             }
+                            if matches!(value, Some(ColValue::Str(t)) if *t == "none") {
+                                split_disabled.insert(*id);
+                            } else {
+                                split_disabled.remove(id);
+                            }
                         }
                     }
                 }
@@ -939,6 +948,7 @@ impl crate::Turn<'_> {
             keyed: keyed.into_iter().collect(),
             presentations,
             placeholders: placeholders.into_iter().collect(),
+            split_disabled: split_disabled.into_iter().collect(),
             outlets: outlets.into_iter().collect(),
         }
     }
