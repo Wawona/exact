@@ -10,9 +10,39 @@ permissions:
 jobs:
   controls:
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: ${{ github.event.pull_request.number == 8 && 55 || 35 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.event.pull_request.number == 8 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'ben/windows-exact3-native-reference' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: ${{ github.event.pull_request.number == 8 && 3 || 1 }}
+          persist-credentials: false
+      - name: Bind the sealed Windows source candidate for PR 8
+        if: ${{ github.event.pull_request.number == 8 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'ben/windows-exact3-native-reference' }}
+        shell: pwsh
+        env:
+          EXPECTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REPOSITORY -ne 'Wawona/exact') { throw 'unexpected repository' }
+          if ($env:EXPECTED_PR_BASE -ne '26bc873f4128e42d4b4ea964e809fdea25fac940') { throw 'unexpected PR base' }
+          if ((git rev-parse HEAD).Trim() -ne $env:EXPECTED_PR_HEAD) { throw 'unexpected proof head' }
+          if ((git rev-parse HEAD^).Trim() -ne 'cf8d5f110b55d97eb255e3227c98172858104fcd') { throw 'unexpected source head' }
+          if ((git rev-parse HEAD^^).Trim() -ne '3fc880fb00d002d62e088bfe6e6456de3604a20d') { throw 'unexpected source parent' }
+          if ((git rev-parse 'cf8d5f110b55d97eb255e3227c98172858104fcd^{tree}').Trim() -ne '9a58968af7236ff8e8284da2b9f1e5c121b578ed') { throw 'unexpected source tree' }
+          $expected = @('.github/verification/windows-candidate-proof.sh', '.github/workflows/windows-candidate-proof.yml', '.github/workflows/windows-native-reference.yml', 'host/windows/tests/provider_crate_gnu_gate.rs', 'host/windows/tests/provider_crate_proof_export.rs')
+          $actual = @(git diff --name-only HEAD^ HEAD)
+          if ($LASTEXITCODE -ne 0 -or ($actual -join "`n") -ne ($expected -join "`n")) { throw 'unexpected proof-only delta' }
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          git show -s --format='%H %T %P' HEAD^ HEAD | Set-Content evidence/source-and-proof.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:CARGO_TARGET_DIR -or (Test-Path (Join-Path $PWD 'target'))) { throw 'refusing pre-existing or external stock build target' }
+          $free=[System.IO.DriveInfo]::new([IO.Path]::GetPathRoot($PWD.Path)).AvailableFreeSpace
+          "$(Get-Date -Format o) stock-stage-start free_bytes=$free required_bytes=10737418240" | Set-Content evidence/native-disk-and-time.txt
+          if ($free -lt 10GB) { throw 'BLOCKED: insufficient standard runner disk headroom for stock build' }
+          'CARGO_BUILD_JOBS=2' | Add-Content $env:GITHUB_ENV
+          'CARGO_INCREMENTAL=0' | Add-Content $env:GITHUB_ENV
       - name: Prepare pinned toolchain
         shell: pwsh
         run: |
@@ -87,6 +117,103 @@ jobs:
         run: |
           cargo test --locked -p exact-windows-form --features apps,documents --bin exact-windows-form seeded_save_retries_a_locked_note_without_closing -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object evidence/document-outline-test.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Sealed candidate real Win32 provider and MSVC package checks
+        if: ${{ !cancelled() && steps.contract.outcome == 'success' && github.event.pull_request.number == 8 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'ben/windows-exact3-native-reference' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          if (-not [Environment]::UserInteractive) { throw 'BLOCKED: standard runner lacks native interactive desktop' }
+          rustc -Vv | Tee-Object evidence/native-provider-toolchain.txt
+          if ($LASTEXITCODE -ne 0 -or (rustc -Vv | Select-String -Quiet '^host: x86_64-pc-windows-msvc$') -ne $true) { throw 'BLOCKED: actual x64 MSVC toolchain unavailable' }
+          $clock=[Diagnostics.Stopwatch]::StartNew()
+          $ev=(Resolve-Path evidence).Path
+          $stock=Join-Path $PWD.Path 'target'
+          $work=Join-Path $env:RUNNER_TEMP 'windows-native-proof-target'
+          function Headroom([string]$label,[string]$path,[long]$minimum) {
+            $free=[System.IO.DriveInfo]::new([IO.Path]::GetPathRoot($path)).AvailableFreeSpace
+            "$(Get-Date -Format o) $label free_bytes=$free required_bytes=$minimum elapsed_ms=$($clock.ElapsedMilliseconds)" | Add-Content (Join-Path $ev 'native-disk-and-time.txt')
+            if ($free -lt $minimum) { throw "BLOCKED: insufficient standard runner disk headroom before $label" }
+          }
+          function LockedCargo([string]$label,[string[]]$arguments) {
+            Headroom $label $work 2GB
+            ('cargo ' + ($arguments -join ' ')) | Set-Content (Join-Path $ev "$label.command.txt")
+            & cargo @arguments 2>&1 | Tee-Object (Join-Path $ev "$label.log")
+            $rc=$LASTEXITCODE
+            $rc | Set-Content (Join-Path $ev "$label.exit.txt")
+            "$(Get-Date -Format o) $label exit=$rc elapsed_ms=$($clock.ElapsedMilliseconds)" | Add-Content (Join-Path $ev 'native-disk-and-time.txt')
+            if ($rc -ne 0) { throw "$label exited $rc" }
+          }
+          function NewTarget {
+            if (Test-Path $work) { throw 'native proof target already exists' }
+            Headroom native-stage-start $work 10GB
+            New-Item -ItemType Directory -Path $work | Out-Null
+            $env:CARGO_TARGET_DIR=$work
+          }
+          function RemoveOwnedTarget([string]$path,[string]$expected) {
+            if ($path -ne $expected -or -not (Test-Path -LiteralPath $path -PathType Container)) { throw "not the owned target: $path" }
+            $item=Get-Item -LiteralPath $path
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "refusing linked target: $path" }
+            Remove-Item -LiteralPath $path -Recurse -Force
+            if (Test-Path -LiteralPath $path) { throw "target cleanup failed: $path" }
+          }
+          # Stock capture, binary hashes, schema and historical stock tests have
+          # already run. Free only the fresh job-owned stock build target.
+          Headroom stock-stage-finished $stock 0
+          RemoveOwnedTarget $stock (Join-Path $PWD.Path 'target')
+          Headroom stock-cleanup $stock 0
+          NewTarget
+          $passed=$false
+          try {
+            $env:RUSTFLAGS='--cfg exact_native --cfg exact_scene_admission'
+            LockedCargo 'native-provider-tests' @('test','--locked','-p','exact-windows','--features','fields,native-views,directwrite,system-theme','--test','native_views','--test','native_views_clips','--test','native_head_titles','--test','mounted_fields','--test','provider_package','--','--test-threads=1')
+            foreach ($name in @('a_stock_button_mounts_as_a_real_child_of_a_host_frame_with_native_focus_and_ax','foreign_missing_and_faulting_children_fail_closed','late_forged_and_foreign_thread_notifications_reach_no_newer_mount','resize_scale_and_window_teardown_follow_the_host','heads_paint_nothing_so_no_title_is_drawn_twice','a_missing_provider_or_capability_is_refused_before_a_window')) {
+              if (-not (Select-String -Quiet -Path evidence/native-provider-tests.log -Pattern "^test (.*::)?$name \.\.\. ok$")) { throw "required native test did not run: $name" }
+            }
+            # Export exactly the same existing two-crate locked fixture used by
+            # the GNU gate; no second handwritten provider or lock generator.
+            $env:EXACT_WINDOWS_PROOF_FIXTURE_DIR=Join-Path $env:RUNNER_TEMP 'windows-native-proof-transitive'
+            if (Test-Path $env:EXACT_WINDOWS_PROOF_FIXTURE_DIR) { throw 'refusing pre-existing transitive fixture' }
+            LockedCargo 'native-msvc-fixture-export' @('test','--locked','-p','exact-windows','--test','provider_crate_proof_export','--','--ignored','--exact','export_locked_provider_fixture','--test-threads=1')
+            if (-not (Select-String -Quiet -Path evidence/native-msvc-fixture-export.log -Pattern '^test export_locked_provider_fixture \.\.\. ok$')) { throw 'fixture exporter did not run' }
+            if (-not (Test-Path (Join-Path $env:EXACT_WINDOWS_PROOF_FIXTURE_DIR 'modules/check/windows/crates.lock.json') -PathType Leaf)) { throw 'missing locked transitive fixture' }
+            $build=@('build','--locked','-p','exact-windows','--bin','exact-windows-app','--features','provider-package,directwrite,system-theme')
+            $env:EXACT_WINDOWS_APP=(Join-Path $PWD.Path 'host/windows/tests/fixtures/package')
+            LockedCargo 'native-msvc-legacy-link' $build
+            $exe=Join-Path $work 'debug/exact-windows-app.exe'
+            $legacy=(Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+            @{kind='legacy';sha256=$legacy;bytes=(Get-Item -LiteralPath $exe).Length} | ConvertTo-Json | Set-Content evidence/native-msvc-legacy-binary.json
+            $buildRoot=Join-Path $work 'debug/build'
+            if (@(Get-ChildItem -Path $buildRoot -Recurse -File -Filter closure.json | Where-Object {$_.Directory.Name -eq 'provider-crates'}).Count -ne 0) { throw 'unexpected legacy crate closure' }
+            $env:EXACT_WINDOWS_APP=$env:EXACT_WINDOWS_PROOF_FIXTURE_DIR
+            LockedCargo 'native-msvc-transitive-link' $build
+            $transitive=(Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+            if ($legacy -eq $transitive) { throw 'legacy and transitive PE must be distinct' }
+            @{kind='locked-transitive';sha256=$transitive;bytes=(Get-Item -LiteralPath $exe).Length} | ConvertTo-Json | Set-Content evidence/native-msvc-transitive-binary.json
+            $closures=@(Get-ChildItem -Path $buildRoot -Recurse -File -Filter closure.json | Where-Object {$_.Directory.Name -eq 'provider-crates'})
+            if ($closures.Count -ne 1) { throw 'expected exactly one built transitive crate closure' }
+            $closurePath=$closures[0].FullName
+            Copy-Item -LiteralPath $closurePath -Destination evidence/native-msvc-transitive-closure.json
+            $closure=Get-Content -Raw -LiteralPath $closurePath | ConvertFrom-Json
+            if ($closure.target -ne 'x86_64-pc-windows-msvc' -or $closure.crates.Count -ne 2 -or $closure.claims.native_windows_runtime -ne $false -or $closure.claims.deterministic_whole_pe -ne $false) { throw 'unexpected MSVC crate closure' }
+            if ((@($closure.crates | ForEach-Object {$_.crate.name} | Sort-Object) -join ',') -ne 'stock_checkbox,stock_text') { throw 'unexpected transitive graph' }
+            foreach ($crate in $closure.crates) {
+              if ($crate.artifact -notmatch '^lib/libexact_linked_[0-9]+_stock_(checkbox|text)[.]rlib$' -or $crate.artifact_sha256 -notmatch '^[0-9a-f]{64}$') { throw 'invalid crate artifact identity' }
+              $ral=(Join-Path $closures[0].Directory.FullName $crate.artifact)
+              $sha=(Get-FileHash -Algorithm SHA256 -LiteralPath $ral).Hash.ToLowerInvariant()
+              if ($sha -ne $crate.artifact_sha256) { throw 'MSVC rlib digest mismatch' }
+              "$sha  $($crate.artifact)" | Add-Content evidence/native-msvc-transitive-rlibs.txt
+            }
+            git diff --exit-code -- Cargo.lock
+            if ($LASTEXITCODE -ne 0) { throw 'Cargo.lock changed' }
+            $passed=$true
+          } finally {
+            Headroom native-stage-finished $work 0
+            if ($passed) { RemoveOwnedTarget $work (Join-Path $env:RUNNER_TEMP 'windows-native-proof-target'); Headroom native-stage-cleanup $work 0 }
+            Remove-Item Env:EXACT_WINDOWS_APP -ErrorAction SilentlyContinue
+            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+            Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+          }
       - name: Retain actual gate receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

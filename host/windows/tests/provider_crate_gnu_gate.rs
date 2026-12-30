@@ -73,6 +73,12 @@ fn prerequisites() -> String {
 #[test]
 fn locked_crates_cross_compile_deterministically_for_windows() {
     let version = prerequisites();
+    // Optional proof-only retention; do not change any compile or comparison.
+    let evidence = std::env::var_os("EXACT_WINDOWS_GNU_PROOF_DIR").map(PathBuf::from);
+    if let Some(root) = &evidence {
+        assert!(root.is_absolute() && !root.exists());
+        fs::create_dir(root).unwrap();
+    }
     let app = app();
     let plan = app.plan();
     let linked = local::windows_presenter_linked(app.path(), &plan).unwrap();
@@ -81,7 +87,7 @@ fn locked_crates_cross_compile_deterministically_for_windows() {
         let profile = if release { "release" } else { "debug" };
         let mut reports = Vec::new();
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-        for out in &dirs {
+        for (round, out) in dirs.iter().enumerate() {
             let libs =
                 windows_crate_build::compile(out.path(), TARGET, &linked.crates, release, "unwind")
                     .unwrap_or_else(|e| panic!("{profile} {TARGET} cross compile: {e}"));
@@ -136,6 +142,15 @@ fn locked_crates_cross_compile_deterministically_for_windows() {
                 };
                 for want in ["--target", TARGET, "panic=unwind", opt, "codegen-units=1"] {
                     assert!(args.contains(&want), "{want}: {args:?}");
+                }
+            }
+            if let Some(root) = &evidence {
+                let dest = root.join(format!("{profile}-{round}"));
+                fs::create_dir(&dest).unwrap();
+                fs::copy(out.path().join("provider-crates/closure.json"), dest.join("closure.json")).unwrap();
+                for c in &linked.crates {
+                    let file = format!("lib{}.rlib", c.crate_name);
+                    fs::copy(libs.join(&file), dest.join(&file)).unwrap();
                 }
             }
             reports.push(hashes);
