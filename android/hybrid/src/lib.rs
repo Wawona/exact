@@ -148,6 +148,8 @@ pub struct Session {
     #[cfg(exact_android_diagnostics)]
     next_report: u64,
     pub(crate) engine: core_engine::CoreEngine,
+    #[cfg(any(exact_page, not(exact_core_product)))]
+    host_watch: bool,
     #[cfg(exact_native)]
     shown_identity: exact_engine_api::ShownIdentity,
     loader: Loader<<ActiveEngine as Engine>::Capability>,
@@ -233,6 +235,8 @@ pub struct Session {
 /// Optional inputs owned or borrowed by one attempt to open a session.
 #[derive(Default)]
 pub struct BootInputs<'a> {
+    /// Immutable native device identity, sampled before opening any route.
+    pub is_watch: bool,
     #[cfg(exact_material_type)]
     pub material: Option<exact_core::style_ir::BodyFont>,
     pub kept: Option<&'a [u8]>,
@@ -349,6 +353,8 @@ impl Session {
         inputs: BootInputs<'_>,
     ) -> Result<Self, String> {
         let BootInputs { kept, ibc, .. } = inputs;
+        #[cfg(any(exact_page, not(exact_core_product)))]
+        engine.set_host_platform(inputs.is_watch.then_some("wearos"));
         #[cfg(any(exact_wall_clock, not(exact_core_product)))]
         let wall_clock = wall_clock::launch_facts(&mut engine, inputs.wall_clock);
         #[cfg(exact_material_type)]
@@ -376,6 +382,10 @@ impl Session {
             #[cfg(any(exact_wall_clock, not(exact_core_product)))]
             wall_clock,
         );
+        #[cfg(any(exact_page, not(exact_core_product)))]
+        {
+            out.host_watch = inputs.is_watch;
+        }
         #[cfg(feature = "ibex-carrier")]
         {
             out.ibex = carrier;
@@ -416,6 +426,8 @@ impl Session {
         });
         Self {
             engine,
+            #[cfg(any(exact_page, not(exact_core_product)))]
+            host_watch: false,
             #[cfg(exact_native)]
             shown_identity,
             loader: Loader::new(BODY_CEILING),

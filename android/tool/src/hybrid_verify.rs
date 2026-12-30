@@ -720,6 +720,93 @@ pub fn verify_gradle_reference_payload(apk: &Path, host: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Standard AGP Wear host product payload audit, bound to actual declared product identity.
+/// The older reference-only verifier above remains unchanged.
+pub fn verify_gradle_product_payload(apk: &Path, host: &Path, app: &Path) -> Result<()> {
+    let bound = crate::gradle_host_identity::bind(host, app)?;
+    let bytes = fs::read(apk).map_err(|e| format!("read APK: {e}"))?;
+    let dir = hybrid_directory(Cursor::new(&bytes))?;
+    let block = dir.signature(&bytes).ok_or("missing APK signature block")?;
+    let mut resources = native_views::resources::Receipt::default();
+    let mut seen = HashSet::new();
+    let mut dex_entries = Vec::new();
+    let native_name = bound.abi.hybrid_library();
+    for item in dir.entries(&bytes, Some((block, "AGP APK ZIP data descriptors refused")), INVALID_ZIP) {
+        let item = item?;
+        if !seen.insert(item.name) { bail!("duplicate AGP product entry {}", item.name); }
+        if let Some(expected) = bound.assets.get(item.name) {
+            item.require_stored("AGP noCompress host asset")?;
+            if item.data != expected.as_slice() { bail!("actual host product asset mismatch {}", item.name); }
+        } else if item.name == "resources.arsc" || item.name.starts_with("res/") {
+            if item.name == "resources.arsc" { item.require_stored("AGP stored resource table")?; }
+            resources.record_gradle_optimized(&item)?;
+        } else if let Some(index) = dex_entry_index(item.name) {
+            item.require_stored("AGP noCompress dex")?;
+            dex_entries.push((index, item.data));
+        } else if item.name.starts_with("lib/") {
+            item.require_stored("AGP uncompressed native ELF")?;
+            elf_for_abi(item.data, bound.abi)?;
+            if item.name == native_name {
+                if item.data != bound.native.as_slice() { bail!("actual exported Exact ELF changed"); }
+            } else if bound.sdk_native.get(item.name).is_none_or(|sha| crate::gradle_host_identity::digest(item.data) != *sha) {
+                bail!("unexpected or mismatched admitted SDK native payload {}", item.name);
+            }
+        } else if item.name == "assets/dexopt/baseline.prof" || item.name == "assets/dexopt/baseline.profm" {
+            if item.data.is_empty() { bail!("empty actual AGP baseline profile"); }
+        } else if item.name.starts_with("assets/") {
+            bail!("unadmitted product asset {}", item.name);
+        }
+    }
+    for name in bound.assets.keys().chain(bound.sdk_native.keys()).map(String::as_str)
+        .chain(["AndroidManifest.xml", "resources.arsc", native_name,
+            "assets/dexopt/baseline.prof", "assets/dexopt/baseline.profm"])
+    {
+        if !seen.contains(name) { bail!("missing actual AGP product member {name}"); }
+    }
+    let asset = |name: &str| bound.assets.get(name).map(Vec::as_slice).ok_or_else(|| format!("required product asset missing {name}"));
+    let plan = exact_plan::Plan::decode(asset(HYBRID_PLAN)?).map_err(|e| e.to_string())?;
+    let root = app.canonicalize().map_err(|e| e.to_string())?;
+    let expected_release = local::release(&root, &plan, Target::Android)?
+        .ok_or("actual product missing resolved Android provider release")?;
+    if expected_release.as_slice() != asset(MODULES)? {
+        bail!("actual product module release differs from source");
+    }
+    resources.verify(Some(asset(INVENTORY)?), Some(asset(MODULES)?))?;
+    order_dex(&mut dex_entries)?;
+    let mut classes = HashSet::new();
+    for (_, dex) in dex_entries { game::collect_dex_classes(dex, &mut classes)?; }
+    native_views::check_release_class(&classes, Some(asset(MODULES)?), Some(asset(INVENTORY)?))?;
+    for class in [HYBRID_ACTIVITY, NATIVE_VIEW_ENTRY_CLASS, "exact.android.ExactApplication", crate::gradle_host_identity::STOCK_FACTORY] {
+        if !classes.contains(class) { bail!("missing required actual product DEX class {class}"); }
+    }
+    let needs_ibc = exact_core_plan::has_app_sources(&plan);
+    if needs_ibc {
+        let ibc = asset(HYBRID_IBC)?;
+        exact_js_ibex::verify_ibc_bytes(ibc).map_err(|e| format!("actual product Ibex: {e}"))?;
+        exact_js_ibex::IbexAppCarrier::verify_plan_exports(&plan, ibc).map_err(|e| format!("actual product Ibex exports: {e}"))?;
+        if !classes.contains(IBEX_NATIVE_CLASS) { bail!("actual product Ibex native class missing"); }
+    } else if bound.assets.contains_key(HYBRID_IBC) {
+        bail!("actual product has Ibex without declared sources");
+    }
+    let sdk = crate::sdk::Sdk::for_verification_abi(None, bound.abi)?;
+    let (badge, tree) = verify::inspect(&sdk, apk)?;
+    launchable(&badge, &bound.identity.application_id, bound.identity.min_sdk, bound.identity.target_sdk, HYBRID_ACTIVITY)?;
+    verify::native_extraction(&tree)?;
+    check_cleartext(&tree, false)?;
+    if !badge.lines().any(|line| line == "uses-feature: name='android.hardware.type.watch'")
+        || !badge.lines().any(|line| line == format!("native-code: '{}'", bound.identity.abi))
+    { bail!("actual product must declare Wear hardware and exactly the admitted single ABI"); }
+    let native_path = host.join(native_name);
+    let symbols = run(sdk.command(&sdk.nm).args(["--dynamic", "--defined-only"]).arg(&native_path), "verify product native exports")?;
+    let exports: HashSet<_> = verify::export_names(&symbols).collect();
+    if !exports.contains(NATIVE_VIEW_CAPABILITY_SYMBOL) { bail!("actual product missing native view host capability JNI"); }
+    if needs_ibc && (!exports.contains(IBEX_NATIVE_STANDALONE_EXPORT)
+        || (exports.contains(NATIVE_IN_APP_EXPORT) && !exports.contains(IBEX_NATIVE_IN_APP_EXPORT))) {
+        bail!("actual product missing admitted Ibex JNI exports");
+    }
+    Ok(())
+}
+
 /// Verify a hybrid or embedded-world APK end to end using live SDK tools.
 pub fn verify_hybrid_apk(options: &HybridVerifyOptions) -> Result<HybridSizes> {
     let expected = resolve_expectations(options)?;

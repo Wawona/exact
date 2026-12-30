@@ -30,7 +30,7 @@ internal fun createWithWallClock(
     val version = context?.let { installedVersion(it) }
     val created = WallClockNative.create(
         plan, sharedApp, sid, primary, rooted, initialUrl, savedNav, kept, ibc,
-        window.width, window.height, window.font, window.top, window.right, window.bottom, window.left,
+        context?.isWearDevice() == true, window.width, window.height, window.font, window.top, window.right, window.bottom, window.left,
         measurer, waker, clock.epochMs, clock.utcOffsetMinutes, clock.timeZone, clock.locale, clock.formatLocale,
         version?.first, version?.second,
     )
@@ -42,7 +42,7 @@ internal object WallClockNative {
     @JvmStatic external fun create(
         plan: ByteArray, sharedApp: Long, sid: Long, primary: Boolean, rooted: Boolean,
         initialUrl: String, savedNav: ByteArray?, kept: ByteArray?, ibc: ByteArray?,
-        width: Float, height: Float, font: WindowFont, top: Float, right: Float, bottom: Float, left: Float,
+        isWatch: Boolean, width: Float, height: Float, font: WindowFont, top: Float, right: Float, bottom: Float, left: Float,
         measurer: TextMeasurer, waker: AuthFenceWaker,
         epochMs: Double, utcOffsetMinutes: Double, timeZone: String, locale: String, formatLocale: String,
         version: String?, build: String?,

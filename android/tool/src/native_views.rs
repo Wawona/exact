@@ -296,15 +296,24 @@ fn stage_hybrid_impl(
     let has_account = plan.account_call().is_some();
     let folds = needs_window_extensions(plan);
     let needs_activity = orientation.is_some() || open_url.is_some() || folds;
+    // Shared split-route metadata opts normal Android into optional Window
+    // Extensions. Wear remains compact/single-screen; the strict AGP
+    // manifest policy already admits precisely these nonrequired libraries.
+    // It does NOT admit launch intents, external URL or orientation changes.
+    let wear = config["host"]["android"]["wear"].as_bool() == Some(true);
+    let unadmitted_activity = orientation.is_some() || open_url.is_some() || (folds && !wear);
     if gradle_sources_only
         && (!has_views
             || packages.len() != 1
             || !has_local
             || has_account
-            || needs_activity
+            || unadmitted_activity
             || !routes.is_empty())
     {
-        bail!("Gradle provider-source diagnostics require one local view-only module");
+        bail!(
+            "Gradle provider-source diagnostics require one local view-only module: views={has_views}, extensions={packages:?}, local={has_local}, account={has_account}, orientation={}, urls={}, split_metadata={folds}, wear={wear}, inbound_routes={}",
+            orientation.is_some(), open_url.is_some(), routes.len()
+        );
     }
     if !has_account && !has_views && !has_local && routes.is_empty() && !needs_activity {
         return Ok((0, min_sdk));
@@ -361,14 +370,22 @@ fn stage_hybrid_impl(
             let android = module.join("android");
             let sdk = android.join("SDK");
             let inputs = local::inputs(&root, id)?;
-            if !inputs.iter().any(|p| p.starts_with(&sdk))
-                || inputs.iter().any(|p| {
-                    p.parent() == Some(android.as_path())
-                        && p.extension().is_some_and(|ext| ext != "kt")
-                })
-            {
+            let local_sdk = inputs.iter().any(|p| p.starts_with(&sdk));
+            let direct_runtime = inputs.iter().any(|p| {
+                p.parent() == Some(android.as_path())
+                    && p.extension().is_some_and(|ext| ext != "kt")
+            });
+            // A view-only Kotlin adapter can consume the host-owned Wear
+            // stock SDK without owning another module's Gradle closure.
+            // The external host SDK remains unadmitted until the independent
+            // export identity, merged manifest, closure and APK verification.
+            let host_wear_adapter = config["host"]["android"]["wear"].as_bool() == Some(true)
+                && !local_sdk
+                && inputs.iter().filter(|p| p.starts_with(&android))
+                    .all(|p| p.extension().is_some_and(|ext| ext == "kt"));
+            if direct_runtime || (!local_sdk && !host_wear_adapter) {
                 bail!(
-                    "Gradle provider-source diagnostics require an SDK and no direct runtime artifacts"
+                    "Gradle provider-source diagnostics require an SDK or a Wear host Kotlin adapter and no direct runtime artifacts"
                 );
             }
             Vec::new()

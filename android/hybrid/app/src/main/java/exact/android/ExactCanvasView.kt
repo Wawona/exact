@@ -39,6 +39,43 @@ class ExactCanvasView(
 ) : ViewGroup(context) {
     private val density = resources.displayMetrics.density
     private val symbols = ExactSymbolRenderer()
+    private val wearSymbolAdmission = android.util.LruCache<String, Boolean>(128)
+
+    internal fun wearCanPaintSymbol(symbol: WearCatalogProjection.Symbol): Boolean {
+        if (!symbol.spec.startsWith("exact-vec:") || symbol.widthDp <= 0f || symbol.heightDp <= 0f ||
+            !symbol.widthDp.isFinite() || !symbol.heightDp.isFinite()) return false
+        val tint = symbol.tint ?: ink()
+        if ((tint ushr 24) == 0) return false
+        val key = "${symbol.spec}:$tint"
+        wearSymbolAdmission.get(key)?.let { return it }
+        val probe = android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888)
+        val valid = try {
+            symbols.draw(Canvas(probe), symbol.spec, tint, 32f, 32f)
+            val pixels = IntArray(1024)
+            probe.getPixels(pixels, 0,32,0,0,32,32)
+            pixels.any { (it ushr 24) != 0 }
+        } catch (_: IllegalArgumentException) { false } finally { probe.recycle() }
+        wearSymbolAdmission.put(key, valid)
+        return valid
+    }
+
+    internal fun wearSymbolDrawable(symbol: WearCatalogProjection.Symbol): android.graphics.drawable.Drawable {
+        check(wearCanPaintSymbol(symbol))
+        return object : android.graphics.drawable.Drawable() {
+            override fun draw(canvas: Canvas) {
+                canvas.save()
+                canvas.translate(bounds.left.toFloat(), bounds.top.toFloat())
+                symbols.draw(canvas, symbol.spec, symbol.tint ?: ink(), bounds.width().toFloat(), bounds.height().toFloat())
+                canvas.restore()
+            }
+            override fun setAlpha(alpha: Int) {}
+            override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {}
+            @Suppress("DEPRECATION")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
+    }
+
+
     internal fun releaseSettlement(id: Int, wireKind: Int) = gestures.releaseSettlement(id, wireKind)
     internal fun gestureTransform(id: Int): GestureController.TransformState? = gestures.transformFor(id)
     internal fun hasActiveGestureTransforms(): Boolean = gestures.hasActiveTransforms()
@@ -779,6 +816,7 @@ class ExactCanvasView(
         allowDialogRoot: Boolean = false,
         suppressVideoPunch: Boolean = false,
     ) {
+        if (scene.wearCatalogOwnership.owns(node.id)) return
         val pbFrame = if (ExactPredictiveBack.ENABLED) drawPbFrame else null
         val pb = if (ExactPredictiveBack.ENABLED && pbFrame != null) predictiveBack else null
         val isIncomingPreview = ExactPredictiveBack.ENABLED && pb != null && pb.isIncomingNode(node.id)
@@ -1115,7 +1153,7 @@ class ExactCanvasView(
         if (!nativeViewsEnabled || density <= 0f) return false
         if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) return false
         val hits = hitTest(event.x / density, event.y / density)
-        return hits.nativeViewId == 0 && hits.hitAny
+        return !hits.nativeCatalogOwned && hits.nativeViewId == 0 && hits.hitAny
     }
 
     override fun dispatchHoverEvent(event: MotionEvent): Boolean {
@@ -1145,10 +1183,18 @@ class ExactCanvasView(
         velocityTracker = null
     }
 
+    internal fun dispatchWearCatalogRotary(event: MotionEvent): Boolean = withWearScrollHandoff { onGenericMotionEvent(event) }
+
+    private inline fun <T> withWearScrollHandoff(body: () -> T): T {
+        val old = handlingNativeHandoff
+        handlingNativeHandoff = true
+        return try { body() } finally { handlingNativeHandoff = old }
+    }
+
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         // A watch's crown/bezel is native rotary input, not a pointer drag.
         // Do not intercept phone mouse scrolling or a focused native child.
-        if (context.isWearDevice() && isFocused &&
+        if (context.isWearDevice() && (isFocused || handlingNativeHandoff) &&
             event.actionMasked == MotionEvent.ACTION_SCROLL &&
             event.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER) &&
             !dragging && velocityTracker == null
@@ -1219,7 +1265,7 @@ class ExactCanvasView(
                 val hitX = event.x / density
                 val hitY = event.y / density
                 val hits = fieldHit ?: hitTest(hitX, hitY)
-                if ((nativeViewsEnabled || EXACT_VIDEO_CONTROLS_ENABLED) && !handlingNativeHandoff && hits.nativeViewId != 0) {
+                if ((hits.nativeCatalogOwned && !handlingNativeHandoff) || ((nativeViewsEnabled || EXACT_VIDEO_CONTROLS_ENABLED) && !handlingNativeHandoff && hits.nativeViewId != 0)) {
                     downTargetId = 0
                     downTargetGen = 0
                     activeScrollId = 0
@@ -1410,6 +1456,7 @@ class ExactCanvasView(
             yDp,
             nativeViewsEnabled,
             gestures.hiddenReorderRowId,
+            nativeCatalogScrollHandoff = handlingNativeHandoff,
         )
 
     fun enableImmediateLiveAnnouncements() = ax.enableImmediateLiveAnnouncements()
@@ -1427,6 +1474,7 @@ class ExactCanvasView(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw || h != oldh) scene.wearCatalogOwnership.detach()
         if (ExactPredictiveBack.ENABLED && (w != oldw || h != oldh)) {
             pbRender?.discardExitSnapshot()
             if (predictiveBack?.isActive == true) notifyPredictiveBackTransform()
@@ -1448,6 +1496,7 @@ class ExactCanvasView(
     }
 
     override fun onDetachedFromWindow() {
+        scene.wearCatalogOwnership.detach()
         if (LIST_PLACEMENT) cancelActiveInteractionForPredictiveBack()
         if (ExactPredictiveBack.ENABLED) cancelPredictiveBackImmediate(clearGestureFence = true)
         clearPressRipple()

@@ -1495,3 +1495,54 @@ component App:
         assert_eq!(sess.back_top_visit(), Some(detail_visit));
     }
 }
+
+// A device's typed host identity must exist before the first route and IBC
+// carrier, not depend on an Activity focus callback racing a worker boot.
+#[test]
+fn native_watch_identity_is_fixed_before_initial_route() {
+    let src = r##"
+type DevicePage = {
+  platform: string,
+}
+component App:
+  resource page = exactPage() as shape DevicePage
+  view:
+    column width="100%" height="100%":
+      if page.platform == "wearos":
+        text "NATIVE-WATCH-FIRST"
+      else:
+        text "OTHER-HOST-FIRST"
+"##;
+    let plan = contract::compile(src).unwrap().encode();
+    // Identical narrow viewport for both cases: geometry never spoofs identity.
+    let viewport = Viewport { width: 160., height: 160., font: 14. };
+    let app = crate::window::AndroidApp::from_bytes(&plan).unwrap();
+    for is_watch in [true, false] {
+        for in_app in [true, false] {
+            let inputs = BootInputs { is_watch, ..Default::default() };
+            let mut session = if in_app {
+                Session::new_in_app_with_hook(
+                    &app, 7, true, false, "/", None, inputs, viewport,
+                    SafeAreaInsets::default(), FixedMeasure, || {}, |_| Ok(()),
+                ).unwrap()
+            } else {
+                Session::boot_with_inputs(&plan, 7, viewport, SafeAreaInsets::default(),
+                    FixedMeasure, inputs).unwrap()
+            };
+            let expected: &[u8] = if is_watch { b"NATIVE-WATCH-FIRST" } else { b"OTHER-HOST-FIRST" };
+            let wrong: &[u8] = if is_watch { b"OTHER-HOST-FIRST" } else { b"NATIVE-WATCH-FIRST" };
+            let initial = session.take_and_acknowledge_delta().expect("first presented revision");
+            assert!(initial.windows(expected.len()).any(|w| w == expected), "wrong typed identity on first frame: watch={is_watch}, in_app={in_app}");
+            assert!(!initial.windows(wrong.len()).any(|w| w == wrong), "wrong host branch painted");
+            assert!(!session.set_platform_watch(!is_watch, 20), "late identity change must be refused");
+            assert_eq!(session.host_watch, is_watch);
+            let _ = session.set_window_visibility(true,false,25);
+            assert!(!session.set_platform_watch(!is_watch, 30));
+            assert_eq!(session.host_watch, is_watch);
+            assert!(session.open_url_at("/", 40));
+            if let Some(delta) = session.take_and_acknowledge_delta() {
+                assert!(!delta.windows(wrong.len()).any(|w| w == wrong), "late identity override leaked");
+            }
+        }
+    }
+}

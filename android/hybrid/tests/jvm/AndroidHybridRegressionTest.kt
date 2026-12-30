@@ -60,6 +60,7 @@ object AndroidHybridRegressionTest {
         testVectorIconReuse()
         testRoundedBoxClips()
         WearViewportTest.run()
+        WearCatalogOwnershipTest.run()
         val raw = "demo://open/a?token=+&next=%2F#é"
         val template = "/inbox?received=%s"
         requireHybridEquals(

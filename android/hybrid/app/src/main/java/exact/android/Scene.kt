@@ -300,6 +300,7 @@ class SceneState : PlacementOwner() {
     var generation: Int = 0
     var roots: IntArray = SceneNode.EMPTY_INTS
     val nodes = HashMap<Int, SceneNode>(512)
+    internal val wearCatalogOwnership = WearCatalogOwnership(this)
     val imageNodesByUrl = HashMap<String, MutableSet<Int>>(128)
     val editableIds = HashSet<Int>(8)
     internal var autofocusRequests: ArrayList<Int>? = null
@@ -407,6 +408,7 @@ class SceneState : PlacementOwner() {
     }
 
     private fun clearNodes(hardReset: Boolean) {
+        wearCatalogOwnership.detach()
         autofocusRequests = null
         for (old in nodes.values) recycleNode(old)
         nodes.clear()

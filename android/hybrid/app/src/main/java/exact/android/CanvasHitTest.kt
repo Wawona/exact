@@ -19,6 +19,8 @@ internal data class CanvasHitResult(
     val gestures: ArrayList<Int> = ArrayList(4),
 ) {
     var nativeViewId: Int = 0
+    var nativeCatalogOwned: Boolean = false
+    var scrollOnlyHandoff: Boolean = false
     var videoTap: VideoTouch? = null
     var hitAny: Boolean = false
 
@@ -38,7 +40,7 @@ internal data class CanvasHitResult(
     private val candidates = ArrayList<Candidate>(2)
 
     // The hit unwinds from child to parent. An outer policy cannot revoke an inner pan.
-    fun include(node: SceneNode) {
+    fun include(node: SceneNode, scrollOnly: Boolean = false) {
         val touch = node.motion?.touch ?: 0
         axes = axes and when (touch) {
             1 -> 0
@@ -46,7 +48,7 @@ internal data class CanvasHitResult(
             3 -> ExactCanvasView.SCROLL_AXIS_Y
             else -> 3
         }
-        if (node.hasGesture || node.isReorderHandle) gestures.add(node.id)
+        if (!scrollOnly && (node.hasGesture || node.isReorderHandle)) gestures.add(node.id)
         if (!node.isScrollable || axes == 0) return
         if (axes == ExactCanvasView.SCROLL_AXIS_X && !node.canScrollX) return
         if (axes == ExactCanvasView.SCROLL_AXIS_Y && !node.canScrollY) return
@@ -101,8 +103,9 @@ internal fun hitTestScene(
     yDp: Float,
     nativeViewsEnabled: Boolean = EXACT_NATIVE_VIEWS_ENABLED && scene.trackNativeViews,
     hiddenReorderRowId: Int = 0,
+    nativeCatalogScrollHandoff: Boolean = false,
 ): CanvasHitResult {
-    val result = CanvasHitResult()
+    val result = CanvasHitResult().apply { scrollOnlyHandoff = nativeCatalogScrollHandoff }
     val hasActiveModal = scene.hasActiveModalEntry()
     if (renderRootOverride != 0) {
         val root = scene.nodes[renderRootOverride]
@@ -208,6 +211,13 @@ private fun hitTestNode(
     }
     if (column != null && (nx > column.colW || (EXACT_NATIVE_VIEWS_ENABLED && (nx < 0f || ny < 0f)))) return false
 
+    if (scene.wearCatalogOwnership.owns(node.id)) {
+        if (!inside) return false
+        out.nativeCatalogOwned = true
+        out.hitAny = true
+        if (out.scrollOnlyHandoff) out.include(node, scrollOnly = true)
+        return true
+    }
     val childX = if (node.isScrollable) nx + node.scrollX else nx
     val scrollY = if (node.isScrollable) scene.shownScrollY(node) else 0f
     val childY = ny + scrollY
@@ -233,8 +243,8 @@ private fun hitTestNode(
                 hiddenReorderRowId = hiddenReorderRowId,
             )
         ) {
-            if (!node.inert) {
-                out.include(node)
+            if (!node.inert && (!out.nativeCatalogOwned || out.scrollOnlyHandoff)) {
+                out.include(node, scrollOnly = out.nativeCatalogOwned)
                 if (inside && out.pressableId == 0 && node.isPressable && !node.isDisabled && !node.isPointerNone) {
                     out.press(node, sx, sy, nx, ny, effH)
                 }

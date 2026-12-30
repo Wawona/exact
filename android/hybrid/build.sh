@@ -210,8 +210,38 @@ host_tool exact-android-tool \
 
 world_crate=$(awk -F= '$1=="world_package"{print $2}' "$stage/world-table.meta")
 world_game=$(awk -F= '$1=="world_stem"{print $2}' "$stage/world-table.meta")
-if [ -n "$gradle_host_export" ] && { [ -n "$world_game" ] || [ "$pkg" != dev.exact.wearmaterialreference ]; }; then
-    echo "Gradle host export currently only admits the exact Wear reference diagnostic" >&2; exit 2
+if [ -n "$gradle_host_export" ] && [ -n "$world_game" ]; then
+    echo "Gradle Wear host export does not admit worlds" >&2; exit 2
+fi
+if [ -n "$gradle_host_export" ] && [ "$pkg" != dev.exact.wearmaterialreference ]; then
+    # Generic product export has its own fail-closed stock host SDK identity.
+    python3 - "$app_dir/app.json" "$pkg" "$gradle_sdk_input" <<'PYEOF'
+import hashlib, io, json, pathlib, sys, zipfile
+def require(condition, message):
+    if not condition: raise SystemExit(message)
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
+android = manifest.get("host", {}).get("android", {})
+contract_id = manifest.get("app", {}).get("id")
+require(isinstance(contract_id, str) and contract_id, "missing product app.id")
+require(android.get("wear") is True, "host.android.wear must be true")
+require(android.get("applicationId", contract_id.replace("-", "_")) == sys.argv[2], "canonical app identity mismatch")
+root = pathlib.Path(sys.argv[3])
+closure = (root / "artifacts.tsv").read_bytes()
+identity = json.loads((root / "host-stock-sdk.json").read_text())
+factory = "exact.wear.material3.ExactWearStockRendererFactoryImpl"
+require(set(identity) == {"format", "capability", "factory", "sdkArtifactSha256", "closureSha256"}, "bad stock SDK identity schema")
+require(identity["format"] == 1 and identity["capability"] == "wear-material3" and identity["factory"] == factory, "wrong stock SDK capability/factory")
+require(hashlib.sha256(closure).hexdigest() == identity["closureSha256"], "stale stock SDK closure")
+digest = identity["sdkArtifactSha256"]
+require(len(digest) == 64 and all(c in "0123456789abcdef" for c in digest), "invalid stock SDK digest")
+require(sum(line.split("\t")[1:] == [digest,"aar"] for line in closure.decode().splitlines()) == 1, "stock SDK absent from exact closure")
+archive = root / "artifacts" / (digest + ".aar")
+require(not archive.is_symlink() and hashlib.sha256(archive.read_bytes()).hexdigest() == digest, "wrong stock SDK archive")
+with zipfile.ZipFile(archive) as aar, zipfile.ZipFile(io.BytesIO(aar.read("classes.jar"))) as classes:
+    require(factory.replace(".", "/") + ".class" in classes.namelist(), "stock factory class missing")
+    require("exact/wear/material3/WearMaterialScreen.class" not in classes.namelist(), "reference screen is not a product host")
+    require("exact/android/NativeWearCatalogContentKt.class" not in classes.namelist(), "parallel list renderer refused")
+PYEOF
 fi
 if [ "$abi" != arm64-v8a ] && [ -n "$world_game" ]; then
     echo "x86_64 world packages are not yet supported" >&2; exit 2
@@ -395,8 +425,12 @@ if [ -n "$gradle_host_export" ]; then
     done
     "$sdk/cmdline-tools/latest/bin/apkanalyzer" manifest print "$gradle_binding_input/processed-resources.ap_" > "$nv_stage/merged-manifest.xml"
     cmp "$nv_stage/merged-manifest.xml" "$gradle_binding_input/merged-manifest.xml"
-    java "$root/android/gradle-sdk-packager/tests/VerifyWearFixtureManifest.java" "$nv_stage/merged-manifest.xml" --exact-reference
-    java "$root/android/gradle-sdk-packager/tests/GradleProviderClasspath.java" "$gradle_sdk_input" "$nv_stage/src" "$kotlin_stdlib"
+    if [ "$pkg" = dev.exact.wearmaterialreference ]; then
+        java "$root/android/gradle-sdk-packager/tests/VerifyWearFixtureManifest.java" "$nv_stage/merged-manifest.xml" --exact-reference
+    else
+        java "$root/android/gradle-sdk-packager/tests/VerifyWearFixtureManifest.java" "$nv_stage/merged-manifest.xml" --exact-product "$pkg"
+    fi
+    java "$root/android/gradle-sdk-packager/tests/GradleProviderClasspath.java" "$gradle_sdk_input" "$nv_stage/src" "$kotlin_stdlib" "$abi"
 else
     EXACT_AAPT2="$build_tools/aapt2" EXACT_ANDROID_JAR="$android_jar" EXACT_ANDROID_PACKAGE="$pkg" \
         KOTLIN_STDLIB="$kotlin_stdlib" host_tool exact-android-tool \
@@ -954,8 +988,10 @@ for f in "$root"/android/hybrid/app/src/main/java/exact/android/*.kt; do
     if [ "$has_local_calls" = 1 ] && [ "$base" = ExactLocalCallsStub.kt ]; then
         continue
     fi
-    if [ "$has_native_views" = "1" ] && [ "$base" = "ExactNativeViewHostStub.kt" ]; then
-        continue
+    if [ "$has_native_views" = "1" ]; then
+        case "$base" in
+            ExactNativeViewHostStub.kt|WearStockCatalogHostStub.kt) continue ;;
+        esac
     fi
     set -- "$@" "$f"
 done
@@ -1340,6 +1376,26 @@ else
         cp "$nv_stage/src/AndroidManifest.unmerged.xml" "$export_stage/"
         cp "$nv_stage/merged-manifest.xml" "$export_stage/"
         cp "$gradle_sdk_input/artifacts.tsv" "$export_stage/required-sdk-artifacts.tsv"
+        if [ "$pkg" != dev.exact.wearmaterialreference ]; then
+            cp "$nv_stage/src/sdk-native-libs.tsv" "$export_stage/"
+            cp "$gradle_sdk_input/host-stock-sdk.json" "$export_stage/"
+            python3 - "$app_dir/app.json" "$pkg" "$abi" "$api_level" "$export_stage" <<'PYEOF'
+import hashlib, json, pathlib, sys
+manifest_path, package, abi, minimum, export = sys.argv[1:]
+root = pathlib.Path(export)
+manifest_bytes = pathlib.Path(manifest_path).read_bytes()
+manifest = json.loads(manifest_bytes)
+sha = lambda name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+identity = dict(format=1, contractAppId=manifest["app"]["id"], applicationId=package,
+    abi=abi, minSdk=int(minimum), targetSdk=36, wear=True,
+    manifestSha256=hashlib.sha256(manifest_bytes).hexdigest(),
+    planSha256=sha("assets/app.plan"), modulesSha256=sha("assets/ExactModules.json"),
+    resourcesSha256=sha("assets/ExactResources.json"), sdkClosureSha256=sha("required-sdk-artifacts.tsv"),
+    sdkNativeSha256=sha("sdk-native-libs.tsv"),
+    stockFactory="exact.wear.material3.ExactWearStockRendererFactoryImpl")
+(root / "ExactHostIdentity.json").write_text(json.dumps(identity, sort_keys=True) + "\n")
+PYEOF
+        fi
         printf 'host-native-link=verified; host-Kotlin-compile=verified; provider-Kotlin-compile=verified; package=not-run; runtime=not-run\n' > "$export_stage/UNPACKAGED-HOST"
         (cd "$export_stage" && find . -type f ! -name sha256.txt -print0 | sort -z | xargs -0 sha256sum > sha256.txt)
         mv "$export_stage" "$gradle_host_export"

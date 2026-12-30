@@ -750,7 +750,7 @@ internal class CanvasAccessibility(
         hasActiveModal: Boolean,
         allowDialogRoot: Boolean = false,
     ) {
-        if (node.isCovered || (node.isDialogRoot && !allowDialogRoot) || node.isAxHidden || node.id == gestures.hiddenReorderRowId) return
+        if (scene.wearCatalogOwnership.owns(node.id) || node.isCovered || (node.isDialogRoot && !allowDialogRoot) || node.isAxHidden || node.id == gestures.hiddenReorderRowId) return
         if (node.inert && !hasActiveModal) return
         val gt = gestures.transformFor(node.id)
         if (EXACT_NATIVE_VIEWS_ENABLED && gt != null && gt.scale <= 0f) return
@@ -1074,7 +1074,7 @@ internal class CanvasAccessibility(
     private fun exposed(virtualViewId: Int): SceneNode? {
         if (virtualViewId == HOST_VIEW_ID || !isSurfaceExposed()) return null
         refresh()
-        if (!absRects.containsKey(virtualViewId)) return null
+        if (scene.wearCatalogOwnership.owns(virtualViewId) || !absRects.containsKey(virtualViewId)) return null
         val node = scene.nodes[virtualViewId] ?: return null
         return if (node.inert) null else node
     }
@@ -1342,7 +1342,7 @@ internal class CanvasAccessibility(
                     hasActiveModal = hasActiveModal,
                     allowDialogRoot = true,
                 )
-                return if (hit == OPAQUE_BARRIER_SENTINEL) HOST_VIEW_ID else hit
+                return if (hit == OPAQUE_BARRIER_SENTINEL || hit == NATIVE_VIEW_PASSTHROUGH_SENTINEL) HOST_VIEW_ID else hit
             }
             for (i in scene.roots.size - 1 downTo 0) {
                 val root = scene.nodes[scene.roots[i]] ?: continue
@@ -1362,7 +1362,7 @@ internal class CanvasAccessibility(
                     hiddenReorderRowId,
                     hasActiveModal = hasActiveModal,
                 )
-                if (hit == OPAQUE_BARRIER_SENTINEL) return HOST_VIEW_ID
+                if (hit == OPAQUE_BARRIER_SENTINEL || hit == NATIVE_VIEW_PASSTHROUGH_SENTINEL) return HOST_VIEW_ID
                 if (hit != HOST_VIEW_ID) return hit
             }
             return HOST_VIEW_ID
@@ -1417,6 +1417,9 @@ internal class CanvasAccessibility(
                 return HOST_VIEW_ID
             }
 
+            if (scene.wearCatalogOwnership.owns(node.id)) {
+                return if (inOwnBounds) NATIVE_VIEW_PASSTHROUGH_SENTINEL else HOST_VIEW_ID
+            }
             var nextL = ownL
             var nextT = ownT
             var nextR = ownR

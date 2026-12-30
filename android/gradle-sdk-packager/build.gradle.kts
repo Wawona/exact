@@ -3,6 +3,7 @@ import java.util.zip.ZipFile
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Properties
+import groovy.json.JsonSlurper
 
 plugins { id("com.android.application") version "9.1.0" }
 
@@ -57,7 +58,7 @@ require(input("artifacts").listFiles()?.sortedBy { it.name } == artifacts.sorted
 // closure. Bind all actual output bytes before allowing AGP consumption.
 val hostRoot = providers.gradleProperty("exactHostInput").orNull?.let { file(it).canonicalFile }
 val hostJars = hostRoot?.let { host ->
-    require(host.isDirectory && appId == "dev.exact.wearmaterialreference" && abi == "x86_64")
+    require(host.isDirectory && abi == "x86_64")
     require(host.resolve("UNPACKAGED-HOST").readText().contains("package=not-run; runtime=not-run"))
     require(host.resolve("required-sdk-artifacts.tsv").readBytes().contentEquals(input("artifacts.tsv").readBytes()))
     val rows = host.resolve("sha256.txt").readLines().associate { line ->
@@ -79,7 +80,36 @@ val hostJars = hostRoot?.let { host ->
     }
     require(setOf("app-classes.jar", "app-modules.jar", "assets/app.plan",
         "assets/ExactModules.json", "assets/ExactResources.json",
-        "lib/x86_64/libexact_android.so").all { it in rows })
+        "lib/$abi/libexact_android.so").all { it in rows })
+    val identityFile = host.resolve("ExactHostIdentity.json")
+    if (!identityFile.exists()) {
+        // Historical paired reference receipt only. Generic products must
+        // bring a complete immutable host identity, not override package ID.
+        require(appId == "dev.exact.wearmaterialreference") { "reference-only host receipt cannot admit another product" }
+    } else {
+        require(appId != "dev.exact.wearmaterialreference")
+        val identity = JsonSlurper().parse(identityFile) as Map<*, *>
+        val manifestInput = input("app.json")
+        require(manifestInput.isFile && !Files.isSymbolicLink(manifestInput.toPath()))
+        val manifest = JsonSlurper().parse(manifestInput) as Map<*, *>
+        val contractApp = manifest["app"] as Map<*, *>
+        val androidHost = (manifest["host"] as Map<*, *>)["android"] as Map<*, *>
+        val effective = androidHost["applicationId"] ?: (contractApp["id"] as String).replace('-', '_')
+        require(identity["format"] == 1 && identity["wear"] == true && androidHost["wear"] == true)
+        require(identity["contractAppId"] == contractApp["id"] && identity["applicationId"] == appId && effective == appId)
+        require(identity["abi"] == abi && identity["minSdk"] == min && identity["targetSdk"] == target)
+        require(identity["manifestSha256"] == sha(manifestInput))
+        require(identity["stockFactory"] == "exact.wear.material3.ExactWearStockRendererFactoryImpl")
+        require(identity["planSha256"] == rows["assets/app.plan"] && identity["modulesSha256"] == rows["assets/ExactModules.json"] &&
+            identity["resourcesSha256"] == rows["assets/ExactResources.json"] &&
+            identity["sdkClosureSha256"] == rows["required-sdk-artifacts.tsv"] &&
+            identity["sdkNativeSha256"] == rows["sdk-native-libs.tsv"])
+        require(host.resolve("host-stock-sdk.json").readBytes().contentEquals(input("host-stock-sdk.json").readBytes()))
+        val stock = JsonSlurper().parse(host.resolve("host-stock-sdk.json")) as Map<*, *>
+        require(stock["format"] == 1 && stock["capability"] == "wear-material3" && stock["factory"] == identity["stockFactory"] &&
+            stock["closureSha256"] == identity["sdkClosureSha256"])
+        require(artifactRows.any { it.second == stock["sdkArtifactSha256"] && it.third == "aar" })
+    }
     listOf(host.resolve("app-classes.jar"), host.resolve("app-modules.jar"))
 } ?: emptyList()
 
@@ -119,7 +149,16 @@ android {
         proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), input("proguard-rules.pro"))
     }
     androidResources.noCompress += listOf("plan", "ibc", "bin", "exls", "json", "name", "shaders", "assets")
-    if (hostRoot != null) androidResources.noCompress += "dex"
+    if (hostRoot != null) {
+        androidResources.noCompress += "dex"
+        // Keep every bound application asset byte-identical. Preserve the
+        // existing reference path and admit all explicit source extensions.
+        if (hostRoot.resolve("ExactHostIdentity.json").isFile) {
+            val exts = hostRoot.resolve("assets").walkTopDown().filter { it.isFile }.map { it.extension }.toSet()
+            require(exts.none { it.isEmpty() })
+            androidResources.noCompress += exts
+        }
+    }
     packaging {
         jniLibs.useLegacyPackaging = false
         // The already-linked Exact native artifact must remain byte-identical.

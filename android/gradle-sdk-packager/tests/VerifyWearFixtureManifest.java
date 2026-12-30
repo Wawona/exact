@@ -26,9 +26,12 @@ public class VerifyWearFixtureManifest {
         if (!value) throw new IllegalStateException(why);
     }
     public static void main(String[] args) throws Exception {
-        require(args.length == 1 || args.length == 2 && args[1].equals("--exact-reference"), "expected manifest XML and optional --exact-reference");
-        boolean reference = args.length == 2;
-        String pkg = reference ? "dev.exact.wearmaterialreference" : PKG;
+        boolean exactProduct = args.length == 3 && args[1].equals("--exact-product")
+            && args[2].matches("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+");
+        require(args.length == 1 || args.length == 2 && args[1].equals("--exact-reference") ||
+            exactProduct, "expected manifest XML and optional --exact-reference or --exact-product PACKAGE");
+        boolean reference = args.length == 2 || exactProduct;
+        String pkg = exactProduct ? args[2] : reference ? "dev.exact.wearmaterialreference" : PKG;
         var factory = DocumentBuilderFactory.newInstance();
         factory.setNamespaceAware(true);
         factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);

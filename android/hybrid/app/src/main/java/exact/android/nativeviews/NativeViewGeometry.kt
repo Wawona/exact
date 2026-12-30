@@ -607,8 +607,28 @@ internal fun projectNativeViewGeometryCore(
     viewHeightDp: Float = 0f,
     viewWidthDp: Float = 0f,
     transformFor: (Int) -> GestureController.TransformState? = { null },
+): NativeViewProjection? = projectAdmittedGeometryCore(scene,node,rootOverride,hiddenReorderRowId,viewHeightDp,viewWidthDp,transformFor,false)
+
+internal fun projectStockRowGeometryCore(
+    scene: SceneState,
+    node: SceneNode,
+    hiddenReorderRowId: Int,
+    viewHeightDp: Float,
+    viewWidthDp: Float,
+    transformFor: (Int) -> GestureController.TransformState?,
+): NativeViewProjection? = projectAdmittedGeometryCore(scene,node,0,hiddenReorderRowId,viewHeightDp,viewWidthDp,transformFor,true)
+
+private fun projectAdmittedGeometryCore(
+    scene: SceneState,
+    node: SceneNode,
+    rootOverride: Int,
+    hiddenReorderRowId: Int,
+    viewHeightDp: Float,
+    viewWidthDp: Float,
+    transformFor: (Int) -> GestureController.TransformState?,
+    admitStockRow: Boolean,
 ): NativeViewProjection? {
-    val unprojectable = node.kind != KIND_NATIVE_VIEW ||
+    val unprojectable = (!admitStockRow && node.kind != KIND_NATIVE_VIEW) ||
         node.isCovered ||
         (node.isDialogRoot && rootOverride != node.id) ||
         (hiddenReorderRowId != 0 && node.id == hiddenReorderRowId) ||
@@ -1241,6 +1261,9 @@ private fun hitVirtualNodeNativeViews(
     val allowOverflow = !node.isScrollable && !node.clipEnabled && node.children.isNotEmpty() &&
         (node.id in scene.gestureAncestors || scene.isOverflowAncestor(node.id))
     if (!inOwnBounds && !allowOverflow) return hostId
+    if (scene.wearCatalogOwnership.owns(node.id)) {
+        return if (inOwnBounds) CanvasAccessibility.NATIVE_VIEW_PASSTHROUGH_SENTINEL else hostId
+    }
     val localClipBottom = clipBottomDp - dyNode - (gt?.ty ?: 0f)
     if (column != null && (nx < 0f || ny < 0f || nx > column.colW || ny > maxOf(h, localClipBottom))) {
         return hostId

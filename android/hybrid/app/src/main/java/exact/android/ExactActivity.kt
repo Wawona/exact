@@ -66,6 +66,7 @@ class ExactActivity : PageActivity() {
     private lateinit var videoHost: ExactVideoHost
     private val localCalls: LocalCallSlot? = if (EXACT_LOCAL_CALLS) localCallHost(this) else null
     private var nativeViewHost: NativeViewHostSlot? = null
+    private var wearStockCatalog: WearStockCatalogHost? = null
     private lateinit var dialogHost: ExactDialogHost
     private lateinit var measurer: TextMeasurer
     private lateinit var fonts: ExactFontRegistry
@@ -297,6 +298,7 @@ class ExactActivity : PageActivity() {
                 syncSceneImages()
                 if (::videoHost.isInitialized) videoHost.sync()
                 if (EXACT_NATIVE_VIEWS_ENABLED) nativeViewHost?.syncNativeViewHost()
+                wearStockCatalog?.sync()
             },
         )
         if (LIST_PLACEMENT) scene.placements.attach({ report ->
@@ -367,6 +369,7 @@ class ExactActivity : PageActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
+        if (EXACT_NATIVE_VIEWS_ENABLED && isWearDevice()) wearStockCatalog = WearStockCatalogHost(this, rootLayout, scene, canvasView, ::dispatchPressOnOwner)
         videoHost = ExactVideoHost(this, rootLayout, scene, canvasView, preloadCache::rewriteOrigin)
         scene.videoTailHook = { buf -> videoHost.applyTail(buf) }
         scene.videoClearHook = { hardReset -> if (hardReset) videoHost.resetAll() else videoHost.clear() }
@@ -853,6 +856,7 @@ class ExactActivity : PageActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        scene.wearCatalogOwnership.detach()
         windowInsets.resample()
         val nextDark = isNightMode(newConfig)
         val paletteChanged = themeState.updateFrom(this)
@@ -1115,6 +1119,7 @@ class ExactActivity : PageActivity() {
                         windowBgCleared = true
                         window.setBackgroundDrawable(null)
                     }
+                    wearStockCatalog?.sync()
                     canvasView.onSceneUpdated()
                     if (::dialogHost.isInitialized) dialogHost.onSceneUpdated()
                     if (ExactPredictiveBack.ENABLED) {
@@ -1260,6 +1265,8 @@ class ExactActivity : PageActivity() {
     private fun nowMs(): Long = (SystemClock.uptimeMillis() - bootStartMs).coerceAtLeast(0L)
 
     override fun onDestroy() {
+        wearStockCatalog?.close()
+        wearStockCatalog = null
         if (DATE_PICKERS) scene.dismissPicker()
         scene.layoutMotion.clear()
         deadlineWake.onDestroy()

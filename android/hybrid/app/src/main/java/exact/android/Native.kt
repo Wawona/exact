@@ -29,6 +29,7 @@ object Native {
     @JvmStatic external fun createWithKept(
         planBytes: ByteArray,
         keptBytes: ByteArray?,
+        isWatch: Boolean,
         width: Float,
         height: Float,
         font: WindowFont,
@@ -152,6 +153,7 @@ object Native {
         initialUrl: String,
         savedNav: ByteArray?,
         keptBytes: ByteArray?,
+        isWatch: Boolean,
         width: Float,
         height: Float,
         font: WindowFont,

@@ -32,7 +32,10 @@ public final class GradleProviderClasspath {
         } else Files.copy(jar, dest);
     }
     public static void main(String[] args) throws Exception {
-        require(args.length == 3, "SDK root, compile directory, Kotlin stdlib path");
+        require(args.length == 3 || args.length == 4, "SDK root, compile directory, Kotlin stdlib path, optional ABI");
+        String abi = args.length == 4 ? args[3] : null;
+        require(abi == null || Set.of("x86_64", "arm64-v8a").contains(abi), "invalid single ABI");
+        var nativeLibs = new TreeMap<String,String>();
         Path root = Path.of(args[0]).toRealPath(), out = Path.of(args[1]).toRealPath(), stdlib = Path.of(args[2]).toRealPath();
         var rows = Files.readAllLines(root.resolve("artifacts.tsv"));
         var identities = new HashSet<String>();
@@ -57,6 +60,17 @@ public final class GradleProviderClasspath {
                 for (var it = zip.entries(); it.hasMoreElements();) {
                     var entry=it.nextElement();
                     require(names.add(entry.getName()), "duplicate AAR member");
+                    if (abi != null && entry.getName().matches("jni/" + abi + "/lib[a-zA-Z0-9_.-]+\\.so")) {
+                        require(!entry.isDirectory() && entry.getSize() > 0 && entry.getSize() <= 128L*1024*1024, "invalid SDK native member");
+                        var md = MessageDigest.getInstance("SHA-256");
+                        try (var in = zip.getInputStream(entry)) {
+                            byte[] data = in.readAllBytes();
+                            require(data.length == entry.getSize(), "truncated SDK native member");
+                            md.update(data);
+                        }
+                        String name = "lib/" + entry.getName().substring("jni/".length());
+                        require(nativeLibs.putIfAbsent(name,HexFormat.of().formatHex(md.digest())) == null, "duplicate SDK native output");
+                    }
                     if (!entry.getName().equals("classes.jar") &&
                         !entry.getName().matches("libs/[a-zA-Z0-9_.-]+\\.jar")) continue;
                     require(!entry.isDirectory() && entry.getSize() >= 0 &&
@@ -73,6 +87,12 @@ public final class GradleProviderClasspath {
         require(hasStdlib && !files.isEmpty(), "admitted SDK closure lacks Kotlin runtime");
         try (var actual=Files.list(root.resolve("artifacts"))) {
             require(Set.copyOf(actual.toList()).equals(files), "unexpected SDK artifacts");
+        }
+        if (abi != null) {
+            require(!nativeLibs.isEmpty(), "selected ABI has no SDK native closure");
+            var nativeRows = new ArrayList<String>();
+            nativeLibs.forEach((path, hash) -> nativeRows.add(path + "\t" + hash));
+            Files.write(out.resolve("sdk-native-libs.tsv"),nativeRows,StandardOpenOption.CREATE_NEW);
         }
         System.out.println("Verified " + files.size() + " untouched SDK artifacts; generated compiler-only classpath");
     }

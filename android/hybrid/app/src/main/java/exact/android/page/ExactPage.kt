@@ -20,23 +20,14 @@ open class PageActivity : WakeActivity() {
         elapsedMs: () -> Long,
         onChanged: () -> Unit,
     ) {
-        val watch = isWearDevice()
+        // The native boot call publishes immutable device identity before opening the route.
+        // Lifecycle notifications convey only focus/visibility, never reclassify a session.
         publish = { focused, hidden ->
             owner.post {
                 if (owner.isClosed()) return@post
                 val handle = handleProvider()
                 if (handle == 0L) return@post
-                var changed = false
-                if (watch) changed = PageNative.setPlatform(handle, elapsedMs(), true) || changed
-                changed = PageNative.set(handle, elapsedMs(), focused, hidden) || changed
-                if (changed) onChanged()
-            }
-        }
-        if (watch) {
-            owner.post {
-                if (owner.isClosed()) return@post
-                val handle = handleProvider()
-                if (handle != 0L && PageNative.setPlatform(handle, elapsedMs(), true)) onChanged()
+                if (PageNative.set(handle, elapsedMs(), focused, hidden)) onChanged()
             }
         }
     }

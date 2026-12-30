@@ -281,6 +281,8 @@ impl Session {
         )
         .map_err(|r| format!("the session refused the plan: {r}"))?;
         let crate::BootInputs { kept, ibc, .. } = inputs;
+        #[cfg(any(exact_page, not(exact_core_product)))]
+        engine.set_host_platform(inputs.is_watch.then_some("wearos"));
         #[cfg(any(exact_wall_clock, not(exact_core_product)))]
         let wall_clock = crate::wall_clock::launch_facts(&mut engine, inputs.wall_clock);
         #[cfg(any(test, exact_root_settings))]
@@ -328,6 +330,10 @@ impl Session {
             #[cfg(any(exact_wall_clock, not(exact_core_product)))]
             wall_clock,
         );
+        #[cfg(any(exact_page, not(exact_core_product)))]
+        {
+            session.host_watch = inputs.is_watch;
+        }
         #[cfg(feature = "ibex-carrier")]
         {
             session.ibex = carrier;
@@ -352,16 +358,15 @@ impl Session {
         true
     }
 
-    /// Report whether this Android session is running on a Wear OS watch so
-    /// `page.platform` evaluates to `"wearos"` instead of `"android"`.
+    /// Legacy lifecycle callers may confirm identity, but cannot reclassify an
+    /// already-open session. A device change requires a fresh typed boot.
     #[cfg(any(exact_page, not(exact_core_product)))]
-    pub fn set_platform_watch(&mut self, is_watch: bool, loader_now_ms: u64) -> bool {
-        let target = is_watch.then_some("wearos");
-        if !self.engine.set_host_platform(target) {
-            return false;
+    pub fn set_platform_watch(&mut self, is_watch: bool, _loader_now_ms: u64) -> bool {
+        if self.host_watch != is_watch {
+            #[cfg(exact_android_diagnostics)]
+            crate::warn_style("device", "native device identity is immutable for a session");
         }
-        self.pump_loader(loader_now_ms);
-        true
+        false
     }
 
     /// Navigate this window to `url` on its single-writer owner thread and pump loader state.

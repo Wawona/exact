@@ -244,6 +244,7 @@ pub unsafe extern "C" fn Java_exact_android_Native_createInApp(
     initial_url: JString,
     saved_nav: JByteArray,
     kept_bytes: JByteArray,
+    is_watch: JBoolean,
     width: JFloat,
     height: JFloat,
     font: super::JWindowFont,
@@ -266,6 +267,7 @@ pub unsafe extern "C" fn Java_exact_android_Native_createInApp(
         None,
         #[cfg(exact_wall_clock)]
         None,
+        is_watch,
         width,
         height,
         font,
@@ -289,6 +291,7 @@ pub unsafe extern "C" fn Java_exact_android_IbexNative_createInAppWithIbc(
     saved_nav: JByteArray,
     kept_bytes: JByteArray,
     ibc_bytes: JByteArray,
+    is_watch: JBoolean,
     width: JFloat,
     height: JFloat,
     font: super::JWindowFont,
@@ -311,6 +314,7 @@ pub unsafe extern "C" fn Java_exact_android_IbexNative_createInAppWithIbc(
         Some(ibc_bytes),
         #[cfg(exact_wall_clock)]
         None,
+        is_watch,
         width,
         height,
         font,
@@ -332,6 +336,7 @@ pub(super) unsafe fn create_in_app_with_kept_and_ibc_inner(
     kept_bytes: JByteArray,
     ibc_bytes: Option<JByteArray>,
     #[cfg(exact_wall_clock)] wall_clock: Option<crate::WallClockSample>,
+    is_watch: JBoolean,
     width: JFloat,
     height: JFloat,
     font: super::JWindowFont,
@@ -360,7 +365,7 @@ pub(super) unsafe fn create_in_app_with_kept_and_ibc_inner(
     let Some(kept) = read_byte_array(env, kept_bytes) else {
         return 0;
     };
-    let Some((inputs, font, measure)) = super::boot_inputs(env, &kept, ibc_bytes, font, measurer)
+    let Some((inputs, font, measure)) = super::boot_inputs(env, &kept, ibc_bytes, is_watch, font, measurer)
     else {
         return 0;
     };

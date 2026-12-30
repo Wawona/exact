@@ -582,6 +582,7 @@ macro_rules! create_jni {
             plan_bytes: JByteArray,
             kept_bytes: JByteArray,
             $($ibc: JByteArray,)?
+            is_watch: JBoolean,
             width: JFloat,
             height: JFloat,
             font: JWindowFont,
@@ -598,6 +599,7 @@ macro_rules! create_jni {
                 create_jni!(@ibc $($ibc)?),
                 #[cfg(exact_wall_clock)]
                 None,
+                is_watch,
                 width,
                 height,
                 font,
@@ -630,6 +632,7 @@ unsafe fn boot_inputs(
     env: JNIEnv,
     kept: &[u8],
     ibc: Option<JByteArray>,
+    is_watch: JBoolean,
     font: JWindowFont,
     measurer: JObject,
 ) -> Option<(crate::BootInputs<'_>, JFloat, JniMeasure)> {
@@ -645,6 +648,7 @@ unsafe fn boot_inputs(
     let inputs = crate::BootInputs {
         kept: (!kept.is_empty()).then_some(kept),
         ibc: ibc.map(|_| code),
+        is_watch: is_watch != 0,
         #[cfg(exact_material_type)]
         material: Some(material),
         ..Default::default()
@@ -659,6 +663,7 @@ unsafe fn create_with_kept_and_ibc_inner(
     kept_bytes: JByteArray,
     ibc_bytes: Option<JByteArray>,
     #[cfg(exact_wall_clock)] wall_clock: Option<crate::WallClockSample>,
+    is_watch: JBoolean,
     width: JFloat,
     height: JFloat,
     font: JWindowFont,
@@ -671,7 +676,7 @@ unsafe fn create_with_kept_and_ibc_inner(
     let Some(kept) = read_byte_array(env, kept_bytes) else {
         return 0;
     };
-    let Some((inputs, font, measure)) = boot_inputs(env, &kept, ibc_bytes, font, measurer) else {
+    let Some((inputs, font, measure)) = boot_inputs(env, &kept, ibc_bytes, is_watch, font, measurer) else {
         return 0;
     };
     #[cfg(exact_wall_clock)]

@@ -12,6 +12,7 @@ internal object IbexNative {
         plan: ByteArray,
         kept: ByteArray?,
         ibc: ByteArray,
+        isWatch: Boolean,
         width: Float,
         height: Float,
         font: WindowFont,
@@ -31,6 +32,7 @@ internal object IbexNative {
         savedNav: ByteArray?,
         kept: ByteArray?,
         ibc: ByteArray,
+        isWatch: Boolean,
         width: Float,
         height: Float,
         font: WindowFont,
@@ -71,7 +73,7 @@ internal object ExactIbexBoot {
         if (sharedApp != 0L) {
             val created = IbexNative.createInAppWithIbc(
                 sharedApp, sidArg, primaryArg, rootedArg, initialUrl,
-                savedNav, keptBytes, ibcBytes,
+                savedNav, keptBytes, ibcBytes, context.isWearDevice(),
                 width, height, font, top, right, bottom, left,
                 measurer, waker,
             )
@@ -80,7 +82,7 @@ internal object ExactIbexBoot {
         }
         if (ROOT_SETTINGS) error("Persisted state requires a shared Android app session")
         return IbexNative.createWithKeptAndIbc(
-            plan, keptBytes, ibcBytes,
+            plan, keptBytes, ibcBytes, context.isWearDevice(),
             width, height, font, top, right, bottom, left,
             measurer,
         )
