@@ -110,6 +110,17 @@ import UIKit
     content.secondaryText = row.subtitle
     content.textProperties.numberOfLines = 1
     content.secondaryTextProperties.numberOfLines = 1
+    if row.subtitle != nil {
+      // A scene fixes the row height. Preserve the system horizontal inset,
+      // but leave room for both scaled lines before applying vertical margins.
+      let lines = ceil(content.textProperties.font.lineHeight)
+        + ceil(content.secondaryTextProperties.font.lineHeight)
+        + content.textToSecondaryTextVerticalPadding
+      let inset = max(0, floor((row.height - lines) / 2))
+      content.axesPreservingSuperviewLayoutMargins = .horizontal
+      content.directionalLayoutMargins.top = min(content.directionalLayoutMargins.top, inset)
+      content.directionalLayoutMargins.bottom = min(content.directionalLayoutMargins.bottom, inset)
+    }
     content.image = UIImage(systemName: row.symbol)
     content.imageProperties.tintColor = row.tint
     content.imageProperties.reservedLayoutSize = .init(width: 24, height: 0)
