@@ -9,6 +9,13 @@ internal fun Context.isWearDevice(): Boolean =
     (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_WATCH ||
         packageManager.hasSystemFeature(PackageManager.FEATURE_WATCH)
 
+/** Wear OS has no light theme: the stock Wear Material 3 colour scheme is dark
+ * only, whatever the configuration's night bit says. Watches always paint the
+ * dark surface; other devices follow the system night mode.
+ */
+internal fun prefersDarkSurface(isWear: Boolean, uiMode: Int): Boolean =
+    isWear || (uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
 /*
  * Round watches get no shape inset. The root fills the circle, as a Wear
  * TransformingLazyColumn does. Lists keep rows off the edge with their own

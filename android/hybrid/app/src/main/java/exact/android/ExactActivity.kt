@@ -820,7 +820,7 @@ class ExactActivity : PageActivity() {
     }
 
     private fun isNightMode(config: Configuration): Boolean =
-        (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        prefersDarkSurface(isWearDevice(), config.uiMode)
 
     private fun syncDynamicPalette() {
         if (themeState.updateFrom(this)) {
