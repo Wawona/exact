@@ -1,8 +1,22 @@
 import UIKit
 
+// Let an authored split project columns on a short phone screen only when
+// the unobscured width can accommodate two readable panes. The engine
+// still enforces the route's preferred and minimum pane geometry.
+@MainActor
+func phoneSplitFits(_ host: SessionView) -> Bool {
+  guard #available(iOS 26.0, *), host.traitCollection.userInterfaceIdiom == .phone,
+    host.traitCollection.verticalSizeClass == .compact,
+    host.bounds.width > host.bounds.height
+  else { return false }
+  let insets = host.safeAreaInsets
+  let pane = UIFontMetrics.default.scaledValue(for: 280, compatibleWith: host.traitCollection)
+  return host.bounds.width - insets.left - insets.right >= 2 * max(280, pane)
+}
+
 @MainActor
 func splitPreference(_ host: SessionView) -> UInt32 {
-  host.traitCollection.horizontalSizeClass == .compact ? 1 << 30 : 0
+  host.traitCollection.horizontalSizeClass == .compact && !phoneSplitFits(host) ? 1 << 30 : 0
 }
 
 /// Instance-owned adaptive multi-column split presenter (`LLP 1212.000` D2, `LLP 1212.003` D2; `P9`).
@@ -24,6 +38,10 @@ final class SplitHost {
     navigation.setNavigationBarHidden(false, animated: false)
   }
 
+  // Before the inspector API the two navigation stacks are siblings.
+  // Their selection belongs to the same sidebar for the lifetime of the pair.
+  private var railMaterials: [UInt64: UIVisualEffectView] = [:]
+  private var releaseSidebar: [UInt64: () -> Void] = [:]
   private var columnNavs: [UInt64: UINavigationController] = [:]
   private var activeColumns: [UInt32: [UInt32]] = [:]
   private var fallbackWidths: [UInt32: [UInt32: (width: CGFloat, min: CGFloat, max: CGFloat)]] = [:]
@@ -132,7 +150,7 @@ final class SplitHost {
       let primary = col == 0 ? view.navigation[outlet] : nil
       let nav =
         primary ?? self.nav(outlet: outlet, column: col)
-        ?? makeNav(makeNavController(outlet), in: view, frame: frame)
+        ?? makeNav(makeNavController(outlet), in: view, outlet: outlet, frame: frame)
       if primary == nil { columnNavs[key(outlet, col)] = nav }
       let visible = view.columnStack(stack, on: nav, column: col)
       guard nav.viewControllers != visible else { continue }
@@ -195,7 +213,7 @@ final class SplitHost {
       if secondary == nil {
         activeColumns[outlet] = [0, 1]
         let navigation = makeNav(
-          view.makeNavigationController(outlet: outlet), in: view, frame: frames[1])
+          view.makeNavigationController(outlet: outlet), in: view, outlet: outlet, frame: frames[1])
         columnNavs[key(outlet, 1)] = navigation
         showEmptyDetail(in: navigation)
       }
@@ -210,10 +228,66 @@ final class SplitHost {
   private func place(
     _ view: SessionView, _ outlet: UInt32, _ activeCols: [UInt32], _ frames: [CGRect]
   ) {
-    if let primary = view.navigation[outlet], let secondary = columnNavs[key(outlet, 1)],
-      shareSplitColumns(primary, secondary, activeCols == [0, 1] ? frames : [])
-    {
-      return
+    var frames = frames
+    if let primary = view.navigation[outlet], let secondary = columnNavs[key(outlet, 1)] {
+      // UIKit can retain a wide primary despite a narrow preferred width.
+      // Use the same sibling stacks as a separated split for an authored
+      // rail. Mounted owners report the resulting bounds back to layout.
+      var rail = false
+      #if NAV_CHROME
+        if #available(iOS 26, *), activeCols == [0, 1], frames.count == 2,
+          phoneSplitFits(view), let page = primary.topViewController,
+          compactSidebarRequest(page) == true,
+          abs(frames[0].maxX - frames[1].minX) < 1 || abs(frames[1].maxX - frames[0].minX) < 1
+        {
+          let rect = frames[0].union(frames[1])
+          let safe = view.safeAreaInsets
+          let rtl = frames[0].minX > frames[1].minX
+          let leading = rtl ? safe.right : safe.left
+          let available = max(0, rect.width - safe.left - safe.right)
+          // Keep two native bar items clear of the sensor inset, including
+          // their shared spacing and the navigation bar's outer margins.
+          let margin = primary.systemMinimumLayoutMargins
+          let controls = 2 * CGFloat(44) + 12 + margin.leading + margin.trailing
+          let width = min(frames[0].width, leading + max(controls, min(112, (available / 8).rounded())))
+          let parts = rect.divided(atDistance: width, from: rtl ? .maxXEdge : .minXEdge)
+          frames = [parts.slice, parts.remainder]
+          rail = true
+        }
+      #endif
+      let secondaryKey = key(outlet, 1)
+      if !rail { railMaterials.removeValue(forKey: secondaryKey)?.removeFromSuperview() }
+      if shareSplitColumns(primary, secondary, activeCols == [0, 1] && !rail ? frames : []) {
+        return
+      }
+      // The sibling stack no longer has a UISplitViewController providing
+      // a material. Keep it behind the primary page only while separated.
+      if rail, let page = primary.topViewController?.view {
+        let material = railMaterials[secondaryKey] ??
+          UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+        if material.superview !== page {
+          material.isUserInteractionEnabled = false
+          material.accessibilityElementsHidden = true
+          material.frame = page.bounds
+          material.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+          page.insertSubview(material, at: 0)
+          railMaterials[secondaryKey] = material
+        }
+      }
+    }
+    if #unavailable(iOS 26.0) {
+      let k = key(outlet, 1)
+      if activeCols == [0, 1], let primary = view.navigation[outlet],
+        let detail = columnNavs[k], frames.count == 2, frames.allSatisfy({ !$0.isEmpty })
+      {
+        refreshSidebar(view, primary, detail, force: false)
+        releaseSidebar[k] = { [weak view, weak primary] in
+          guard let view, let primary else { return }
+          refreshSidebar(view, primary, nil, force: false)
+        }
+      } else {
+        releaseSidebar.removeValue(forKey: k)?()
+      }
     }
     for (col, frame) in zip(activeCols, frames) {
       guard let nav = nav(outlet: outlet, column: col, in: view) else { continue }
@@ -268,12 +342,14 @@ final class SplitHost {
   }
 
   private func makeNav(
-    _ nav: UINavigationController, in view: SessionView, frame: CGRect
+    _ nav: UINavigationController, in view: SessionView, outlet: UInt32, frame: CGRect
   ) -> UINavigationController {
     nav.delegate = view
     let host = makeColumnContainer(view, nav)
-    view.hostViewController()?.addChild(host)
-    view.addSubview(host.view)
+    let primary = view.navigation[outlet]
+    let slot = primary?.tabBarController == nil ? nil : primary?.parent
+    (slot ?? view.hostViewController())?.addChild(host)
+    (slot?.view ?? view).addSubview(host.view)
     host.view.frame = frame
     host.didMove(toParent: host.parent)
     if host !== nav { host.view.layoutIfNeeded() }
@@ -282,6 +358,8 @@ final class SplitHost {
 
   private func removeNav(forKey k: UInt64) {
     guard let nav = columnNavs.removeValue(forKey: k) else { return }
+    releaseSidebar.removeValue(forKey: k)?()
+    railMaterials.removeValue(forKey: k)?.removeFromSuperview()
     detachStack(columnContainer(nav))
   }
 }
@@ -303,3 +381,8 @@ private func shareSplitColumns<T: UIViewController>(
 private func engineSplitColumnFrames(_: some UIView, activeCols: [UInt32], height: CGFloat)
   -> [CGRect]
 { [] }
+
+// Grouped list paint is optional in a sliced host.
+private func refreshSidebar(
+  _: some UIView, _: UINavigationController, _: UINavigationController?, force: Bool
+) {}

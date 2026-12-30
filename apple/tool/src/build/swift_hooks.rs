@@ -863,7 +863,7 @@ impl SwiftHooks {
                 swift(self.field, "KeyboardHost.firstResponder(in: host.window ?? host) as? UITextInput", "nil"),
                 " }\n"
             ];
-            self.uses_menu_interactions() => ["@MainActor func hasMenuInteraction(_ view: UIView) -> Bool { view.interactions.contains { $0 is UIContextMenuInteraction || $0 is UIEditMenuInteraction } }\n"]
+            self.uses_menu_interactions() => [include_str!("../../../swift/MenuInteraction.swift")]
                 else "@MainActor @inline(__always) func hasMenuInteraction(_ view: UIView) -> Bool { false }\n";
             self.colour_scopes => [
                 "@MainActor @inline(__always) func routeScopeRoot(_ host: SessionView, _ visit: UInt64) -> UIView? { ",

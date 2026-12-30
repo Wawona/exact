@@ -60,6 +60,11 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
   private weak var accessoryView: UIView?
   private var accessoryWrapper: UIView?
   private var hidden = false
+  private var authoredHidden = false
+  #if os(iOS) && NAV_CHROME && NAVIGATION
+    private var destinationSpec: ItemSpec?
+    private var destinationButton: RootDestinationButton?
+  #endif
   private var updating = false
   private var pendingSelectionToken: UInt64 = 0
 
@@ -227,7 +232,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       tbc.setTabBarHidden(true, animated: false)
       tbc.setTabBarHidden(false, animated: false)
     }
-    syncHidden(tbc: tbc, isHidden: bar.hidden != 0)
+    authoredHidden = bar.hidden != 0
     syncAccessory(accessoryId: bar.accessory, tbc: tbc, on: session)
     layout(on: session)
     let isNowActive = tabController != nil
@@ -247,6 +252,13 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
 
   func layout(on session: SessionView) {
     guard let tbc = tabController else { return }
+    var projected = false
+    #if os(iOS) && NAV_CHROME && NAVIGATION
+      if #available(iOS 26.0, *) {
+        projected = projectDestination(tbc, session)
+      }
+    #endif
+    syncHidden(tbc: tbc, isHidden: authoredHidden || projected)
     let targetBounds = mountParent?.bounds ?? tbc.view.superview?.bounds ?? session.bounds
     if tbc.view.frame != targetBounds {
       tbc.view.frame = targetBounds
@@ -260,9 +272,54 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       tbc.view.setNeedsLayout()
     }
     #if NAVIGATION
-      if session.splitColumnCount(outletNode) > 1 {
-        session.layoutSplitColumns(outletNode)
-      } else if let nav = adoptedNav, let container = activeContainerController(in: tbc) {
+      // A root with no selection can acquire an empty detail on rotation.
+      session.layoutSplitColumns(outletNode)
+      #if os(iOS) && NAV_CHROME
+        // On first presentation applyBar can run before the split has
+        // mounted its sidebar. Recheck the reader with its final origin.
+        if #available(iOS 26.0, *), session.splitColumnCount(outletNode) > 1 {
+          for entry in session.entryGroups()[outletNode] ?? [] where entry.column == 0 {
+            session.reconcileSplitTitle(entry)
+          }
+        }
+        // The scene sizes a route relative to the outlet. A split places its
+        // reader below the column's own navigation bar. Reserve the bottom
+        // band once via the existing scroll terms, preserving document size.
+        if !hidden, !tbc.tabBar.isHidden, tbc.view.window != nil,
+          session.splitColumnCount(outletNode) > 1
+        {
+          let bar = tbc.tabBar.convert(tbc.tabBar.bounds, to: tbc.view)
+          if bar.width > bar.height, bar.midY > tbc.view.bounds.midY {
+            for entry in session.entryGroups()[outletNode] ?? [] {
+              guard let chrome = session.chrome(entry.node), chrome.mode != 2,
+                let reader = session.views[chrome.scroll] as? UIScrollView,
+                let parent = reader.superview, reader.isDescendant(of: tbc.view),
+                let (owner, frame) = session.placement(chrome.scroll), owner === parent
+              else { continue }
+              let occlusion = parent.convert(bar, from: tbc.view)
+              // Viewport scroll terms already include the covered bottom band.
+              // The sidebar can also extend its frame under the navigation bar
+              // after placement. Measure from its mounted origin exactly once.
+              let origin = reader.frame.minY
+              guard occlusion.minY > origin, frame.maxY > occlusion.minY else { continue }
+              // The same obstruction moves between contentInset and UIKit's
+              // automatic adjustment when the reader touches the bottom edge.
+              // Never use either changing inset as input to its own frame.
+              let height = min(frame.maxY, occlusion.maxY) - origin
+              if abs(reader.frame.height - height) > 0.5 {
+                let atTop = abs(reader.contentOffset.y + reader.adjustedContentInset.top) <= 0.5
+                reader.frame.size.height = height
+                if atTop && !reader.isTracking && !reader.isDragging && !reader.isDecelerating {
+                  reader.contentOffset.y = -reader.adjustedContentInset.top
+                }
+              }
+            }
+          }
+        }
+      #endif
+      if session.splitColumnCount(outletNode) <= 1, let nav = adoptedNav,
+        let container = activeContainerController(in: tbc)
+      {
         // More owns the way back from a tab root. On a detail the inner
         // stack supplies Back and its own safe area.
         if let more = container.navigationController, more === tbc.moreNavigationController,
@@ -292,7 +349,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
 
   private func rebuildTabController(on session: SessionView) {
     UIView.performWithoutAnimation {
-      teardown(restoringSession: session)
+      teardown(restoringSession: session, rebuilding: true)
       sync(on: session)
     }
   }
@@ -360,15 +417,26 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     controller.removeFromParent()
   }
 
-  func teardown(restoringSession session: SessionView?) {
+  func teardown(restoringSession session: SessionView?, rebuilding: Bool = false) {
     let releasedAccessory = accessoryNode
     releaseAccessory()
     if let session, releasedAccessory != 0, session.views[releasedAccessory] != nil {
       session.mount(releasedAccessory, ordering: true, framing: true)
     }
-    let restoreNav: (UINavigationController) -> Void = { nav in
+    // An identifier refresh can rebuild the tab controller during rotation.
+    // Restore each split once, without pulling out the primary or secondary.
+    var restored = Set<ObjectIdentifier>()
+    let restoreNav: (UINavigationController) -> Void = { column in
+      #if NAVIGATION
+        let nav = columnContainer(column)
+      #else
+        let nav = column
+      #endif
+      guard restored.insert(ObjectIdentifier(nav)).inserted else { return }
       Self.detachController(nav)
-      guard let session else { return }
+      // During a refresh sync immediately adopts the current stacks. Mounting
+      // an outgoing stack even briefly can show an item already moved on collapse.
+      guard !rebuilding, let session else { return }
       if let owner = session.hostViewController() {
         owner.addChild(nav)
         session.addSubview(nav.view)
@@ -380,6 +448,9 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       }
     }
     for sec in adoptedSecondaryNavs {
+      #if NAVIGATION
+        if let session, !session.splitColumnNavs().contains(where: { $0 === sec }) { continue }
+      #endif
       restoreNav(sec)
     }
     adoptedSecondaryNavs.removeAll()
@@ -388,7 +459,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       #if NAVIGATION
         if let session, session.navigation[outletNode] === nav {
           restoreNav(nav)
-          session.layoutEntries()
+          if !rebuilding { session.layoutEntries() }
         } else {
           nav.delegate = nil
           Self.detachController(nav)
@@ -404,6 +475,11 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       Self.detachController(tbc)
       tabController = nil
     }
+    #if os(iOS) && NAV_CHROME && NAVIGATION
+      destinationButton?.detach()
+      destinationButton = nil
+      destinationSpec = nil
+    #endif
     mountParent = nil
     slotControllers.removeAll()
     selectedTabIndex = 0
@@ -596,7 +672,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
   private func ensureTabController(
     tbc: UITabBarController, outlet: UInt32, on session: SessionView
   ) {
-    let mountTarget: UIView
+    var mountTarget: UIView
     var routeSibling: UIView?
     #if NAVIGATION
       // The adopted stack's superview is a UIKit slot, not its scene parent.
@@ -616,22 +692,33 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
           at = scene.parent(UInt32(at))
         }
       }
-      if let parent = routeSibling?.superview {
-        mountTarget = parent
-      } else if let existingNav = session.navigation[outlet],
-        let navParent = existingNav.view.superview,
-        navParent !== tbc.view,
-        !slotControllers.contains(where: { $0.view === navParent })
-      {
-        mountTarget = navParent
+      // On a landscape cold launch UIKit has already adopted the primary
+      // navigation stack. Its wrapper belongs to the split, not the screen
+      // that owns the tab bar. Mount only in that screen's scene hierarchy.
+      let screenOwner = session.hostViewController()
+      let candidate = routeSibling?.superview ?? session.placement(outlet)?.0 ?? session
+      if candidate.isDescendant(of: session), session.hostViewController(for: candidate) === screenOwner {
+        mountTarget = candidate
       } else {
-        mountTarget = session.placement(outlet)?.0 ?? session
+        routeSibling = nil
+        mountTarget = session
       }
     #else
       let _ = outlet
       mountTarget = session
     #endif
 
+    // UIKit detaches inactive slots. An ancestor check against the tab bar
+    // alone misses their split wrappers until the next selection reattaches them.
+    if mountTarget.isDescendant(of: tbc.view)
+      || slotControllers.contains(where: { slot in
+        guard let root = slot.viewIfLoaded else { return false }
+        return mountTarget.isDescendant(of: root)
+      })
+    {
+      mountTarget = session
+      routeSibling = nil
+    }
     mountParent = mountTarget
     // The scene assigns a paint rank to the outlet. Its native replacement must share it.
     tbc.view.layer.zPosition = routeSibling?.layer.zPosition ?? 0
@@ -704,8 +791,12 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     if structureChanged {
       // Detach adopted navigation controllers before replacing slotControllers so UIKit
       // never orphans them inside discarded slot view controllers.
-      if let nav = adoptedNav { Self.detachController(nav) }
-      for sec in adoptedSecondaryNavs { Self.detachController(sec) }
+      // A width change can rebuild tabs after the split already owns both columns.
+      // Leave its children intact. adoptOutletNav moves the whole split to the new slot.
+      for nav in [adoptedNav].compactMap({ $0 }) + adoptedSecondaryNavs
+      where slotControllers.contains(where: { $0 === nav.parent }) {
+        Self.detachController(nav)
+      }
       detachInactiveSlotNavs(except: adoptedNav)
       slotControllers = items.map { _ in
         let vc = UIViewController()
@@ -727,6 +818,9 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
           if spec.isSearch && !searchAssigned {
             searchAssigned = true
             let st = UISearchTab { _ in vc }
+            #if os(iOS)
+              if #available(iOS 26.0, *) { st.automaticallyActivatesSearch = true }
+            #endif
             st.title = title
             st.image = img
             tab = st
@@ -874,8 +968,18 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       guard outlet == outletNode, let session = sessionView, let scene = session.snapshot,
         entries.allSatisfy({ $0.presented_stack != 0 })
       else { return }
+      if let nav = adoptedNav, let split = nav.splitViewController,
+        split.viewController(for: .primary) === nav,
+        entries.contains(where: { entry in
+          entry.column == 0
+            && nav.viewControllers.contains { $0 === session.controllers[entry.visit] }
+        })
+      {
+        return
+      }
       let detachOutgoingSplit = {
         if session.splitColumnCount(outlet) > 1, let outgoing = self.adoptedNav {
+          session.teardownSplitColumns(outlet)
           outgoing.delegate = nil
           Self.detachController(outgoing)
         }
@@ -941,6 +1045,10 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
         ? session.splitColumnNavs().filter { session.splitColumnOwner($0)?.outlet == outlet }
         : []
       let activeNavs = [nav] + secondaryNavs
+      // Detaching a tab clears its navigation delegate. A retained stack can
+      // return through split collapse without creating a new controller.
+      // Reconnect native Back delivery only for the active outlet.
+      for active in activeNavs where active.delegate == nil { active.delegate = session }
       for child in container.children {
         guard let existing = child as? UINavigationController,
           !activeNavs.contains(where: { $0 === existing })
@@ -951,7 +1059,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       // When multi-column splits are active on this outlet, also adopt secondary column navs
       // into the active tab container so split panes render inside the tab controller.
       var enteredFromOutside = false
-      let adoptOne: (UINavigationController) -> Void = { controller in
+      let adoptOne: (UIViewController) -> Void = { controller in
         controller.view.autoresizingMask = multiColumn ? [] : [.flexibleWidth, .flexibleHeight]
         if controller.parent !== container {
           enteredFromOutside =
@@ -969,11 +1077,14 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       {
         Self.detachController(prev)
       }
-      adoptOne(nav)
+      // UIKit owns both navigation controllers while they share a split.
+      // Reparent only the outer controller, never its managed children.
+      let containers = secondaryNavs.map { columnContainer($0) }
+      if !containers.contains(where: { $0 === nav.splitViewController }) { adoptOne(nav) }
       adoptedSecondaryNavs.removeAll()
       if multiColumn {
-        for sec in secondaryNavs {
-          adoptOne(sec)
+        for (sec, parent) in zip(secondaryNavs, containers) {
+          adoptOne(parent)
           adoptedSecondaryNavs.append(sec)
         }
       } else {
@@ -1086,6 +1197,59 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       let _ = (barNode, outletNode, snapshot, tbc, session)
     #endif
   }
+
+  #if os(iOS) && NAV_CHROME && NAVIGATION
+    // Preserve both real tab stacks. Only project a pair of enabled symbol
+    // destinations when the primary pane already has an integrated search.
+    @available(iOS 26.0, *)
+    private func projectDestination(_ tabs: UITabBarController, _ session: SessionView) -> Bool {
+      func clear() {
+        destinationButton?.detach()
+        destinationButton = nil
+        destinationSpec = nil
+      }
+      guard !authoredHidden, accessoryNode == 0, currentItems.count == 2,
+        currentItems.indices.contains(selectedTabIndex),
+        currentItems.allSatisfy({ !$0.disabled && !$0.isSearch && !$0.title.isEmpty && $0.badge.isEmpty }),
+        session.traitCollection.userInterfaceIdiom == .phone,
+        session.traitCollection.verticalSizeClass == .compact,
+        session.bounds.width > session.bounds.height,
+        session.splitColumnCount(outletNode) > 1,
+        let nav = adoptedNav, let page = nav.topViewController,
+        !nav.isNavigationBarHidden, page.navigationItem.searchController != nil,
+        let secondary = session.splitColumnNav(outletNode, 1), !secondary.isNavigationBarHidden,
+        let detail = secondary.topViewController, detail !== page,
+        tabs.tabs.count == 2, let image = tabs.tabs[1 - selectedTabIndex].image
+      else { clear(); return false }
+      let spec = currentItems[1 - selectedTabIndex]
+      if destinationSpec != spec {
+        clear()
+        let button: RootDestinationButton
+        if selectedTabIndex == 1 {
+          button = RootDestinationButton(title: NSLocalizedString("Done", comment: "Return to first tab"),
+                                         style: .plain, target: self,
+                                         action: #selector(switchDestination(_:)))
+        } else {
+          button = RootDestinationButton(image: image, style: .plain, target: self,
+                                         action: #selector(switchDestination(_:)))
+          button.accessibilityLabel = spec.title
+        }
+        button.accessibilityIdentifier = spec.identifier
+        destinationButton = button
+        destinationSpec = spec
+      }
+      guard let button = destinationButton else { return false }
+      session.placePrimarySearch(page, in: nav, expanded: true)
+      button.place(on: detail.navigationItem)
+      return true
+    }
+
+    @objc private func switchDestination(_ sender: UIBarButtonItem) {
+      guard sender === destinationButton, let spec = destinationSpec,
+        let index = currentItems.firstIndex(of: spec), index != selectedTabIndex else { return }
+      _ = sendTabPress(at: index)
+    }
+  #endif
 
   private func syncHidden(tbc: UITabBarController, isHidden: Bool) {
     guard hidden != isHidden else { return }

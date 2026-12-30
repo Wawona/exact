@@ -79,6 +79,11 @@ private final class SearchEvents: NSObject, UISearchBarDelegate, UISearchControl
     clear.original = delegate
     next.delegate = clear
     editor = next
+    // UIKit can replace the field as it expands. Apply search defaults to
+    // each new editor before it becomes first responder.
+    next.autocorrectionType = .no
+    next.spellCheckingType = .no
+    if #available(iOS 17.0, *) { next.inlinePredictionType = .no }
     nativeTraits = (next.keyboardType, next.autocorrectionType)
     host.views[id] = next
     next.tag = Int(id)
@@ -400,6 +405,42 @@ func prepareHeaderSearch(
     search.searchBar.delegate = search.events
     search.delegate = search.events
     controller.definesPresentationContext = true
+    #if os(iOS)
+      // Keep catalog search above its list. A selected search tab can instead
+      // integrate its autofocus field with the system tab bar.
+      // Automatic toolbar placement can put the field under the floating tabs.
+      // Header binding precedes tab controller attachment on the first frame.
+      if #available(iOS 26.0, *),
+        scene.all.contains(where: { id in
+          let bar: ExactSceneTabBar? = scene.row(id, .tabbar)
+          return bar?.outlet == entry.outlet
+        })
+      {
+        let integrated = node.flags & SceneFlag.autofocus != 0 && scene.all.contains { id in
+          guard let tab: ExactSceneTabBarItem = scene.row(id, .tabbaritem),
+            tab.flags & 5 == 5,
+            let bar: ExactSceneTabBar = scene.row(tab.bar, .tabbar)
+          else { return false }
+          return bar.outlet == entry.outlet
+        }
+        // During rotation a replacement field can bind after the navigation
+        // controller has already installed its toolbar placement item.
+        let bottom = controller.toolbarItems?.first === item.searchBarPlacementBarButtonItem
+        item.searchBarPlacementAllowsToolbarIntegration = bottom || integrated
+        item.searchBarPlacementAllowsExternalIntegration = false
+        item.preferredSearchBarPlacement = bottom ? .integrated : (integrated ? .automatic : .stacked)
+      } else if #available(iOS 16.0, *), host.traitCollection.userInterfaceIdiom == .pad,
+        entry.column == 0, node.flags & SceneFlag.autofocus == 0,
+        scene.all.contains(where: { id in
+          let bar: ExactSceneTabBar? = scene.row(id, .tabbar)
+          return bar?.outlet == entry.outlet
+        })
+      {
+        // An inline field can keep its former full-width allocation when
+        // selection opens the second column, clipping the native Cancel action.
+        item.preferredSearchBarPlacement = .stacked
+      }
+    #endif
     item.hidesSearchBarWhenScrolling = false
     item.searchController = search
     let editor = search.searchBar.searchTextField
@@ -413,7 +454,8 @@ func prepareHeaderSearch(
         nav.topViewController === controller, !nav.isNavigationBarHidden,
         controller.navigationItem.searchController === search, !search.isActive,
         let chrome: ExactSceneChrome = host.snapshot?.row(route, .chrome),
-        chrome.large == 1, chrome.scroll != 0,
+        chrome.large == 1, controller.navigationItem.largeTitleDisplayMode == .always,
+        chrome.scroll != 0,
         let scroll = host.views[chrome.scroll] as? UIScrollView,
         !scroll.isTracking, !scroll.isDecelerating,
         abs(scroll.contentOffset.y + scroll.adjustedContentInset.top) < 0.5

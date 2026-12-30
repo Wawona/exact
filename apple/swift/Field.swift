@@ -73,7 +73,8 @@ extension UITextField: TextInputView {
     _ spell: UITextSpellCheckingType, _ secure: Bool
   ) -> Bool {
     // UIKit disables these three traits when a secure field takes focus.
-    let correction = secure ? (.none, .no, .no) : (cap, corr, spell)
+    let spelling: UITextSpellCheckingType = nativeSearchField(self) ? .no : spell
+    let correction = secure ? (.none, .no, .no) : (cap, corr, spelling)
     let changed =
       isFirstResponder
       && (textContentType != content || isSecureTextEntry != secure || keyboardType != kb

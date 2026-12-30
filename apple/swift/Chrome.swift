@@ -3,9 +3,38 @@ import UIKit
 
 let chromeReadoutFlag: UInt32 = 1 << 5
 
-// A module can install a menu anywhere in the navigation item. Replace
-// only the buttons created here, in UIKit order from the outside edge.
+// A destination belongs to the detail. Primary actions stay with their list.
+final class RootDestinationButton: UIBarButtonItem {
+  private weak var destination: UINavigationItem?
+  private let gap = UIBarButtonItem(barButtonSystemItem: .fixedSpace, target: nil, action: nil)
+
+  func owns(_ item: UIBarButtonItem) -> Bool {
+    item === self || item === gap
+  }
+
+  func detach() {
+    if let destination, let items = destination.rightBarButtonItems, items.contains(self) {
+      destination.rightBarButtonItems = items.filter { !owns($0) }
+    }
+    destination = nil
+  }
+
+  func place(on detail: UINavigationItem) {
+    if destination !== detail {
+      detach()
+      destination = detail
+    }
+    let contextual = (detail.rightBarButtonItems ?? []).filter { !owns($0) }
+    var items: [UIBarButtonItem] = [self]
+    if !contextual.isEmpty { items.append(gap) }
+    items += contextual
+    if detail.rightBarButtonItems != items { detail.rightBarButtonItems = items }
+  }
+}
+
+// Replace only the items this route owns, in UIKit order from the outside edge.
 private class ProjectedBarButton: UIBarButtonItem {
+  var compactPrimary: Bool?
   var toolbarGroup: UInt32?
   weak var owner: UIViewController?
 
@@ -39,6 +68,13 @@ private class ProjectedBarButton: UIBarButtonItem {
   #endif
 }
 
+@MainActor
+func compactSidebarRequest(_ page: UIViewController) -> Bool? {
+  page.navigationItem.rightBarButtonItems?.compactMap {
+    ($0 as? ProjectedBarButton)?.compactPrimary
+  }.first
+}
+
 private final class ProjectedBarSpace: ProjectedBarButton {}
 
 @MainActor
@@ -65,8 +101,10 @@ private func replacingProjectedButtons(
   guard let current, current.contains(where: { !($0 is ProjectedBarButton) }) else {
     return groupedBarItems(buttons)
   }
+  let root = current.first as? RootDestinationButton
   var replacements = buttons.makeIterator()
   var result = current.compactMap { item -> UIBarButtonItem? in
+    if root?.owns(item) == true { return item }
     if item is ProjectedBarSpace { return nil }
     return item is ProjectedBarButton ? replacements.next() : item
   }
@@ -108,27 +146,53 @@ private final class BoundBackItem: ProjectedBarButton {
 extension UINavigationItem {
   // UIKit synthesizes another Back button if backAction stays set while a
   // custom item hides the system button. Keep the guard on the visible item.
-  var routeBackAction: UIAction? {
-    get { (leftBarButtonItem as? BoundBackItem)?.guardAction ?? backAction }
-    set {
-      if let bound = leftBarButtonItem as? BoundBackItem {
-        bound.guardAction = newValue
-      } else {
-        backAction = newValue
+  #if BACK_GUARDS
+    var routeBackAction: UIAction? {
+      get { (leftBarButtonItem as? BoundBackItem)?.guardAction ?? platformGuard }
+      set {
+        if let bound = leftBarButtonItem as? BoundBackItem {
+          bound.guardAction = newValue
+        } else {
+          platformGuard = newValue
+        }
       }
     }
-  }
+  #endif
 
   fileprivate func installLeadingItems(_ items: [UIBarButtonItem]) {
     let previous = leftBarButtonItem as? BoundBackItem
     let bound = items.first as? BoundBackItem
-    let action = routeBackAction
+    var leading = items
+    var action = previous?.guardAction
+    if #available(iOS 16, *) {
+      action = action ?? backAction
+      if bound != nil && backAction != nil { backAction = nil }
+    } else {
+      #if BACK_GUARDS
+        action = action ?? platformGuard
+        leading.removeAll { $0 is GuardBackButton }
+        if let button = leftBarButtonItem as? GuardBackButton {
+          if bound == nil {
+            // Keep the focused button when only its neighbors changed.
+            button.supplemented = !leading.isEmpty
+            leftBarButtonItems = [button] + leading
+            return
+          }
+          button.guardAction = nil
+        }
+      #endif
+    }
     bound?.guardAction = action
-    if bound != nil && backAction != nil { backAction = nil }
     hidesBackButton = bound != nil
-    leftItemsSupplementBackButton = bound == nil && !items.isEmpty
-    leftBarButtonItems = items.isEmpty ? nil : items
-    if previous != nil && bound == nil { backAction = action }
+    leftItemsSupplementBackButton = bound == nil && !leading.isEmpty
+    leftBarButtonItems = leading.isEmpty ? nil : leading
+    if #available(iOS 16, *) {
+      if previous != nil && bound == nil { backAction = action }
+    } else {
+      #if BACK_GUARDS
+        if bound == nil, let action { platformGuard = action }
+      #endif
+    }
     if previous !== bound { previous?.guardAction = nil }
   }
 }
@@ -567,6 +631,10 @@ extension SessionView {
     guard cache.updateSignature(projecting ? sig : nil, for: controller) else { return }
     func makeBarItem(_ item: ChromeBarItemKey) -> UIBarButtonItem? {
       let (id, generation) = (item.id, item.generation)
+      if item.flags & (3 << 6) != 0 {
+        guard #available(iOS 26, *), traitCollection.userInterfaceIdiom == .phone,
+          traitCollection.verticalSizeClass == .compact else { return nil }
+      }
       if let current = cache.itemsByNode[id] as? ProjectedBarButton, current.owner === controller {
         return current
       }
@@ -583,7 +651,11 @@ extension SessionView {
       } else {
         barButton = ProjectedBarButton()
         let (title, symbol, label) = decodeChromeItemSpec(item.spec)
-        let image = symbolImage(symbol, points: 22)
+        if item.flags & (3 << 6) != 0 {
+          barButton.compactPrimary = item.flags & (1 << 7) != 0
+        }
+        let image = barButton.compactPrimary == nil
+          ? symbolImage(symbol, points: 22) : symbolImage("sidebar.left", points: 22)
         barButton.menu = barMenu(self, id, barButton)
         if barButton.menu == nil {
           barButton.primaryAction = UIAction { [weak self, weak barButton] _ in
@@ -626,7 +698,11 @@ extension SessionView {
           controller.navigationController?.topViewController === controller
         else { return }
         if let backAction = backButton.guardAction {
-          backAction.performWithSender(nil, target: nil)
+          if #available(iOS 16, *) {
+            backAction.performWithSender(nil, target: nil)
+          } else {
+            UIControl().sendAction(backAction)
+          }
         } else {
           controller.navigationController?.popViewController(animated: true)
         }
@@ -657,7 +733,8 @@ extension SessionView {
     var reveal = false
     if let entry, let snapshot {
       // UIKit reads the title and subtitle before attaching the controller.
-      let row = projectChromeTitle(destination, entry.node, in: snapshot, on: nav.navigationBar)
+      let row = projectChromeTitle(destination, entry.node, in: snapshot, on: nav.navigationBar,
+        expanded: splitColumnCount(entry.outlet) > 1)
       if !nav.viewControllers.isEmpty {
         bindChromeBackItem(destination, routeNode: entry.node, chrome: row)
       }
@@ -671,11 +748,12 @@ extension SessionView {
 
   @discardableResult
   func projectChromeTitle(
-    _ c: UIViewController, _ node: UInt32, in scene: Snapshot, on bar: UINavigationBar
+    _ c: UIViewController, _ node: UInt32, in scene: Snapshot, on bar: UINavigationBar,
+    expanded: Bool = false
   ) -> ExactSceneChrome? {
     let row = chrome(node)
     if !arrangementOwnsBar(self, c) {
-      c.navigationItem.largeTitleDisplayMode = row?.large == 1 ? .always : .never
+      c.navigationItem.largeTitleDisplayMode = !expanded && row?.large == 1 ? .always : .never
     }
     syncBlankLargeTitle(self, c, node)
     let key = ObjectIdentifier(c)
@@ -692,7 +770,18 @@ extension SessionView {
   private func notifyNavigationObservers(_ controller: UIViewController) {
     let item = controller.navigationItem
     let back = item.leftBarButtonItem as? BoundBackItem
+    #if BACK_GUARDS
+      let guarded = item.leftBarButtonItem as? GuardBackButton
+    #endif
     projectNativeNavigationItem(self, controller)
+    #if BACK_GUARDS
+      if let guarded, guarded.guardAction != nil {
+        item.hidesBackButton = true
+        let others = item.leftBarButtonItems?.filter { $0 !== guarded } ?? []
+        guarded.supplemented = !others.isEmpty
+        if item.leftBarButtonItem !== guarded { item.leftBarButtonItems = [guarded] + others }
+      }
+    #endif
     // A module menu must supplement system Back or follow the host's bound Back.
     if let back, var items = item.leftBarButtonItems, moveBackFirst(back, in: &items) {
       item.leftBarButtonItems = items
@@ -738,6 +827,84 @@ extension SessionView {
   private func scrollEnd(_ reader: UIScrollView) -> CGFloat {
     reader.contentSize.height + reader.adjustedContentInset.bottom - reader.bounds.height
   }
+  #if os(iOS)
+    // UIKit can host a large title in the top reader. A reader mounted
+    // below fixed controls would clip that title above its own bounds.
+    private func clipsLargeTitle(_ c: UIViewController, _ reader: UIScrollView) -> Bool {
+      guard #available(iOS 26.0, *), c.navigationItem.largeTitleDisplayMode == .always,
+        reader.clipsToBounds, let page = c.viewIfLoaded, reader.isDescendant(of: page)
+      else { return false }
+      return reader.convert(reader.bounds, to: page).minY > page.bounds.minY + 0.5
+    }
+
+    func reconcileSplitTitle(_ entry: ExactSceneEntry) {
+      guard #available(iOS 26.0, *), let c = controllers[entry.visit],
+        c.navigationController?.topViewController === c, !arrangementOwnsBar(self, c),
+        let reader = c.contentScrollView(for: .top), clipsLargeTitle(c, reader)
+      else { return }
+      c.setContentScrollView(nil, for: .top)
+      c.navigationController?.navigationBar.setNeedsLayout()
+    }
+  #endif
+
+  #if os(iOS)
+    // Use the navigation controller's real toolbar. The search placement item
+    // keeps the same UISearchController, delegate, marked text and field identity.
+    @available(iOS 26.0, *)
+    func placePrimarySearch(_ c: UIViewController, in nav: UINavigationController,
+                                    expanded: Bool) {
+      let item = c.navigationItem
+      let previous = c.toolbarItems ?? []
+      guard item.searchController != nil || !previous.isEmpty else { return }
+      let owned = previous.first === item.searchBarPlacementBarButtonItem
+      let bottom = expanded && nav.topViewController === c
+        && traitCollection.verticalSizeClass == .compact && bounds.width > bounds.height
+        && item.searchController != nil
+      guard previous.isEmpty || owned else { return }
+      if bottom {
+        let current = item.rightBarButtonItems ?? []
+        // A narrow primary still owns the same search field. UIKit presents
+        // its magnifier in the toolbar and expands it above the keyboard.
+        let placement: UINavigationItem.SearchBarPlacement =
+          compactSidebarRequest(c) == true ? .integratedButton : .integrated
+        if !item.searchBarPlacementAllowsToolbarIntegration || item.preferredSearchBarPlacement != placement {
+          item.searchBarPlacementAllowsToolbarIntegration = true
+          item.preferredSearchBarPlacement = placement
+        }
+        let actions = current.compactMap { $0 as? ProjectedBarButton }.filter { $0.compactPrimary == nil }
+        // Filtering can remove the collapse control. A prominent action
+        // must not migrate into the search toolbar and reappear twice.
+        let action = compactSidebarRequest(c) == nil && actions.count == 1
+          && actions[0].image != nil && actions[0].style != .prominent ? actions.first : nil
+        if let search = item.searchController, !search.isActive {
+          search.hidesNavigationBarDuringPresentation = !actions.contains { $0.style == .prominent }
+        }
+        if let action {
+          item.rightBarButtonItems = current.filter { $0 !== action }
+        }
+        if !owned || action != nil || (previous.count > 1 && !actions.isEmpty) {
+          var items = [item.searchBarPlacementBarButtonItem]
+          if let action {
+            items.append(.flexibleSpace())
+            items.append(action)
+          }
+          c.setToolbarItems(items, animated: false)
+        }
+        if nav.isToolbarHidden { nav.setToolbarHidden(false, animated: false) }
+      } else if owned {
+        c.setToolbarItems(nil, animated: false)
+        nav.setToolbarHidden(true, animated: false)
+        item.searchController?.hidesNavigationBarDuringPresentation = true
+        item.searchBarPlacementAllowsToolbarIntegration = false
+        item.preferredSearchBarPlacement = .stacked
+        if let prior = previous.last as? ProjectedBarButton,
+          !(item.rightBarButtonItems ?? []).contains(where: { $0 is ProjectedBarButton }) {
+          item.rightBarButtonItems = [prior] + (item.rightBarButtonItems ?? [])
+        }
+      }
+    }
+  #endif
+
   func applyBar(
     _ nav: UINavigationController, _ entries: [ExactSceneEntry], _ s: Snapshot,
     column: Bool = false, deferHidden: (Bool) -> Bool = { _ in false }
@@ -752,19 +919,35 @@ extension SessionView {
     if hidden && !pending && !nav.isNavigationBarHidden {
       nav.setNavigationBarHidden(true, animated: false)
     }
+    // A split already has a navigation row for each column. Keep the title
+    // in that row. Re-evaluate on collapse so the stack regains large titles.
+    let expanded = column && entries.first.map { splitColumnCount($0.outlet) > 1 } == true
     nav.navigationBar.prefersLargeTitles =
-      results != nil || entries.contains { chrome($0.node)?.large == 1 }
+      results != nil || (!expanded && entries.contains { chrome($0.node)?.large == 1 })
       || (nav.navigationBar.prefersLargeTitles && arrangementOwnsBar(self, nav))
     let zeroIsView = column && allowZeroScrollSeed()
     for entry in entries {
       guard let c = controllers[entry.visit] else { continue }
       if column { worked("chrome", entry.node) }
-      let r = projectChromeTitle(c, entry.node, in: s, on: nav.navigationBar)
+      let r = projectChromeTitle(c, entry.node, in: s, on: nav.navigationBar, expanded: expanded)
+      #if os(iOS)
+        // Extend opaque detail paint through the safe margins without widening
+        // the document or moving interactive content under a sensor housing.
+        if entry.column != 0, c.tabBarController != nil,
+          let page = c.viewIfLoaded, let root = views[entry.node],
+          let fill = root.backgroundColor, fill.cgColor.alpha == 1
+        {
+          page.backgroundColor = fill
+        }
+      #endif
       let scroll = r.flatMap {
         $0.scroll != 0 || zeroIsView ? views[$0.scroll] as? UIScrollView : nil
       }
       if !arrangementOwnsBar(self, c) {
-        let reader = scroll ?? nativeRootScrollView(self, views[entry.node] ?? c.viewIfLoaded)
+        var reader = scroll ?? nativeRootScrollView(self, views[entry.node] ?? c.viewIfLoaded)
+        #if os(iOS)
+          if let readerView = reader, clipsLargeTitle(c, readerView) { reader = nil }
+        #endif
         // When a fitting document first gains travel, UIKit can anchor its
         // old bottom to the new bottom. It was resting at the top as well.
         let top = reader.map { -$0.adjustedContentInset.top }
@@ -782,6 +965,13 @@ extension SessionView {
         }
       }
       applyChromeBarItems(c, routeNode: entry.node, chrome: r, in: s)
+      #if os(iOS)
+        if #available(iOS 26.0, *), entry.column == 0,
+          traitCollection.userInterfaceIdiom == .phone
+        {
+          placePrimarySearch(c, in: nav, expanded: expanded)
+        }
+      #endif
       notifyNavigationObservers(c)
     }
     if pending { return }

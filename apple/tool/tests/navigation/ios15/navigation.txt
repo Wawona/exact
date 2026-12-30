@@ -1,0 +1,20 @@
+iphonesimulator 15.0 exit 0
+2ad4bd9757fb296575e96d2bdd47eeca3eb824f52c1b94a16814820110c44868
+ platform IOSSIMULATOR
+    minos 15.0
+      sdk 27.3
+iphoneos 15.0 exit 0
+966116158d9f06dec08b7c1868e66f2c089325e58c820ecd1eb39e0326f6997d
+ platform IOS
+    minos 15.0
+      sdk 27.3
+iphonesimulator 16.0 exit 0
+5492516fad7818ee04556fcaccb3269f346e8535143808b3067d4ede566b0f5e
+ platform IOSSIMULATOR
+    minos 16.0
+      sdk 27.3
+iphoneos 16.0 exit 0
+936ce2d798e5a09d6da1b78f59e615d5b73575d2d89ea73fa8c5aa8d5d83cabe
+ platform IOS
+    minos 16.0
+      sdk 27.3

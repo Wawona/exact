@@ -1,0 +1,33 @@
+{
+  "source": "06b013b9cf4199c4bf07d71cda48b691993dbb5c",
+  "probe": "06b013b9cf4199c4bf07d71cda48b691993dbb5c",
+  "destination": {
+    "architecture": "arm64",
+    "deviceId": "7431A623-1860-4D2F-971D-D91FEE812CB9",
+    "deviceName": "iPhone 17",
+    "modelName": "iPhone 17",
+    "osBuildNumber": "24B8117",
+    "osVersion": "27.2",
+    "platform": "iOS Simulator"
+  },
+  "build": "succeeded",
+  "resultBundle": "Test-WawonaProductUITests-2026.12.26_19-53-07--0800.xcresult",
+  "consoleSHA256": "42c158589281f1b13cd9d578a5bb2d03168a5b78f158aa2b3a18b0a37b35ce23",
+  "counts": {
+    "expectedFailures": 0,
+    "failed": 0,
+    "notRun": 0,
+    "passed": 1,
+    "skipped": 0,
+    "total": 1
+  },
+  "results": [
+    {
+      "displayName": "testTransitions()",
+      "errorMessages": [],
+      "identifier": "HiddenTabs/testTransitions()",
+      "state": "Passed",
+      "targetName": "WawonaProductUITests"
+    }
+  ]
+}

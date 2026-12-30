@@ -408,6 +408,7 @@ final class SessionView: UIView {
   var session: UnsafeMutableRawPointer?
   var snapshot: Snapshot?
   var views: [UInt32: UIView] = [:]
+  var displayNoneHidden = Set<UInt32>()
   var controllers: [UInt64: UIViewController] = [:]
   var navigation: [UInt32: UINavigationController] = [:]
   var modals = ModalState()
@@ -500,6 +501,136 @@ final class SessionView: UIView {
   _: T, _: UInt32, _: UIView
 ) -> Bool { false }
 
+@MainActor
+func checkHiddenTabs(_ check: (Bool, String) -> Void) throws {
+  let host = SessionView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+  let snapshot = Snapshot()
+  host.snapshot = snapshot
+  snapshot.roleMap = [2: .button]
+  let first = SceneRevision()
+  first.header = ExactSceneHeader(revision: 1, whole: 1, roots: 1)
+  first.children = [1]
+  first.nodes = [
+    ExactSceneNode(node: 1, kind: SceneKind.box.rawValue, width: 320, height: 44),
+    ExactSceneNode(
+      node: 2, kind: SceneKind.button.rawValue, flags: SceneFlag.pressable, width: 100, height: 44),
+  ]
+  first.nodeChildren = [1: [2]]
+  let hidden = ExactSceneAuthored(node: 1, role: 0, state: SceneState.displayNone)
+  first.roles = [hidden]
+  try host.apply(first)
+  guard let tab = host.views[2] else {
+    check(false, "tab fixture was never mounted")
+    return
+  }
+  check(tab.isHidden, "whole chrome projection revealed a hidden tab")
+  check(tab.hitTest(CGPoint(x: 5, y: 5), with: nil) == nil, "hidden tab accepted a hit")
+  #if ACCESSIBILITY_HIDDEN
+    check(tab.accessibilityElementsHidden, "hidden tab exposed accessibility descendants")
+  #endif
+
+  let cover = SceneRevision()
+  cover.header = ExactSceneHeader(revision: 2, whole: 0, roots: 1)
+  cover.children = [1]
+  cover.covered = [ExactSceneCovered(node: 2, whole: 1)]
+  try host.apply(cover)
+  let reveal = SceneRevision()
+  reveal.header = ExactSceneHeader(revision: 3, whole: 0, roots: 1)
+  reveal.children = [1]
+  reveal.removals = [ExactSceneRemoval(table: SceneTable.authored.rawValue, key: 1)]
+  try host.apply(reveal)
+  check(tab.isHidden, "removing display:none overrode chrome coverage")
+
+  let uncover = SceneRevision()
+  uncover.header = ExactSceneHeader(revision: 4, whole: 0, roots: 1)
+  uncover.children = [1]
+  uncover.removals = [ExactSceneRemoval(table: SceneTable.covered.rawValue, key: 2)]
+  try host.apply(uncover)
+  check(!tab.isHidden && host.views[2] === tab, "uncovered tab did not return in place")
+  check(tab.hitTest(CGPoint(x: 5, y: 5), with: nil) != nil, "visible tab rejected a hit")
+  #if ACCESSIBILITY_HIDDEN
+    check(!tab.accessibilityElementsHidden, "visible tab retained accessibility suppression")
+  #endif
+  let hide = SceneRevision()
+  hide.header = ExactSceneHeader(revision: 5, whole: 0, roots: 1)
+  hide.children = [1]
+  hide.roles = [hidden]
+  try host.apply(hide)
+  check(tab.isHidden, "authored-only update missed descendant")
+  let point = CGPoint(x: 5, y: 5)
+  check(tab.hitTest(point, with: nil) == nil, "authored-only hide accepted a hit")
+  #if ACCESSIBILITY_HIDDEN
+    check(tab.accessibilityElementsHidden, "authored-only hide exposed descendants")
+  #endif
+  let move = SceneRevision()
+  move.header = ExactSceneHeader(revision: 6, whole: 0, roots: 2)
+  move.children = [1, 2]
+  move.nodes = [first.nodes[0]]
+  try host.apply(move)
+  check(!tab.isHidden, "tab moved to root retained hidden ancestor")
+  check(host.views[2] === tab, "moving the tab replaced its native view")
+  check(tab.hitTest(point, with: nil) != nil, "moved tab rejected a hit")
+  #if ACCESSIBILITY_HIDDEN
+    check(!tab.accessibilityElementsHidden, "moved tab retained access suppression")
+  #endif
+
+}
+
+@MainActor
+func checkMountedField(_ field: UITextField, in window: UIWindow, _ check: (Bool, String) -> Void)
+  throws
+{
+  let host = SessionView(frame: window.bounds)
+  let scene = Snapshot()
+  host.snapshot = scene
+  guard let presenter = window.rootViewController, presenter.view.window === window else {
+    check(false, "field probe needs a mounted root controller")
+    return
+  }
+  presenter.view.addSubview(host)
+  defer { host.removeFromSuperview() }
+  let first = SceneRevision()
+  first.header = ExactSceneHeader(revision: 1, whole: 1, roots: 1)
+  first.children = [1]
+  first.nodes = [
+    ExactSceneNode(node: 1, width: 320, height: 80),
+    ExactSceneNode(node: 2, width: 240, height: 48),
+  ]
+  first.nodeChildren = [1: [2]]
+  try host.apply(first)
+  host.views[2]?.removeFromSuperview()
+  field.frame = CGRect(x: 0, y: 0, width: 240, height: 48)
+  host.views[2] = field
+  host.addSubview(field)
+  check(field.window === window && field.becomeFirstResponder(), "field did not acquire focus")
+  field.text = "Desktop"
+  let hide = SceneRevision()
+  hide.header = ExactSceneHeader(revision: 2, whole: 0, roots: 1)
+  hide.children = [1]
+  hide.roles = [ExactSceneAuthored(node: 1, state: SceneState.displayNone)]
+  try host.apply(hide)
+  check(field.isHidden && !field.isFirstResponder, "concealed field retained keyboard focus")
+  check(field.hitTest(CGPoint(x: 50, y: 22), with: nil) == nil, "concealed field accepted a hit")
+  #if ACCESSIBILITY_HIDDEN
+    check(field.accessibilityElementsHidden, "concealed field exposed descendants")
+  #endif
+  let modal = UIViewController()
+  modal.modalPresentationStyle = .overFullScreen
+  presenter.present(modal, animated: false)
+  check(presenter.presentedViewController === modal, "modal was not presented")
+  presenter.dismiss(animated: false)
+  check(presenter.presentedViewController == nil, "modal failed to dismiss")
+  check(field.isHidden && !field.isFirstResponder, "modal dismissal reactivated hidden field")
+  let reveal = SceneRevision()
+  reveal.header = ExactSceneHeader(revision: 3, whole: 0, roots: 1)
+  reveal.children = [1]
+  reveal.removals = [ExactSceneRemoval(table: SceneTable.authored.rawValue, key: 1)]
+  try host.apply(reveal)
+  check(!field.isHidden && field.text == "Desktop", "restoring field lost its value")
+  check(!field.isFirstResponder && field.becomeFirstResponder(), "field focus did not recover")
+  field.resignFirstResponder()
+}
+
 @main
 @MainActor
 struct ReadoutApplierProbeMain {
@@ -507,6 +638,7 @@ struct ReadoutApplierProbeMain {
     var failures: [String] = []
     func check(_ ok: Bool, _ msg: String) { if !ok { failures.append(msg) } }
 
+    try! checkHiddenTabs(check)
     let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
     let host = SessionView(frame: window.bounds)
     window.addSubview(host)
@@ -521,6 +653,9 @@ struct ReadoutApplierProbeMain {
     host.controllers[1] = vc
     host.navigation[1] = nav
     window.rootViewController = nav
+    window.makeKeyAndVisible()
+    try! checkMountedField(UITextField(), in: window, check)
+    try! checkMountedField(UISearchTextField(), in: window, check)
 
     // Frame 1: route 20 -> header 21 (Covered) -> trailing progress readout 27, leading text readout 28, button 23.
     let r1 = SceneRevision()
@@ -701,6 +836,10 @@ struct ReadoutApplierProbeMain {
     r4a.texts = [ExactSceneText(node: 28)]
     r4a.nextText = [28: "HiddenWhileCovered."]
     r4a.nextCoveredRoutes = [20]
+    r4a.roles = [
+      ExactSceneAuthored(
+        node: 27, role: SceneRole.status.rawValue, state: SceneState.valued | SceneState.displayNone)
+    ]
     _ = try! host.apply(r4a)
     check(host.entryByNode[30]?.visit == 2, "missing covering route")
     check(
@@ -718,6 +857,13 @@ struct ReadoutApplierProbeMain {
     r4b.nextCoveredRoutes = []
     _ = try! host.apply(r4b)
     check(host.entryByNode[30] == nil, "retained a retired covering route")
+    check(progressView.isHidden, "route dismissal exposed an authored-hidden bar item")
+    let showReadout = SceneRevision()
+    showReadout.header = ExactSceneHeader(revision: 50, whole: 0, roots: 1)
+    showReadout.children = [20]
+    showReadout.roles = r3.roles
+    _ = try! host.apply(showReadout)
+    checkPresentedInBar(progressView, "restored native progress item")
     check(!progressView.isUserInteractionEnabled, "uncovered readout took touch input")
     check(
       !progressView.accessibilityElementsHidden && !statusLabel.accessibilityElementsHidden,

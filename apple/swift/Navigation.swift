@@ -635,8 +635,12 @@ extension SessionView: UINavigationControllerDelegate, UISheetPresentationContro
     }
     if interactionChanged || !changedGroups.isEmpty {
       take()
-      for group in changedGroups {
-        modals.navigation[group]?.sheetPresentationController?.invalidateDetents()
+      // Only custom detents have a resolver to invalidate. UIKit sizes
+      // its built-in medium and large stops as the container changes.
+      if #available(iOS 16, *) {
+        for group in changedGroups {
+          modals.navigation[group]?.sheetPresentationController?.invalidateDetents()
+        }
       }
     }
     if let failure { refuse(failure) }

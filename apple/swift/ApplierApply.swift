@@ -286,6 +286,7 @@ extension SessionView {
     #if APPEARANCE && SCROLL && VIEWPORT && NAV_CHROME
       if !whole { addTitleFrames(revision, &geometry) }
     #endif
+    let displayRoots = whole ? [] : displayChanges(snapshot, revision, removedNodes(.authored))
     if !whole { addTextBoxFrames(self, revision, &geometry) }
     #if DEVELOPMENT && COLOUR_SCOPES
       if appliesScopes {
@@ -612,7 +613,11 @@ extension SessionView {
         resizeScroll(scroll, id, listSizeHook(self, scroll, id, size))
       }
     #endif
-    let movedSubtrees = snapshot.subtree(movedChildren)
+    let movedSubtrees = snapshot.subtree(movedChildren + movedRoots)
+    if !whole {
+      for id in movedSubtrees { applyDisplayNone(id, snapshot) }
+      for id in snapshot.subtree(displayRoots) { applyDisplayNone(id, snapshot) }
+    }
     #if ACCESSIBILITY_HIDDEN
       if !whole { projectUnmountedHidden() }
       gates.formUnion(movedSubtrees)
@@ -662,8 +667,8 @@ extension SessionView {
       }
     #endif
     for id in gates {
-      guard let view = views[id], let n = snapshot.node(id) else { continue }
       applyDisplayNone(id, snapshot)
+      guard let view = views[id], let n = snapshot.node(id) else { continue }
       if nativeSearchField(view) {
         applySearchGate(view, snapshot, n)
         continue
@@ -706,10 +711,12 @@ extension SessionView {
       vectorAccessibilitySeed(view)
     }
     #if NAV_CHROME
-      let coverage =
+      var coverage =
         whole
         ? Set(views.keys)
         : Set(replaced + revision.covered.map(\.node) + removedNodes(.covered))
+      // Releasing chrome coverage must never reveal a display:none subtree.
+      coverage.subtract(displayNoneHidden)
       let nativeScrollChanged =
         nativeScrollRemoved || nativeParentChanged
         || (nativeViewType(self) != nil
@@ -824,39 +831,46 @@ extension SessionView {
   #if !APPEARANCE
     func paintChildren(_ id: UInt32, in snapshot: Snapshot) -> [UInt32] { snapshot.children(id) }
   #endif
-  @inline(__always)
+  private func displayNone(_ id: UInt32, _ snapshot: Snapshot) -> Bool {
+    let row: ExactSceneAuthored? = snapshot.row(id, .authored)
+    return (row?.state ?? 0) & SceneState.displayNone != 0
+  }
+
+  private func displayChanges(_ old: Snapshot, _ rev: Revision, _ removed: [UInt32]) -> [UInt32] {
+    rev.roles.filter {
+      ($0.state & SceneState.displayNone != 0) != displayNone($0.node, old)
+    }.map(\.node) + removed.filter { displayNone($0, old) }
+  }
+
   private func applyDisplayNone(_ id: UInt32, _ snapshot: Snapshot) {
-    let hidden = hasDisplayNoneInChain(id, snapshot)
+    var ancestor = Int64(id)
+    var depth = 0
+    var seen = Set<UInt32>()
+    while let node = UInt32(exactly: ancestor) {
+      if displayNone(node, snapshot) { break }
+      // Avoid allocations for shallow paths. Fail closed on a malformed cycle.
+      if depth >= 64 && !seen.insert(node).inserted { break }
+      depth += 1
+      ancestor = snapshot.parent(node)
+    }
+    let hidden = ancestor >= 0
     if hidden {
       displayNoneHidden.insert(id)
-      if let view = views[id], !view.isHidden { view.isHidden = true }
-      #if APPEARANCE
-        if let layer = layers[id], !layer.isHidden { layer.isHidden = true }
-      #endif
-    } else if displayNoneHidden.remove(id) != nil {
-      if let view = views[id], view.isHidden { view.isHidden = false }
-      #if APPEARANCE
-        if let layer = layers[id], layer.isHidden { layer.isHidden = false }
+    } else if displayNoneHidden.remove(id) == nil {
+      return
+    }
+    if let view = views[id] {
+      #if NAV_CHROME
+        let coverage: ExactSceneCovered? = snapshot.row(id, .covered)
+        view.isHidden = hidden || coverage?.whole == 1
+      #else
+        view.isHidden = hidden
       #endif
     }
+    #if APPEARANCE
+      if let layer = layers[id], layer.isHidden != hidden { layer.isHidden = hidden }
+    #endif
   }
-
-  @inline(__always)
-  private func hasDisplayNoneInChain(_ id: UInt32, _ snapshot: Snapshot) -> Bool {
-    var cur = Int64(id)
-    var hops = 0
-    while cur >= 0 && hops < 64 {
-      if let authored: ExactSceneAuthored = snapshot.row(UInt32(cur), .authored),
-        (authored.state & SceneState.displayNone) != 0
-      {
-        return true
-      }
-      cur = snapshot.parent(UInt32(cur))
-      hops += 1
-    }
-    return false
-  }
-
   func remove(_ id: UInt32) {
     prepareExitMotionHook(self, id)
     #if IMAGES

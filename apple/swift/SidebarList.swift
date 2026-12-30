@@ -1,6 +1,71 @@
 import UIKit
 
 @MainActor final class SidebarLists {
+  #if os(iOS) && IMAGES && ACCESSIBILITY
+    fileprivate var sections: [UInt32: ListRows] = [:]
+
+    // Preserve arbitrary grouped controls. Only grouped actions with a symbol,
+    // a caption and optional secondary caption or accessory are list cells.
+    private func item(_ host: SessionView, _ scene: Snapshot, _ id: UInt32, _ card: UIView)
+      -> ListRows.Item?
+    {
+      guard let site: ExactSceneSite = scene.row(id, .site), site.grouped_edges & 1 != 0,
+        let node = scene.node(id), node.frame.height >= 44,
+        let control = host.views[id] as? SceneControl, control.superview === card,
+        host.accessState(id) & (SceneState.hidden | SceneState.displayNone) == 0
+      else { return nil }
+      var labels: [UILabel] = []
+      var symbols: [(String, UIColor)] = []
+      for child in scene.subtree([id]) where child != id {
+        guard let element = scene.node(child), !element.frame.isEmpty else { continue }
+        if let label = host.views[child] as? UILabel {
+          labels.append(label)
+        } else if groupedSymbol(scene, element), let image = host.views[child] {
+          symbols.append((host.currentImageSource(scene, child), image.tintColor))
+        } else if let view = host.views[child], view is UIControl || view is UIScrollView {
+          return nil
+        }
+      }
+      labels.sort { $0.frame.minY < $1.frame.minY }
+      guard (1...2).contains(labels.count), let title = labels.first?.text, !title.isEmpty,
+        (1...2).contains(symbols.count),
+        let icon = symbols.first(where: { $0.0 != "circle" && $0.0 != "chevron.forward" })
+      else { return nil }
+      let marker = symbols.first { $0.0 == "circle" }?.1
+      let disclosure = symbols.contains { $0.0 == "chevron.forward" }
+      guard symbols.count == 1 || marker != nil || disclosure else { return nil }
+      return ListRows.Item(id: id, generation: node.generation, title: title,
+        subtitle: labels.count == 2 ? labels[1].text : nil, symbol: icon.0, tint: icon.1,
+        marker: marker, disclosure: disclosure,
+        selected: stateTraits(host.accessState(id)).contains(.selected),
+        height: node.frame.height, source: control)
+    }
+
+    fileprivate func project(_ host: SessionView, _ scene: Snapshot, _ id: UInt32) {
+      let sidebar = columns.values.contains { $0.cards.contains(id) }
+      let children = scene.children(id)
+      guard let card = host.views[id], !children.isEmpty else {
+        sections.removeValue(forKey: id)?.detach()
+        return
+      }
+      let rows = children.compactMap { item(host, scene, $0, card) }
+      guard rows.count == children.count else {
+        sections.removeValue(forKey: id)?.detach()
+        return
+      }
+      if sections[id]?.sidebar != sidebar {
+        sections.removeValue(forKey: id)?.detach()
+        let list = ListRows(sidebar: sidebar)
+        list.activate = { [weak host] row in
+          guard let host, host.views[row.id] === row.source,
+            host.snapshot?.node(row.id)?.generation == row.generation else { return }
+          host.press(row.source)
+        }
+        sections[id] = list
+      }
+      sections[id]?.update(rows, in: card)
+    }
+  #endif
   fileprivate var inspectorScroll: UInt32 = 0
   fileprivate var inspectorCards: [UInt32: UIView] = [:]
   fileprivate var columns: [ObjectIdentifier: SidebarColumn] = [:]
@@ -29,8 +94,14 @@ import UIKit
     }
     content = next
     saved = next.map { ($0.backgroundColor, $0.isOpaque) }
-    next?.backgroundColor = .clear
-    next?.isOpaque = false
+    if #available(iOS 26.0, *) {
+      next?.backgroundColor = .clear
+      next?.isOpaque = false
+    } else {
+      // Sibling stacks lack the split controller's sidebar material. UIKit 18
+      // resolves a selected sidebar cell to systemBackground in light mode.
+      next?.backgroundColor = .systemGroupedBackground
+    }
   }
 
   func select(_ row: UIView?) {
@@ -41,13 +112,21 @@ import UIKit
     if addedTrait { highlight?.superview?.accessibilityTraits.remove(.selected) }
     highlight?.removeFromSuperview()
     highlight = nil
-    guard #available(iOS 26.0, *), let row else { return }
+    guard let row else { return }
     addedTrait = !row.accessibilityTraits.contains(.selected)
     row.accessibilityTraits.insert(.selected)
-    let traits = row.traitCollection.modifyingTraits { $0.listEnvironment = .sidebar }
+    let traits: UITraitCollection
+    let background: UIBackgroundConfiguration
+    if #available(iOS 18.0, *) {
+      traits = row.traitCollection.modifyingTraits { $0.listEnvironment = .sidebar }
+      background = .listCell()
+    } else {
+      traits = row.traitCollection
+      background = .listSidebarCell()
+    }
     var state = UICellConfigurationState(traitCollection: traits)
     state.isSelected = true
-    let config = UIBackgroundConfiguration.listCell().updated(for: state)
+    let config = background.updated(for: state)
     let plate = UIView(frame: row.bounds)
     plate.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     plate.isUserInteractionEnabled = false
@@ -76,41 +155,59 @@ import UIKit
       stringBytes { exact_snapshot_side_text(scene.raw, SceneTable.entry.rawValue, visit, $0) }
     }
     if scroll != 0 {
-      for section in scene.children(scroll) {
-        for card in scene.children(section) {
-          for id in scene.children(card) {
-            guard let site: ExactSceneSite = scene.row(id, .site), site.grouped_edges & 1 != 0
-            else {
-              continue
-            }
-            cards.insert(card)
-            guard let href: ExactSceneHref = scene.row(id, .href), href.external == 0 else {
-              continue
-            }
-            if let path, !path.isEmpty,
-              path
-                == stringBytes({
-                  exact_snapshot_side_text(scene.raw, SceneTable.href.rawValue, UInt64(id), $0)
-                })
-            {
-              matches.append(id)
-            }
-            let children = scene.children(id)
-            if children.count > 1, let tail = children.last,
-              let child = scene.node(tail), groupedSymbol(scene, child),
-              host.currentImageSource(scene, tail) == "chevron.forward",
-              let arrow = host.views[tail], !arrow.isHidden || disclosures[tail] === arrow
-            {
-              arrows[tail] = arrow
-            }
+      // A catalog can put controls and a list inside the same scroll owner.
+      // Use the grouped row's parent, independent of intervening layout wrappers.
+      for id in scene.subtree([scroll]) {
+        guard let site: ExactSceneSite = scene.row(id, .site), site.grouped_edges & 1 != 0,
+          let card = UInt32(exactly: scene.parent(id))
+        else { continue }
+        let href: ExactSceneHref? = scene.row(id, .href)
+        let internalLink = href?.external == 0
+        let direct =
+          UInt32(exactly: scene.parent(card)).map {
+            scene.parent($0) == Int64(scroll)
+          } == true
+        #if ACCESSIBILITY
+          let selected = stateTraits(host.accessState(id)).contains(.selected)
+        #else
+          let selected = false
+        #endif
+        guard direct || internalLink || selected else { continue }
+        cards.insert(card)
+        if internalLink {
+          if let path, !path.isEmpty,
+            path
+              == stringBytes({
+                exact_snapshot_side_text(scene.raw, SceneTable.href.rawValue, UInt64(id), $0)
+              })
+          {
+            matches.append(id)
           }
+        } else if selected && destination != nil {
+          matches.append(id)
+        }
+        guard internalLink else { continue }
+        let children = scene.children(id)
+        if children.count > 1, let tail = children.last,
+          let child = scene.node(tail), groupedSymbol(scene, child),
+          host.currentImageSource(scene, tail) == "chevron.forward",
+          let arrow = host.views[tail], !arrow.isHidden || disclosures[tail] === arrow
+        {
+          arrows[tail] = arrow
         }
       }
     }
     for (id, view) in disclosures where arrows[id] !== view { view.isHidden = false }
     for view in arrows.values where !view.isHidden { view.isHidden = true }
     disclosures = arrows
-    select(matches.count == 1 ? host.views[matches[0]] : nil)
+    var selected = matches.count == 1 ? host.views[matches[0]] : nil
+    #if os(iOS) && IMAGES && ACCESSIBILITY
+      let lists = host.groupedLines.sidebars
+      for card in oldCards.union(cards) { lists.project(host, scene, card) }
+      if let row = selected, let card = UInt32(exactly: row.superview?.tag ?? -1),
+        lists.sections[card] != nil { selected = nil }
+    #endif
+    select(selected)
     mount(cards.isEmpty ? nil : next)
     if !cards.isEmpty, let chrome, let next {
       fills = cards
@@ -197,6 +294,20 @@ import UIKit
   _ host: SessionView, _ touched: Set<UInt32>, _ ancestors: Set<UInt32>
 ) {
   let lists = host.groupedLines.sidebars
+  #if os(iOS) && IMAGES && ACCESSIBILITY
+    if let scene = host.snapshot {
+      var dirty = Set<UInt32>()
+      for (card, list) in lists.sections where host.views[card] !== list.collection.superview {
+        dirty.insert(card)
+      }
+      for id in touched.union(ancestors) {
+        if lists.sections[id] != nil { dirty.insert(id) }
+        if let site: ExactSceneSite = scene.row(id, .site), site.grouped_edges & 1 != 0,
+          let card = UInt32(exactly: scene.parent(id)) { dirty.insert(card) }
+      }
+      for card in dirty { lists.project(host, scene, card) }
+    }
+  #endif
   if lists.inspectorScroll != 0, ancestors.contains(lists.inspectorScroll) {
     refreshInspectorCards(host, lists.inspectorScroll, force: true)
   }
@@ -213,7 +324,10 @@ import UIKit
 }
 
 @MainActor func sidebarCard(_ host: SessionView, _ id: UInt32) -> Bool {
-  host.groupedLines.sidebars.columns.values.contains { $0.cards.contains(id) }
+  #if os(iOS) && IMAGES && ACCESSIBILITY
+    if host.groupedLines.sidebars.sections[id] != nil { return true }
+  #endif
+  return host.groupedLines.sidebars.columns.values.contains { $0.cards.contains(id) }
 }
 
 @MainActor func adjustSidebarPaint(
@@ -232,3 +346,11 @@ import UIKit
   paint.background_light = 0
   paint.background_dark = 0
 }
+
+#if os(iOS) && IMAGES && ACCESSIBILITY
+  @MainActor func nativeListProjection(_ host: SessionView, _ id: UInt32) -> UIView? {
+    guard let list = host.groupedLines.sidebars.sections[id],
+      let card = host.views[id], list.collection.superview === card else { return nil }
+    return list.collection
+  }
+#endif

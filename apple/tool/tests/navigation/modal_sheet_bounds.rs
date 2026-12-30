@@ -750,8 +750,8 @@ fn modal_page_sheet_reports_container_bounds_across_presentation_and_detent_resi
     )?;
 
     let detent_order_seed_src = modal_src.replacen(
-        "if detents.map(\\.identifier) == [.large, .medium] {",
-        "if false && detents.map(\\.identifier) == [.large, .medium] {",
+        "if largeFirst {",
+        "if false && largeFirst {",
         1,
     );
     assert_ne!(detent_order_seed_src, modal_src);

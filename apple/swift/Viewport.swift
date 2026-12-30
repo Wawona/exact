@@ -735,6 +735,27 @@ func rotatesViewport(from old: CGSize, to size: CGSize, transform: CGAffineTrans
           overlap.left = max(overlap.left, Float(sides.left))
           overlap.right = max(overlap.right, Float(sides.right))
         }
+        #if NAV_CHROME && os(iOS)
+          // Floating search can cover the named reader without contributing
+          // to safeAreaInsets. Use the field, since the toolbar spans the window.
+          if #available(iOS 26, *), let route, chrome(route)?.scroll == id,
+            let window = scroll.window, !results
+          {
+            for nav in navigation.values where !nav.isToolbarHidden {
+              guard let page = nav.topViewController, page.viewIfLoaded?.tag == Int(route),
+                let search = page.navigationItem.searchController,
+                page.toolbarItems?.first === page.navigationItem.searchBarPlacementBarButtonItem,
+                !search.isActive else { continue }
+              let field = search.searchBar.searchTextField
+              guard field.window === window else { continue }
+              let rect = scroll.convert(field.bounds, from: field)
+              if rect.intersects(scroll.bounds), rect.midY > scroll.bounds.midY {
+                let gap = max(field.layoutMargins.top, field.bounds.height / 2)
+                overlap.bottom = max(overlap.bottom, Float(scroll.bounds.maxY - rect.minY + gap))
+              }
+            }
+          }
+        #endif
         let bottom = max(overlap.bottom, terms.keyboard.bottom - terms.reach.bottom)
         let before = scroll.adjustedContentInset
         let own = scroll.contentInset

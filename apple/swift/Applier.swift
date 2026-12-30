@@ -743,6 +743,39 @@ final class SessionView: UIView {
       }
     #endif
   }
+  #if os(iOS) && NAVIGATION
+    // Native tab controls can live outside the main group. Follow UIKit's
+    // physical hit through the tab bar before traversing the scene AX list.
+    @available(iOS 18.0, *)
+    override func accessibilityHitTest(_ point: CGPoint, event: UIEvent?) -> Any? {
+      var node = hitTest(point, with: event)
+      var element: UIView?
+      while let view = node, view !== self {
+        if view.accessibilityElementsHidden { break }
+        if element == nil, view.isAccessibilityElement { element = view }
+        if view is UITabBar, let element { return element }
+        node = view.superview
+      }
+      // Integrated search places its native controls beside the tab bar.
+      // Route through the same published chrome as the accessibility tree.
+      func control(in view: UIView) -> UIControl? {
+        guard !view.isHidden, !view.accessibilityElementsHidden, view.alpha > 0.01,
+          view.window === window, view.bounds.contains(view.convert(point, from: self))
+        else { return nil }
+        if let item = view as? UIControl, item.isAccessibilityElement, item.isEnabled {
+          return item
+        }
+        for child in view.subviews.reversed() {
+          if let item = control(in: child) { return item }
+        }
+        return nil
+      }
+      for case let root as UIView in appendTabBarAccessibility(self, []).reversed() {
+        if let item = control(in: root) { return item }
+      }
+      return super.accessibilityHitTest(point, event: event)
+    }
+  #endif
   override var accessibilityElements: [Any]? {
     get { rootAccessibility { accessibleContent(nil) } }
     set { super.accessibilityElements = newValue }

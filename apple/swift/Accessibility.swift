@@ -226,6 +226,9 @@ import UIKit
         ids.flatMap { id -> [Any] in
           guard covered?.contains(id) != true, accessExposed(id, in: snapshot) else { return [] }
           let role = snapshot.role(id)
+          // A projected section is a UIKit accessibility container. Walking
+          // its scene children would publish the hidden action sources.
+          if let list = nativeListProjection(self, id) { return [list] }
           let children = { accessContent(snapshot.children(id)) }
           // UIKit owns the presented subtree. A sheet asks for its own contents.
           if nativeDialogOwnsAccessibility(id) { return id == root ? children() : [] }
@@ -635,3 +638,5 @@ private func setSceneTraits<T: UIView>(_: T, _ view: UIView, _ traits: UIAccessi
   false
 }
 @MainActor private func chromeReadoutInert(_: some UIView, _: UInt32, _: Snapshot) -> Bool? { nil }
+
+@MainActor private func nativeListProjection(_: some UIView, _: UInt32) -> UIView? { nil }
