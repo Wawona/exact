@@ -1,0 +1,28 @@
+name: ExactTvOSStock
+options:
+  bundleIdPrefix: dev.exact.trial
+  deploymentTarget:
+    tvOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    PRODUCT_BUNDLE_IDENTIFIER: dev.exact.trial.tvos.stock
+    PRODUCT_NAME: ExactTvOSStock
+    TARGETED_DEVICE_FAMILY: "3"
+    SWIFT_VERSION: "5.0"
+    ENABLE_DEBUG_DYLIB: NO
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_UILaunchScreen_Generation: YES
+    INFOPLIST_KEY_CFBundleDisplayName: TV Stock
+    CODE_SIGNING_ALLOWED: YES
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGNING_REQUIRED: NO
+targets:
+  ExactTvOSStock:
+    type: application
+    platform: tvOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.exact.trial.tvos.stock
