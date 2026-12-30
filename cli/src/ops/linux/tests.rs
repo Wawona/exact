@@ -254,11 +254,14 @@ fn seeded_linux_native_view_keeps_its_checked_app_worker() {
     fs::write(
         root.join("app.contract"),
         r#"use item-entry from "local/item-entry"
+type SurfaceCapability = { ready: bool, generation: number }
 component App:
   resource caption = heading("Wawona") as shape string else empty()
+  resource capability = exactSurface("native-provider") as shape SurfaceCapability
   view:
     column:
       text caption
+      text `${capability.ready} ${capability.generation}`
       item-entry prompt=caption
 "#,
     )
@@ -282,6 +285,21 @@ component App:
         app.provider(&plan),
         exact_linux_api::Provider::ScriptProviders
     );
+    assert!(plan.fetches.is_empty());
+    let names = exact_core_plan::app_source_names(&plan).collect::<Vec<_>>();
+    assert!(names.contains(&"heading"));
+    assert!(!names.contains(&"exactSurface"));
+    let resource = plan.resources.iter().find(|r| plan.str(r.source) == "exactSurface").unwrap();
+    let expected = exact_plan::Value::record(plan.type_(resource.ty).fields.iter().map(|f| {
+        match plan.str(plan.field(f).name) {
+            "ready" => exact_plan::Value::Bool(false),
+            "generation" => exact_plan::Value::Number(0.),
+            field => panic!("unexpected capability field: {field}"),
+        }
+    }).collect());
+    assert_eq!(exact_core_plan::host_facts::project(
+        &plan, resource, &exact_core_plan::host_facts::HostFacts::default()
+    ), Some(expected));
     let data = exact_linux_api::encode(&app, &plan).unwrap();
     let digest: [u8; 32] = Sha256::digest(&data).into();
     let (decoded, _) = exact_linux_api::providers::decode_script(&data, digest).unwrap();

@@ -321,7 +321,8 @@ component App:
 fn seeded_data_windows_keep_host_facts_out_of_the_transport() {
     let root = tempfile::tempdir().unwrap();
     let text = WINDOWS
-        .replace("component App:", "source load() -> number:\n  url \"https://example.org/count\"\ntype Size = { width: number }\ncomponent App:\n  resource count = load() as shape number\n  resource size = exactViewport() as shape Size");
+        .replace("component App:", "source load() -> number:\n  url \"https://example.org/count\"\ntype Size = { width: number }\ntype SurfaceCapability = { ready: bool, generation: number }\ncomponent App:\n  resource count = load() as shape number\n  resource size = exactViewport() as shape Size\n  resource capability = exactSurface(\"native-provider\") as shape SurfaceCapability")
+        .replace("      text (page.hasFocus", "      text `${capability.ready} ${capability.generation}`\n      text (page.hasFocus");
     let mut plan = contract::compile(&text).unwrap();
     let app = describe(root.path(), &plan, false).unwrap();
     assert_eq!(app.provider(&plan), Provider::ReadsCommands);
@@ -340,6 +341,12 @@ fn seeded_data_windows_keep_host_facts_out_of_the_transport() {
         decode(&bytes).err().unwrap(),
         "incompatible Linux application"
     );
+    // A valid HTTPS call remains admitted, but cannot claim a reserved host slot.
+    let surface = plan.sources.iter().position(|s| plan.str(s.name) == "exactSurface").unwrap();
+    let mut forged = plan.clone();
+    forged.fetches[0].source = exact_plan::SourcesId(surface as u32);
+    assert!(describe(root.path(), &forged, false).is_err());
+    assert!(decode(&encode(&app, &forged).unwrap()).is_err());
     let page = plan
         .sources
         .iter()

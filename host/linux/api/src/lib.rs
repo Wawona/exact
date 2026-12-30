@@ -378,8 +378,105 @@ fn window_sources(
             }
             ids.insert(id);
         }
+        if name == "exactSurface" {
+            // Runner-owned named records use the canonical typed projection,
+            // not an app call or URL. Without a provider the record is zero.
+            let supported = provider.data_commands();
+            #[cfg(feature = "providers")]
+            let supported = supported || provider == Provider::Providers;
+            if !supported {
+                return Err("Linux surface facts require a window or linked provider presenter".into());
+            }
+            let facts = exact_core_plan::host_facts::HostFacts::default();
+            let mut readers = plan.resources.iter().filter(|r| r.source == source.name).peekable();
+            if readers.peek().is_none()
+                || readers.any(|row| exact_core_plan::host_facts::project(plan, row, &facts).is_none())
+            {
+                return Err("Linux exactSurface requires a literal named record reader".into());
+            }
+            ids.insert(id);
+        }
     }
     Ok(ids)
+}
+
+#[cfg(test)]
+mod host_surface_source_tests {
+    use super::*;
+    use exact_plan::{asm::Asm, builder::PlanBuilder, TypeKind, Value};
+
+    fn fixture() -> (Plan, exact_plan::TypesId) {
+        let mut b = PlanBuilder::new(0, 0);
+        let string = b.primitive(TypeKind::String);
+        let boolean = b.primitive(TypeKind::Bool);
+        let number = b.primitive(TypeKind::Number);
+        let record = b.record("Capability", &[("ready", boolean), ("generation", number)]);
+        b.source("exactSurface", &[string], record);
+        let name = b.constant(&Value::str("provider"));
+        b.resource("capability", "exactSurface", &[name], record, None);
+        (b.plan().clone(), boolean)
+    }
+
+    #[test]
+    fn linux_host_surface_source_projects_zero_and_requires_supported_presenter() {
+        let (p, _) = fixture();
+        let slots = window_sources(&p, Provider::ReadsCommands).unwrap();
+        assert_eq!(slots, std::collections::BTreeSet::from([0]));
+        #[cfg(feature = "providers")]
+        assert_eq!(window_sources(&p, Provider::Providers).unwrap(), slots);
+        #[cfg(all(feature = "providers", feature = "script"))]
+        assert_eq!(window_sources(&p, Provider::ScriptProviders).unwrap(), slots);
+        assert!(window_sources(&p, Provider::Plain).is_err());
+        assert_eq!(exact_core_plan::host_facts::project(
+            &p, &p.resources[0], &exact_core_plan::host_facts::HostFacts::default()),
+            Some(Value::record(vec![Value::Bool(false), Value::Number(0.)])));
+    }
+
+    #[test]
+    fn linux_host_surface_source_refuses_malformed_readers() {
+        let (mut p, boolean) = fixture();
+        p.resources[0].ty = boolean;
+        assert!(window_sources(&p, Provider::ReadsCommands).is_err());
+        let (mut p, _) = fixture();
+        p.resources.clear();
+        assert!(window_sources(&p, Provider::ReadsCommands).is_err());
+        let (mut p, _) = fixture();
+        p.resources[0].each.len = 1;
+        assert!(window_sources(&p, Provider::ReadsCommands).is_err());
+        let mut b = PlanBuilder::new(0, 0);
+        let string = b.primitive(TypeKind::String);
+        let flag = b.primitive(TypeKind::Bool);
+        let record = b.record("Capability", &[("ready", flag)]);
+        b.source("exactSurface", &[string], record);
+        let name = b.constant(&Value::str("provider"));
+        let slot = b.slot("surface", string, name);
+        let mut asm = Asm::new();
+        asm.load_slot(slot);
+        let computed = b.code(asm);
+        b.resource("cap", "exactSurface", &[computed], record, None);
+        assert!(window_sources(b.plan(), Provider::ReadsCommands).is_err());
+        let mut b = PlanBuilder::new(0, 0);
+        let string = b.primitive(TypeKind::String);
+        let flag = b.primitive(TypeKind::Bool);
+        let fields = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q"].map(|n| (n, flag));
+        let wide = b.record("TooWide", &fields);
+        b.source("exactSurface", &[string], wide);
+        let name = b.constant(&Value::str("provider"));
+        b.resource("cap", "exactSurface", &[name], wide, None);
+        // The canonical projector supports larger records using a heap path.
+        assert!(window_sources(b.plan(), Provider::ReadsCommands).is_ok());
+    }
+
+    #[test]
+    fn linux_host_surface_source_does_not_reserve_arbitrary_or_duplicate_sources() {
+        let mut b = PlanBuilder::new(0, 0);
+        let ty = b.primitive(TypeKind::Bool);
+        b.source("unknownRemote", &[], ty);
+        assert!(window_sources(b.plan(), Provider::ReadsCommands).unwrap().is_empty());
+        let (mut p, _) = fixture();
+        p.sources.push(p.sources[0].clone());
+        assert_eq!(window_sources(&p, Provider::ReadsCommands).unwrap_err(), "duplicate Linux data source");
+    }
 }
 
 fn network(app: &App, plan: &Plan) -> Result<(), String> {
