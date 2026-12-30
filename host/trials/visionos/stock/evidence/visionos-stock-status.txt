@@ -1,0 +1,2 @@
+launch_blocked rc=hang (simctl launch still waiting; SurfBoard / scene)
+launch_blocked rc=5 (SurfBoard / scene)

@@ -1,0 +1,118 @@
+{
+  "elements" : [
+    {
+      "exists" : true,
+      "focused" : true,
+      "frame" : {
+        "h" : 92,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 243
+      },
+      "id" : "search.hit.lab-box",
+      "label" : "Lab box",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 149,
+        "x" : 697.5,
+        "y" : 65
+      },
+      "id" : "",
+      "label" : "Machines",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 131,
+        "x" : 911.5,
+        "y" : 65
+      },
+      "id" : "",
+      "label" : "Settings",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 115,
+        "x" : 1107.5,
+        "y" : 65
+      },
+      "id" : "",
+      "label" : "Search",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 70.31818151473999,
+        "w" : 1767.9999923706055,
+        "x" : 76.000003814697266,
+        "y" : 156.84090924263
+      },
+      "id" : "search.field",
+      "label" : "Search machines",
+      "type" : 45
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 20,
+        "w" : 24,
+        "x" : 697.5,
+        "y" : 70
+      },
+      "id" : "desktopcomputer",
+      "label" : "Computer",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 21,
+        "w" : 21,
+        "x" : 911.5,
+        "y" : 69.5
+      },
+      "id" : "gearshape",
+      "label" : "Gear shape",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 19.5,
+        "w" : 20.5,
+        "x" : 1107.5,
+        "y" : 70
+      },
+      "id" : "magnifyingglass",
+      "label" : "Search",
+      "type" : 43
+    }
+  ],
+  "focusedFrame" : {
+    "h" : 92,
+    "w" : 1440,
+    "x" : 240,
+    "y" : 243
+  },
+  "focusedId" : "search.hit.lab-box",
+  "focusedLabel" : "Lab box",
+  "source" : "xcui-independent",
+  "step" : "search-back"
+}

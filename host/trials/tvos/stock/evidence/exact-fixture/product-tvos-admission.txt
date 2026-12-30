@@ -1,0 +1,1 @@
+/private/tmp/carol-frozen-pair/apps/wawona-exact3/app.json/packages/0 [contract-module-target-unsupported] Remove `local/wawona-present` for `tvos` or choose a supported target. local/wawona-present needs a tvos implementation under modules/wawona-present/tvos/

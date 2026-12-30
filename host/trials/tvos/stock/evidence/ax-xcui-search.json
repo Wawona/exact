@@ -1,0 +1,534 @@
+{
+  "elements" : [
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 92,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 390
+      },
+      "id" : "search.hit.apple-container",
+      "label" : "Apple Container",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 92,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 496
+      },
+      "id" : "search.hit.desktop-linux",
+      "label" : "Desktop Linux",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 92,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 602
+      },
+      "id" : "search.hit.travel-laptop",
+      "label" : "Travel laptop",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 92,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 708
+      },
+      "id" : "search.hit.lab-box",
+      "label" : "Lab box",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 149,
+        "x" : 697.5,
+        "y" : 65
+      },
+      "id" : "",
+      "label" : "Machines",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 131,
+        "x" : 911.5,
+        "y" : 65
+      },
+      "id" : "",
+      "label" : "Settings",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 115,
+        "x" : 1107.5,
+        "y" : 65
+      },
+      "id" : "",
+      "label" : "Search",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 70.393258333206177,
+        "w" : 1431.9999980926514,
+        "x" : 76.000000953674316,
+        "y" : 156.80337083339691
+      },
+      "id" : "search.field",
+      "label" : "Search machines",
+      "type" : 45
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 89,
+        "x" : 117,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "Numbers",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 119,
+        "x" : 206,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "SPACE",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 80,
+        "w" : 70,
+        "x" : 317,
+        "y" : 253.5
+      },
+      "id" : "",
+      "label" : "a",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 379,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "b",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 433,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "c",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 487,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "d",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 541,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "e",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 595,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "f",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 649,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "g",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 703,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "h",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 757,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "i",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 811,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "j",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 865,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "k",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 919,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "l",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 973,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "m",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 1027,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "n",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 1081,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "o",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 1135,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "p",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 1189,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "q",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 1243,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "r",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 1297,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "s",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 1351,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "t",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 1405,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "u",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 1459,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "v",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 1513,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "w",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 1567,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "x",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 1621,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "y",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 54,
+        "x" : 1675,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "z",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 64,
+        "w" : 74,
+        "x" : 1729,
+        "y" : 261.5
+      },
+      "id" : "",
+      "label" : "delete",
+      "type" : 20
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 20,
+        "w" : 24,
+        "x" : 697.5,
+        "y" : 70
+      },
+      "id" : "desktopcomputer",
+      "label" : "Computer",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 21,
+        "w" : 21,
+        "x" : 911.5,
+        "y" : 69.5
+      },
+      "id" : "gearshape",
+      "label" : "Gear shape",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 19.5,
+        "w" : 20.5,
+        "x" : 1107.5,
+        "y" : 70
+      },
+      "id" : "magnifyingglass",
+      "label" : "Search",
+      "type" : 43
+    }
+  ],
+  "focusedFrame" : {
+    "h" : 66,
+    "w" : 1760,
+    "x" : 80,
+    "y" : 261.5
+  },
+  "focusedId" : "",
+  "focusedLabel" : "Keyboard",
+  "source" : "xcui-independent",
+  "step" : "search"
+}

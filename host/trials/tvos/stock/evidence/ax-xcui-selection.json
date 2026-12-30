@@ -1,0 +1,105 @@
+{
+  "elements" : [
+    {
+      "exists" : true,
+      "focused" : true,
+      "frame" : {
+        "h" : 62.776000618934631,
+        "w" : 133.00000131130219,
+        "x" : 235.99999934434891,
+        "y" : 171.11199969053268
+      },
+      "id" : "detail.back",
+      "label" : "Back",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 63.673265933990479,
+        "w" : 108.99999761581421,
+        "x" : 385.0000011920929,
+        "y" : 170.66336703300476
+      },
+      "id" : "detail.pin",
+      "label" : "Pin",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 63.29091203212738,
+        "w" : 118.00000548362732,
+        "x" : 509.99999725818634,
+        "y" : 170.85454398393631
+      },
+      "id" : "detail.edit",
+      "label" : "Edit",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 62.603050589561462,
+        "w" : 138.99999368190765,
+        "x" : 644.00000315904617,
+        "y" : 171.19847470521927
+      },
+      "id" : "detail.open",
+      "label" : "Open",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 69,
+        "w" : 1316,
+        "x" : 364,
+        "y" : 268
+      },
+      "id" : "detail.title",
+      "label" : "Desktop Linux",
+      "type" : 48
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 107,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 376
+      },
+      "id" : "detail.body",
+      "label" : "pairing helper · bridge · Connected\n\nTrusted Linux desktop runs the pairing helper. Wayland guests stream over Wawona bridge.",
+      "type" : 48
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 96,
+        "w" : 96,
+        "x" : 240,
+        "y" : 260
+      },
+      "id" : "detail.thumb",
+      "label" : "Desktop Linux",
+      "type" : 43
+    }
+  ],
+  "focusedFrame" : {
+    "h" : 62.776000618934631,
+    "w" : 133.00000131130219,
+    "x" : 235.99999934434891,
+    "y" : 171.11199969053268
+  },
+  "focusedId" : "detail.back",
+  "focusedLabel" : "Back",
+  "source" : "xcui-independent",
+  "step" : "selection"
+}

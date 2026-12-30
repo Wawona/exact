@@ -1,0 +1,1 @@
+{"command":"describe-ui","data":{},"didError":true,"error":{"code":"unsupportedDevice","message":"This simulator has no built-in touch display, as on Apple TV. AXe supports iPhone and iPad simulators."},"nextSteps":[],"schema":"axe.output.command-result","schemaVersion":"1"}

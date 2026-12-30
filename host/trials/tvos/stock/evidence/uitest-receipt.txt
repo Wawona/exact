@@ -1,0 +1,5 @@
+udid=FBAA7EE1-D9E2-40A3-BC99-A20D4CFE33D8
+uitest_rc=0
+log_sha256=c146ef6cb6030d787758ef39e99b03b7d43f9b1975db387ebaedbb5da47d8c04
+xcresult=/Users/lume/agent/repos/exact/host/trials/tvos/stock/build/StockRemote.xcresult
+xcresult_sha256=33798ae30ee0cc76abcab06663cd7a29e6172ebd504506c9f63c9125c2a14709

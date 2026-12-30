@@ -1,0 +1,274 @@
+{
+  "elements" : [
+    {
+      "exists" : true,
+      "focused" : true,
+      "frame" : {
+        "h" : 84,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 247
+      },
+      "id" : "machine.apple-container",
+      "label" : "Apple Container, Apple Container · bridge, Container, tag lab, session Idle, pinned",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 84,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 345
+      },
+      "id" : "machine.desk",
+      "label" : "Desktop Linux, pairing helper · bridge, Helper, tag desktop, session Connected",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 84,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 443
+      },
+      "id" : "machine.laptop",
+      "label" : "Travel laptop, wawona-bridge · socket, Bridge, tag travel, session Idle",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 84,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 541
+      },
+      "id" : "machine.lab",
+      "label" : "Lab box, ssh · bridge advanced, SSH, tag lab, session Offline",
+      "type" : 75
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 149,
+        "x" : 697.5,
+        "y" : 65
+      },
+      "id" : "",
+      "label" : "Machines",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 131,
+        "x" : 911.5,
+        "y" : 65
+      },
+      "id" : "",
+      "label" : "Settings",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 115,
+        "x" : 1107.5,
+        "y" : 65
+      },
+      "id" : "",
+      "label" : "Search",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 63.176992893218994,
+        "w" : 121.00000333786011,
+        "x" : 235.99999833106995,
+        "y" : 148.9115035533905
+      },
+      "id" : "machines.add",
+      "label" : "Add",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 61.175112128257751,
+        "w" : 224.99998867511749,
+        "x" : 369.00000566244125,
+        "y" : 149.91244393587112
+      },
+      "id" : "machines.sort",
+      "label" : "Sort: Pinned",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 61.247618913650513,
+        "w" : 217.99999952316284,
+        "x" : 606.00000023841858,
+        "y" : 149.87619054317474
+      },
+      "id" : "machines.pin",
+      "label" : "Pin focused",
+      "type" : 9
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 20,
+        "w" : 24,
+        "x" : 697.5,
+        "y" : 70
+      },
+      "id" : "desktopcomputer",
+      "label" : "Computer",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 21,
+        "w" : 21,
+        "x" : 911.5,
+        "y" : 69.5
+      },
+      "id" : "gearshape",
+      "label" : "Gear shape",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 19.5,
+        "w" : 20.5,
+        "x" : 1107.5,
+        "y" : 70
+      },
+      "id" : "magnifyingglass",
+      "label" : "Search",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 36.702777777777783,
+        "w" : 36.199999999999989,
+        "x" : 255.60833333333335,
+        "y" : 270.89999999999998
+      },
+      "id" : "shippingbox",
+      "label" : "Box",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 34.5,
+        "w" : 42,
+        "x" : 256.5,
+        "y" : 370
+      },
+      "id" : "desktopcomputer",
+      "label" : "Computer",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 21.5,
+        "x" : 1631.75,
+        "y" : 371.5
+      },
+      "id" : "chevron.right",
+      "label" : "Forward",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 29,
+        "w" : 49,
+        "x" : 253,
+        "y" : 470.5
+      },
+      "id" : "laptopcomputer",
+      "label" : "Laptop computer",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 21.5,
+        "x" : 1631.75,
+        "y" : 469.5
+      },
+      "id" : "chevron.right",
+      "label" : "Forward",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 37.5,
+        "w" : 38,
+        "x" : 258.5,
+        "y" : 564.5
+      },
+      "id" : "link",
+      "label" : "link",
+      "type" : 43
+    },
+    {
+      "exists" : true,
+      "focused" : false,
+      "frame" : {
+        "h" : 30,
+        "w" : 21.5,
+        "x" : 1631.75,
+        "y" : 567.5
+      },
+      "id" : "chevron.right",
+      "label" : "Forward",
+      "type" : 43
+    }
+  ],
+  "focusedFrame" : {
+    "h" : 84,
+    "w" : 1440,
+    "x" : 240,
+    "y" : 247
+  },
+  "focusedId" : "machine.apple-container",
+  "focusedLabel" : "Apple Container, Apple Container · bridge, Container, tag lab, session Idle, pinned",
+  "source" : "xcui-independent",
+  "step" : "machines"
+}

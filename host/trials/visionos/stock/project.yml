@@ -1,0 +1,29 @@
+name: ExactVisionOSStock
+options:
+  bundleIdPrefix: dev.exact.trial
+  deploymentTarget:
+    visionOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    PRODUCT_BUNDLE_IDENTIFIER: dev.exact.trial.visionos.stock
+    PRODUCT_NAME: ExactVisionOSStock
+    TARGETED_DEVICE_FAMILY: "7"
+    SWIFT_VERSION: "5.0"
+    ENABLE_DEBUG_DYLIB: NO
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_UILaunchScreen_Generation: YES
+    INFOPLIST_KEY_CFBundleDisplayName: Vision Stock
+    INFOPLIST_KEY_UIApplicationSupportsMultipleScenes: YES
+    CODE_SIGNING_ALLOWED: YES
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGNING_REQUIRED: NO
+targets:
+  ExactVisionOSStock:
+    type: application
+    platform: visionOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.exact.trial.visionos.stock

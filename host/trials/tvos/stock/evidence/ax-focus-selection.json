@@ -1,0 +1,29 @@
+{
+  "elements" : [
+    {
+      "frame" : {
+        "h" : 143,
+        "w" : 1440,
+        "x" : 240,
+        "y" : 326
+      },
+      "id" : "detail.body",
+      "isAccessibilityElement" : false,
+      "label" : "Apple Container · bridge\nContainer\n\nLinux Wayland apps in Apple Container. Guest agent publishes the bridge socket; host presents toplevels."
+    }
+  ],
+  "focusedFrame" : {
+    "h" : 31.148325358851679,
+    "w" : 154.7033492822967,
+    "x" : 694.64832535885171,
+    "y" : 64.425837320574161
+  },
+  "focusedId" : null,
+  "focusedLabel" : "Machines",
+  "screen" : {
+    "height" : 1080,
+    "scale" : 2,
+    "width" : 1920
+  },
+  "tab" : "selection"
+}
