@@ -7,6 +7,33 @@ use std::io::{self, Write};
 use std::{cell::{Cell,RefCell},collections::BTreeMap,rc::Rc};
 use std::time::Instant;
 
+// Native epochs stay lossless across QML/JSON: no floating-point u64s.
+fn canonical_u64(value:&str)->Option<u64>{
+    let n=value.parse::<u64>().ok()?;
+    (n>0&&n.to_string()==value).then_some(n)
+}
+fn epoch_token(p:NativeScrollPresentation)->String{
+    format!("{}|{}|{}|{}",p.scene.token(),p.epoch,p.port_node,p.port_generation)
+}
+fn parse_epoch_token(value:&str)->Option<NativeScrollPresentation>{
+    let mut fields=value.split('|');
+    let scene=NativeSceneIdentity::from_token(fields.next()?)?;
+    let epoch=canonical_u64(fields.next()?)?;
+    let port_node=u32::try_from(canonical_u64(fields.next()?)?).ok()?;
+    let port_generation=u32::try_from(canonical_u64(fields.next()?)?).ok()?;
+    let p=NativeScrollPresentation{scene,epoch,port_node,port_generation};
+    (fields.next().is_none()&&epoch_token(p)==value).then_some(p)
+}
+fn motion_token(m:NativeScrollMotion)->String{
+    format!("{}|{}",epoch_token(m.origin),m.generation)
+}
+fn parse_motion_token(value:&str)->Option<NativeScrollMotion>{
+    let (origin,generation)=value.rsplit_once('|')?;
+    Some(NativeScrollMotion{origin:parse_epoch_token(origin)?,generation:canonical_u64(generation)?})
+}
+fn strict_epoch_mode()->bool{
+    std::env::var("EXACT_WATCH_SCROLL_EPOCH_TRIAL").as_deref()==Ok("1")
+}
 fn emit(v: Value) -> Result<(), String> {
     let mut out = io::stdout().lock();
     writeln!(out, "{v}")
@@ -143,11 +170,15 @@ type ProviderRegistry=Option<NativeViewRegistry>;
 #[cfg(not(all(feature="native-views",exact_native)))]
 type ProviderRegistry=Option<()>;
 fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &Instant, registry:&mut ProviderRegistry,
-    measurement:Option<&QtTextState>) -> Result<(), String> {
+    measurement:Option<&QtTextState>, staged:Option<NativeScrollScene>, wire:Value) -> Result<(), String> {
     if let Some(state)=measurement{state.check()?;}
     let effective=if mode==Mode::Adaptive {
         if s.host().native_scroll_count()>0 {Mode::Scroll}else{Mode::Grid}
     }else{mode};
+    let strict=strict_epoch_mode();
+    if strict&&(effective!=Mode::Scroll||registry.is_some()){return Err("strict epoch trial requires actual scroll-only native mode".into());}
+    let mut staged=staged;
+    let mut presentation=None;
     let grid=effective!=Mode::List;
     let gestures=if grid { s.native_swipe_targets()? }else{Vec::new()};
     let page_indicators=if grid {s.native_page_indicators()?}else{Vec::new()};
@@ -164,14 +195,21 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
             (model,Some(rects.into_iter().map(|r|(r,false)).collect::<Vec<_>>()),paint.into_iter().map(|(r,c)|(r,c,false)).collect::<Vec<_>>(),captions,None)
         }
         Mode::Scroll=>{
-            #[cfg(all(feature="native-views",exact_native))]
-            let scene=if let Some(r)=registry.as_mut(){s.stage_native_scroll_with_views(r)?}else{s.stage_native_scroll_scene()?};
-            #[cfg(not(all(feature="native-views",exact_native)))]
-            let scene=s.stage_native_scroll_scene()?;
+            let scene=if strict{
+                if let Some(frame)=staged.take(){frame}else{s.stage_native_passive_shape_scene()?}
+            }else{
+                #[cfg(all(feature="native-views",exact_native))]
+                {if let Some(r)=registry.as_mut(){s.stage_native_scroll_with_views(r)?}else{s.stage_native_scroll_scene()?}}
+                #[cfg(not(all(feature="native-views",exact_native)))]
+                {s.stage_native_scroll_scene()?}
+            };
+            presentation=scene.presentation;
             let rects=scene.rows.iter().map(|r|(r.rect,r.scrolling)).collect::<Vec<_>>();
             let t=scene.target;
-            let scroll=json!({"contour":s.native_contour_live(),"contour_motion":s.native_contour_live() && std::env::var("EXACT_WATCH_REDUCE_MOTION").as_deref()!=Ok("1"),"node":t.node,"generation":t.generation,
+            let contour=if strict{s.native_passive_shape_active()}else{s.native_contour_live()};
+            let mut scroll=json!({"contour":contour,"contour_motion":contour && std::env::var("EXACT_WATCH_REDUCE_MOTION").as_deref()!=Ok("1"),"node":t.node,"generation":t.generation,
                 "rect":[t.port.x,t.port.y,t.port.w,t.port.h],"content_height":t.content_height,"offset":t.offset});
+            if strict{scroll["strict_epoch"]=json!(true);}
             (scene.model,Some(rects),scene.paint,scene.captions,Some(scroll))
         }
         Mode::List=>{
@@ -306,9 +344,10 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
         "rect": [rect.x, rect.y, rect.w, rect.h],
         "color": format!("#{:02x}{:06x}", rgba & 255, rgba >> 8)
     })).collect::<Vec<_>>();
-    emit(
-        json!({"type":"scene","token":model.scene.token(),"route":model.route,"title":s.host().title(),"grid":grid,"rows":rows,"backgrounds":backgrounds,"gestures":gestures,"page_indicators":page_indicators,"scroll":scroll,"wake_after_ms":wake_after}),
-    )
+    let token=if strict{epoch_token(presentation.ok_or("strict scene omitted epoch")?)}else{model.scene.token()};
+    let mut message=json!({"type":"scene","token":token,"route":model.route,"title":s.host().title(),"grid":grid,"rows":rows,"backgrounds":backgrounds,"gestures":gestures,"page_indicators":page_indicators,"scroll":scroll,"wake_after_ms":wake_after});
+    if strict{message["wire"]=wire;}
+    emit(message)
 }
 fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -353,6 +392,13 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
     };
     if let Some(state)=&measurement{state.check()?;}
     let mut session=boot.map_err(|e|format!("shared watch boot refused: {e}"))?;
+    let strict=strict_epoch_mode();
+    if strict{
+        if mode!=Mode::Scroll||measurement.is_none()||registry.is_some()||std::env::var("EXACT_WATCH_NATIVE_ADAPTIVE_METRICS_TRIAL").as_deref()!=Ok("1")||std::env::var("EXACT_WATCH_CONTOUR_TRIAL").as_deref()==Ok("1"){
+            return Err("strict native epoch trial requires measured stock scroll-only mode, not legacy contour/provider".into());
+        }
+        session.enable_native_scroll_epoch_trial(std::env::var("EXACT_WATCH_REDUCE_MOTION").as_deref()==Ok("1"))?;
+    }
     if std::env::var("EXACT_WATCH_CONTOUR_TRIAL").as_deref()==Ok("1") {
         session.enable_native_contour_trial();
     }
@@ -377,7 +423,11 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
     let clock=Instant::now();
     let native_clock=clock;
     session.lend_clock(Box::new(move || native_clock.elapsed().as_secs_f64()*1000.))?;
-    scene(&mut session, mode, &clock,&mut registry,measurement.as_deref())?;
+    let mut context=1u64;
+    let mut suspended=false;
+    let mut queued_motion:Option<(NativeScrollMotion,u64,bool)>=None;
+    let initial=if strict{json!({"context":context.to_string(),"cause":"initial"})}else{Value::Null};
+    scene(&mut session,mode,&clock,&mut registry,measurement.as_deref(),None,initial)?;
     let mut awaiting_presentation=true;
     loop {
         // Do not hold a stdin lock while applying an action: actual native
@@ -390,6 +440,112 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
         let v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         if v["type"] == "quit" {
             return Ok(());
+        }
+        if strict {
+            use NativeActionResult::*;
+            let kind=v["type"].as_str().ok_or("type required")?;
+            let incoming=v["context"].as_str().and_then(canonical_u64);
+            let receipt=|tag:&str,status:NativeActionResult,extra:Value|->Result<(),String>{
+                let mut result=json!({"type":tag,"status":format!("{status:?}"),"context":v["context"],"token":v["token"],"motion":v["motion"],"sequence":v["sequence"],"request":kind});
+                if let Some(fields)=extra.as_object(){for(k,value)in fields{result[k]=value.clone();}}
+                emit(result)
+            };
+            if kind=="context_suspend"{
+                if incoming!=Some(context)||suspended{receipt("epoch_rejected",RejectedStale,Value::Null)?;continue;}
+                session.retire_native_scroll_context()?;
+                queued_motion=None;suspended=true;
+                receipt("context_suspended",Applied,Value::Null)?;
+                continue;
+            }
+            if kind=="context_resume"{
+                let next=context.checked_add(1).ok_or("strict wire context exhausted")?;
+                if !suspended||incoming!=Some(next){receipt("epoch_rejected",RejectedStale,Value::Null)?;continue;}
+                context=next;suspended=false;
+                receipt("context_resumed",Applied,Value::Null)?;
+                scene(&mut session,mode,&clock,&mut registry,measurement.as_deref(),None,json!({"context":context.to_string(),"cause":"resume"}))?;
+                continue;
+            }
+            if suspended||incoming!=Some(context){
+                receipt("epoch_rejected",RejectedStale,Value::Null)?;
+                continue;
+            }
+            let parsed=v["token"].as_str().and_then(parse_epoch_token);
+            let motion=v["motion"].as_str().and_then(parse_motion_token);
+            let sequence=v["sequence"].as_str().and_then(canonical_u64);
+            match kind{
+                "ack"=>{
+                    if let Some(p)=parsed{
+                        match session.acknowledge_native_scroll_epoch(p){
+                            Ok(())=>receipt("acked",Applied,Value::Null)?,
+                            Err(error) if error=="stale native scroll presentation epoch"=>receipt("epoch_rejected",RejectedStale,Value::Null)?,
+                            Err(error)=>return Err(error),
+                        }
+                    }else{receipt("epoch_rejected",RejectedStale,Value::Null)?;}
+                },
+                "motion_begin"=>{
+                    let origin=match v["origin"].as_str(){
+                        Some("touch")=>v["x"].as_f64().zip(v["y"].as_f64()).map(|(x,y)|NativeScrollOrigin::Touch{x,y}),
+                        Some("indirect")=>Some(NativeScrollOrigin::Indirect),
+                        _=>None,
+                    };
+                    let accepted=parsed.zip(origin).and_then(|(p,o)|session.begin_native_scroll_motion(p,o).ok());
+                    if let Some(m)=accepted{
+                        queued_motion=None;
+                        receipt("motion_began",Applied,json!({"motion":motion_token(m)}))?;
+                    }else{receipt("motion_began",RejectedStale,Value::Null)?;}
+                },
+                "motion_sample"|"motion_end"=>{
+                    let final_sample=kind=="motion_end";
+                    let status=if let Some((m,(n,offset)))=motion.zip(sequence.zip(v["offset"].as_f64())){
+                        let status=if final_sample{session.end_native_scroll_motion(m,n,offset)}
+                            else{session.sample_native_scroll_motion(m,n,offset)};
+                        if status==Applied{queued_motion=Some((m,n,final_sample));}
+                        status
+                    }else{RejectedStale};
+                    receipt("motion_queued",status,Value::Null)?;
+                },
+                "motion_drain"=>{
+                    if let Some((m,n,final_sample))=queued_motion.filter(|(m,n,_)|Some(*m)==motion&&Some(*n)==sequence){
+                        queued_motion=None;
+                        match session.drain_native_scroll_motion(m){
+                            Ok(Some(frame))=>{
+                                receipt("motion_drained",Applied,json!({"frame":true}))?;
+                                scene(&mut session,mode,&clock,&mut registry,measurement.as_deref(),Some(frame),json!({
+                                    "context":context.to_string(),"cause":"motion","motion":motion_token(m),"sequence":n.to_string(),"final":final_sample}))?;
+                            },
+                            Ok(None)=>receipt("motion_drained",NoChange,json!({"frame":false}))?,
+                            Err(error)=>return Err(error),
+                        }
+                    }else{receipt("motion_drained",RejectedStale,json!({"frame":false}))?;}
+                },
+                "motion_cancel"=>{
+                    let status=if let Some(m)=motion{session.cancel_native_scroll_motion(m)?}else{RejectedStale};
+                    receipt("motion_cancelled",status,Value::Null)?;
+                    if status==Applied{
+                        queued_motion=None;
+                        scene(&mut session,mode,&clock,&mut registry,measurement.as_deref(),None,json!({
+                            "context":context.to_string(),"cause":"cancel","motion":v["motion"]}))?;
+                    }
+                },
+                "press"|"toggle"=>{
+                    let node=v["node"].as_u64().and_then(|n|u32::try_from(n).ok());
+                    let generation=v["generation"].as_u64().and_then(|n|u32::try_from(n).ok());
+                    let request=if kind=="press"{Some(NativeActionRequest::Press)}
+                        else{v["checked"].as_bool().map(NativeActionRequest::SetToggle)};
+                    let status=if let Some((p,((node,generation),request)))=parsed.zip(node.zip(generation).zip(request)){
+                        session.native_scroll_epoch_action(p,NativeActionTarget{scene:p.scene,node,generation},request)?
+                    }else{RejectedStale};
+                    receipt("result",status,Value::Null)?;
+                    if status==Applied{scene(&mut session,mode,&clock,&mut registry,measurement.as_deref(),None,json!({"context":context.to_string(),"cause":"action"}))?;}
+                },
+                "back"=>{
+                    let status=if let Some(p)=parsed{session.native_scroll_epoch_back(p)?}else{RejectedStale};
+                    receipt("result",status,Value::Null)?;
+                    if status==Applied{scene(&mut session,mode,&clock,&mut registry,measurement.as_deref(),None,json!({"context":context.to_string(),"cause":"action"}))?;}
+                },
+                _=>receipt("epoch_rejected",RejectedStale,Value::Null)?,
+            }
+            continue;
         }
         let token = NativeSceneIdentity::from_token(v["token"].as_str().ok_or("token required")?)
             .ok_or("invalid scene token")?;
@@ -416,7 +572,7 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
                 let result=session.native_view_event(r,NativeActionTarget{scene:token,node,generation},
                     v["event"].as_str().ok_or("missing event")?,v["args"].as_array().ok_or("missing args")?.clone())?;
                 emit(json!({"type":"result","status":format!("{result:?}")}))?;
-                if result==NativeActionResult::Applied{scene(&mut session,mode,&clock,&mut registry,measurement.as_deref())?;awaiting_presentation=true;}
+                if result==NativeActionResult::Applied{scene(&mut session,mode,&clock,&mut registry,measurement.as_deref(),None,Value::Null)?;awaiting_presentation=true;}
             }
             Some("press" | "toggle") => {
                 let node = u32::try_from(v["node"].as_u64().ok_or("node required")?)
@@ -441,7 +597,7 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
                 )?;
                 emit(json!({"type":"result","status":format!("{result:?}")}))?;
                 if result == NativeActionResult::Applied {
-                    scene(&mut session, mode, &clock,&mut registry,measurement.as_deref())?;
+                    scene(&mut session, mode, &clock,&mut registry,measurement.as_deref(),None,Value::Null)?;
                     awaiting_presentation=true;
                 }
             }
@@ -458,7 +614,7 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
                 let result=session.native_swipe(token,node,generation,&points)?;
                 emit(json!({"type":"gesture_result","status":format!("{result:?}")}))?;
                 if matches!(result,NativeActionResult::Applied|NativeActionResult::NoChange){
-                    scene(&mut session,mode,&clock,&mut registry,measurement.as_deref())?;
+                    scene(&mut session,mode,&clock,&mut registry,measurement.as_deref(),None,Value::Null)?;
                     awaiting_presentation=true;
                 }
             }
@@ -475,7 +631,7 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
                 emit(json!({"type":"scroll_result","status":format!("{result:?}"),"offset":offset,"profile_id":profile,"turn_us":turn_us}))?;
                 if matches!(result,NativeActionResult::Applied|NativeActionResult::NoChange){
                     let stage_started=profile.map(|_|Instant::now());
-                    scene(&mut session,mode,&clock,&mut registry,measurement.as_deref())?;
+                    scene(&mut session,mode,&clock,&mut registry,measurement.as_deref(),None,Value::Null)?;
                     awaiting_presentation=true;
                     if let (Some(id),Some(t))=(profile,stage_started){
                         emit(json!({"type":"contour_profile","profile_id":id,"stage_us":t.elapsed().as_micros() as u64}))?;
@@ -489,7 +645,7 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
                 let now = clock.elapsed().as_secs_f64()*1000.;
                 session.wake(now)?;
                 emit(json!({"type":"clock","monotonic_ms":now}))?;
-                scene(&mut session, mode, &clock,&mut registry,measurement.as_deref())?;
+                scene(&mut session, mode, &clock,&mut registry,measurement.as_deref(),None,Value::Null)?;
                 awaiting_presentation=true;
             }
             _ => return Err("unknown command".into()),
@@ -516,4 +672,20 @@ pub fn main_with_calls_and_native_views<C:Calls>(calls:C,registry:NativeViewRegi
 }
 fn main() {
     main_with_calls(())
+}
+
+#[cfg(test)]
+mod epoch_wire_tests {
+    use super::*;
+    #[test]
+    fn native_wire_epoch_and_motion_are_lossless_and_canonical(){
+        let p=NativeScrollPresentation{scene:NativeSceneIdentity{session:u64::MAX,generation:u32::MAX,revision:u64::MAX,overlay_serial:u64::MAX},epoch:u64::MAX,port_node:u32::MAX,port_generation:u32::MAX};
+        let m=NativeScrollMotion{origin:p,generation:u64::MAX};
+        assert_eq!(parse_epoch_token(&epoch_token(p)),Some(p));
+        assert_eq!(parse_motion_token(&motion_token(m)),Some(m));
+        for bad in ["0","01","+1","1.0","18446744073709551616"]{assert_eq!(canonical_u64(bad),None);}
+        assert!(parse_epoch_token(&format!("{}|01|3|1",p.scene.token())).is_none());
+        assert!(parse_motion_token(&format!("{}|0",epoch_token(p))).is_none());
+        assert!(parse_epoch_token(&motion_token(m)).is_none());
+    }
 }

@@ -7,6 +7,9 @@ import org.asteroid.controls
 Item {
     id: root
     required property string presentationToken
+    property string captureEpoch: ""
+    property bool strictAuthority: true
+    property bool strictMode: false
     required property var rowModel
     required property var scrollModel
     required property var scrollPort
@@ -24,6 +27,8 @@ Item {
     signal contactBegin()
     signal contactEnd()
     signal scrollMotionBegin()
+    signal strictScrollBegin(string token,double x,double y,bool valid)
+    signal strictScrollCancel(string token)
     signal scrollMotionEnd()
     signal scrollRequested(string token,double node,double generation,double offset)
     signal scrollSampled(string token,double node,double generation,double offset)
@@ -48,6 +53,39 @@ Item {
         Loader {
             id: cell
             required property var rowData
+            // A native press is bound to the actual displayed frame and row
+            // incarnation at contact, never retargeted by a later model update.
+            objectName: "native-capture-owner-" + rowData.node
+            property var capturedPress: null
+            readonly property bool hasCapturedPress: capturedPress !== null
+            readonly property string capturedPresentationToken: hasCapturedPress ? capturedPress.token : ""
+            function beginPress() {
+                if (root.strictMode) {
+                    capturedPress = root.strictAuthority ? { token: root.presentationToken, node: rowData.node, generation: rowData.generation, capture:root.captureEpoch } : null
+                }
+                root.contactBegin()
+            }
+            function cancelPress() {
+                capturedPress = null
+                root.contactEnd()
+            }
+            function clickedPress() {
+                if (!root.strictMode) {
+                    activateCurrent()
+                    return
+                }
+                const captured = capturedPress
+                capturedPress = null
+                if (captured !== null && root.strictAuthority && captured.capture === root.captureEpoch)
+                    root.pressRequested(captured.token, captured.node, captured.generation)
+            }
+            function activateCurrent() {
+                // Keyboard and accessibility activation are instantaneous
+                // native events; take their identity at this event.
+                if (rowData.enabled && (!root.strictMode || root.strictAuthority))
+                    root.pressRequested(root.presentationToken, rowData.node, rowData.generation)
+            }
+            Connections { target:root; function onCaptureEpochChanged(){ cell.capturedPress=null } }
             x: rowData.rect[0]
             y: rowData.rect[1]
             width: rowData.rect[2]
@@ -170,15 +208,11 @@ Item {
                     Accessible.name: cell.rowData.label
                     Accessible.focusable: enabled
                     Accessible.onPressAction: activate()
-                    function activate() {
-                        if (enabled)
-                            root.pressRequested(root.presentationToken, cell.rowData.node,
-                                                cell.rowData.generation)
-                    }
-                    onPressed: root.contactBegin()
+                    function activate() { cell.activateCurrent() }
+                    onPressed: cell.beginPress()
                     onReleased: root.contactEnd()
-                    onCanceled: root.contactEnd()
-                    onClicked: activate()
+                    onCanceled: cell.cancelPress()
+                    onClicked: cell.clickedPress()
                     Keys.onSpacePressed: activate()
                     Keys.onReturnPressed: activate()
                 }
@@ -300,11 +334,7 @@ Item {
                     Accessible.name: cell.rowData.label
                     Accessible.focusable: enabled
                     Accessible.onPressAction: activate()
-                    function activate() {
-                        if (enabled)
-                            root.pressRequested(root.presentationToken, cell.rowData.node,
-                                                cell.rowData.generation)
-                    }
+                    function activate() { cell.activateCurrent() }
                     Keys.onSpacePressed: activate()
                     Keys.onReturnPressed: activate()
                     Loader {
@@ -317,10 +347,10 @@ Item {
                         id: hit
                         forceOn: !!cell.rowData.selected
                         Accessible.ignored: true
-                        onPressed: root.contactBegin()
+                        onPressed: cell.beginPress()
                         onReleased: root.contactEnd()
-                        onCanceled: root.contactEnd()
-                        onClicked: listButton.activate()
+                        onCanceled: cell.cancelPress()
+                        onClicked: cell.clickedPress()
                     }
                 }
             }
@@ -337,15 +367,11 @@ Item {
                     Accessible.description: cell.rowData.wide ? cell.rowData.caption || "" : ""
                     Accessible.focusable: enabled
                     Accessible.onPressAction: activate()
-                    function activate() {
-                        if (enabled)
-                            root.pressRequested(root.presentationToken, cell.rowData.node,
-                                                cell.rowData.generation)
-                    }
-                    onPressed: root.contactBegin()
+                    function activate() { cell.activateCurrent() }
+                    onPressed: cell.beginPress()
                     onReleased: root.contactEnd()
-                    onCanceled: root.contactEnd()
-                    onClicked: activate()
+                    onCanceled: cell.cancelPress()
+                    onClicked: cell.clickedPress()
                     Keys.onSpacePressed: activate()
                     Keys.onReturnPressed: activate()
                     Loader {
@@ -374,6 +400,8 @@ Item {
         contentWidth: width
         contentHeight: visible ? root.scrollPort.content_height : 0
         clip: true
+        property bool awaitingStrictFinal: false
+        interactive: !root.strictMode || (!awaitingStrictFinal && (root.strictAuthority || motionOrigin !== null))
         flickableDirection: Flickable.VerticalFlick
         boundsBehavior: Flickable.StopAtBounds
         Repeater {
@@ -386,24 +414,113 @@ Item {
             }
         }
         Repeater { model: root.scrollModel; delegate: nativeCell }
+        function interruptStrictMotion() {
+            if (!root.strictMode || motionOrigin === null) return
+            const origin = motionOrigin.token
+            motionOrigin = null
+            contactOrigin = null
+            root.strictScrollCancel(origin)
+            cancelFlick()
+            awaitingStrictFinal = root.nativeScrollSettling
+        }
+        property bool applyingSharedOffset: false
         function syncOffset() {
-            if (visible && !moving && !root.nativeScrollSettling && Math.abs(contentY-root.scrollPort.offset)>0.01)
+            applyingSharedOffset = true
+            if (visible && root.strictMode && root.scrollPort.strict_restore) {
+                motionOrigin = null
+                contactOrigin = null
+                cancelFlick()
+                contentY = root.scrollPort.offset
+            } else if (visible && !moving && !root.nativeScrollSettling && Math.abs(contentY-root.scrollPort.offset)>0.01)
                 contentY=root.scrollPort.offset
+            applyingSharedOffset = false
         }
         Component.onCompleted: syncOffset()
-        Connections { target:root; function onScrollPortChanged(){nativeScroll.syncOffset()} function onNativeScrollSettlingChanged(){nativeScroll.syncOffset()} }
-        onMovementStarted: root.scrollMotionBegin()
+        Connections {
+            target:root
+            function onScrollPortChanged(){nativeScroll.syncOffset()}
+            function onNativeScrollSettlingChanged(){
+                if (!root.nativeScrollSettling) nativeScroll.awaitingStrictFinal = false
+                nativeScroll.syncOffset()
+            }
+        }
+        // Observe actual native contact without taking Flickable's grab.
+        property var motionOrigin: null
+        property var contactOrigin: null
+        PointHandler {
+            id: scrollContact
+            target: null
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchScreen | PointerDevice.Stylus
+            onActiveChanged: {
+                if (!root.strictMode) return
+                if (active && nativeScroll.motionOrigin !== null) {
+                    // A different physical contact interrupts the existing
+                    // kinetic lifetime; it cannot lend samples to its ID.
+                    nativeScroll.interruptStrictMotion()
+                    return
+                }
+                if (active && root.strictAuthority) {
+                    // Scene coordinates keep the original press invariant even
+                    // if Flickable's content item moves before Begin.
+                    const p = root.mapFromItem(null, point.scenePressPosition.x, point.scenePressPosition.y)
+                    nativeScroll.contactOrigin = { token: root.presentationToken, x:p.x, y:p.y }
+                } else if (!nativeScroll.moving) {
+                    nativeScroll.contactOrigin = null
+                }
+            }
+        }
+        function beginStrictMotionIfNeeded() {
+            if (!root.strictMode || applyingSharedOffset || root.scrollPort.strict_restore ||
+                (motionOrigin !== null && root.nativeScrollSettling)) return
+            const valid = motionOrigin === null && contactOrigin !== null && !awaitingStrictFinal
+            if (valid) {
+                motionOrigin = contactOrigin
+                root.strictScrollBegin(motionOrigin.token,motionOrigin.x,motionOrigin.y,true)
+            } else root.strictScrollBegin("",0,0,false)
+        }
+        onMovementStarted: {
+            if (!root.strictMode) root.scrollMotionBegin()
+            else beginStrictMotionIfNeeded()
+        }
+        onVisibleChanged: {
+            if (!visible && motionOrigin !== null && root.strictMode) {
+                root.strictScrollCancel(motionOrigin.token)
+                motionOrigin = null
+                awaitingStrictFinal = root.nativeScrollSettling
+            }
+        }
         onContentYChanged: {
+            // Discrete wheel or platform movement may change the real offset
+            // before movementStarted. Suspend authority at that first
+            // observable divergence too; no unadmitted offset is actionable.
+            if (root.strictMode && visible && !applyingSharedOffset && !root.scrollPort.strict_restore &&
+                motionOrigin === null && Math.abs(contentY-root.scrollPort.offset)>0.1)
+                beginStrictMotionIfNeeded()
             // The native toolkit lends the real motion sample. Geometry and
             // row widths are computed by Rust; this delegate has no contour
             // formulas or duplicate layout state.
             if (visible && moving && root.scrollPort.contour_motion)
-                root.scrollSampled(root.presentationToken,root.scrollPort.node,root.scrollPort.generation,contentY)
+                {
+                    if (!root.strictMode)
+                        root.scrollSampled(root.presentationToken,root.scrollPort.node,root.scrollPort.generation,contentY)
+                    else if (motionOrigin !== null)
+                        root.scrollSampled(motionOrigin.token,root.scrollPort.node,root.scrollPort.generation,contentY)
+                }
         }
         onMovementEnded: {
-            if (visible)
-                root.scrollRequested(root.presentationToken,root.scrollPort.node,root.scrollPort.generation,contentY)
-            root.scrollMotionEnd()
+            if (!root.strictMode) {
+                if (visible)
+                    root.scrollRequested(root.presentationToken,root.scrollPort.node,root.scrollPort.generation,contentY)
+                root.scrollMotionEnd()
+            } else if (motionOrigin !== null) {
+                if (visible)
+                    root.scrollRequested(motionOrigin.token,root.scrollPort.node,root.scrollPort.generation,contentY)
+                else root.strictScrollCancel(motionOrigin.token)
+                motionOrigin = null
+                contactOrigin = null
+                awaitingStrictFinal = root.nativeScrollSettling
+                if (!awaitingStrictFinal) syncOffset()
+            } else syncOffset()
         }
     }
 

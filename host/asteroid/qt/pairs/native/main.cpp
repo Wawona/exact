@@ -12,7 +12,16 @@
 #include <QtMath>
 #include <memory>
 #include <functional>
+#include <utility>
 #include <QProcess>
+#include <QWheelEvent>
+#include <QEvent>
+#include <QLineF>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QMetaProperty>
+#include <QMetaEnum>
+#include <limits>
 #include <QImage>
 #include <QColor>
 #include <QFont>
@@ -62,6 +71,9 @@ private:
 class PairBridge : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString token READ token NOTIFY changed)
+    Q_PROPERTY(QString captureEpoch READ captureEpoch NOTIFY changed)
+    Q_PROPERTY(bool strictAuthority READ strictAuthority NOTIFY changed)
+    Q_PROPERTY(bool strictMode READ strictEpoch CONSTANT)
     Q_PROPERTY(QVariantList rows READ rows NOTIFY changed)
     Q_PROPERTY(QVariantList backgrounds READ backgrounds NOTIFY changed)
     Q_PROPERTY(QAbstractItemModel* rowModel READ rowModel CONSTANT)
@@ -78,13 +90,187 @@ public:
         profileClock.start();
         wakeTimer.setSingleShot(true);
         QObject::connect(&wakeTimer,&QTimer::timeout,this,[this]{
-            if(presentationAcknowledged() && !contactHeld && !scrollHeld && queuedAction.isEmpty()) {
+            if(!strictEpoch() && presentationAcknowledged() && !contactHeld && !scrollHeld && queuedAction.isEmpty()) {
                 wakeInFlight=true;
                 send({{"type","wake"},{"token",currentToken}});
             }
         });
     }
-    bool presentationAcknowledged() const { return ready() && !wakeInFlight && !actionInFlight && acknowledgedSerial==sceneSerial; }
+    bool strictEpoch() const{return strictTrial;}
+    QString captureEpoch() const{return QString::number(strictCaptureSerial);}
+    QString strictContextToken() const{return QString::number(strictContext);}
+    quint64 nativeSceneSerial() const{return sceneSerial;}
+    QByteArray strictRowsSnapshot()const{return QJsonDocument(QJsonArray::fromVariantList(currentRows)).toJson(QJsonDocument::Compact);}
+    bool effectiveExposure() const {
+        return strictWindow && strictWindow->isVisible() && strictWindow->isExposed() &&
+               strictWindow->visibility()!=QWindow::Hidden && strictWindow->visibility()!=QWindow::Minimized;
+    }
+    void observeStrictWindow(QQuickView *window,std::function<QQuickItem*()> port) {
+        strictWindow=window;strictPort=std::move(port);window->installEventFilter(this);
+        syncStrictExposure();
+    }
+    void syncStrictExposure(){strictWindowVisibility(effectiveExposure());}
+    bool eventFilter(QObject *watched,QEvent *event) override {
+        if(strictTrial&&watched==strictWindow&&(event->type()==QEvent::Expose||
+           event->type()==QEvent::Hide||event->type()==QEvent::Show||event->type()==QEvent::WindowStateChange)){
+            // A loss must invalidate immediately, with a second sample after
+            // Qt's event processing for the positive exposure transition.
+            if(event->type()==QEvent::Hide||!effectiveExposure())strictWindowVisibility(false);
+            QTimer::singleShot(0,this,[this]{syncStrictExposure();});
+        }
+        return QObject::eventFilter(watched,event);
+    }
+    bool currentNativeGeometryMatches(bool intermediate) const {
+        if(!effectiveExposure()||!strictPort)return false;
+        auto *port=strictPort();
+        const auto r=currentScroll.value("rect").toList();
+        if(!port||!port->isVisible()||r.size()!=4)return false;
+        const auto v=port->mapRectToScene(QRectF(0,0,port->width(),port->height()));
+        const double y=port->property("contentY").toDouble(),h=port->property("contentHeight").toDouble();
+        return qIsFinite(y)&&y>=0&&qIsFinite(h)&&
+            qAbs(v.x()-r[0].toDouble())<=0.1&&qAbs(v.y()-r[1].toDouble())<=0.1&&
+            qAbs(v.width()-r[2].toDouble())<=0.1&&qAbs(v.height()-r[3].toDouble())<=0.1&&
+            qAbs(h-currentScroll.value("content_height").toDouble())<=0.1&&
+            (intermediate||(!port->property("moving").toBool()&&qAbs(y-currentScroll.value("offset").toDouble())<=0.1));
+    }
+    bool strictAuthority() const{
+        return !strictTrial||(effectiveExposure()&&strictWindowVisible&&strictContextState=="ready"&&presentationAcknowledged()&&!nativeMotionActive()&&strictOrigin.isEmpty());
+    }
+    void invalidateStrictCaptures(){
+        if(strictCaptureSerial==std::numeric_limits<quint64>::max()){strictFailure("native capture generation exhausted");return;}
+        ++strictCaptureSerial;
+    }
+    void resumeStrictContext(){
+        if(!strictWindowVisible||strictContextState!="suspended")return;
+        if(strictContext==std::numeric_limits<quint64>::max()){strictFailure("native context exhausted");return;}
+        ++strictContext;strictContextState="resuming";
+        send({{"type","context_resume"}});
+    }
+    void suspendStrictContext(){
+        if(!strictTrial||strictContextState=="suspending"||strictContextState=="suspended")return;
+        if(!strictProbeExpected.isEmpty()){strictFailure("lifecycle changed during independent negative wire probe");return;}
+        strictRetiredContext=QString::number(strictContext);
+        strictRetiredToken=currentToken;strictRetiredAckToken=sentToken;
+        strictContextState="suspending";invalidateStrictCaptures();
+        resetStrictMotion();
+        strictContextState="suspending";actionInFlight=false;contactHeld=false;
+        currentScroll["strict_restore"]=true;
+        emit changed();
+        send({{"type","context_suspend"}});
+    }
+    void strictWindowVisibility(bool visible){
+        if(!strictTrial||strictWindowVisible==visible)return;
+        strictWindowVisible=visible;
+        if(!visible)suspendStrictContext();
+        else resumeStrictContext();
+        emit changed();
+    }
+    // Qt blocks the GUI during synchronization. Only the identity actually
+    // synchronized and subsequently swapped may acknowledge native paint.
+    void synchronizedFrame(QQuickItem *port,bool glyphReady){
+        if(!strictEpoch())return;
+        QMutexLocker lock(&renderEpochLock);
+        synchronizedToken=currentToken;synchronizedSerial=sceneSerial;
+        synchronizedOffset=port?port->property("contentY").toDouble():-1.;
+        synchronizedMoving=port&&port->property("moving").toBool();
+        synchronizedContentHeight=port?port->property("contentHeight").toDouble():-1.;
+        synchronizedGlyphReady=glyphReady;
+        synchronizedViewport=port?port->mapRectToScene(QRectF(0,0,port->width(),port->height())):QRectF{};
+    }
+    void swappedFrame(){
+        QMutexLocker lock(&renderEpochLock);
+        // Each synchronization tuple belongs to exactly one swap.
+        // A swap without one cannot recycle the previous rendered receipt.
+        if(synchronizedToken.isEmpty()){renderedToken.clear();return;}
+        renderedToken=synchronizedToken;renderedSerial=synchronizedSerial;
+        renderedOffset=synchronizedOffset;renderedMoving=synchronizedMoving;
+        renderedContentHeight=synchronizedContentHeight;renderedGlyphReady=synchronizedGlyphReady;
+        renderedViewport=synchronizedViewport;
+        synchronizedToken.clear();
+    }
+    void strictFailure(const QString &why){
+        qCritical()<<"strict native epoch protocol"<<why;
+        QCoreApplication::exit(31);
+    }
+    void resetStrictMotion(){
+        strictOrigin.clear();strictMotion.clear();strictOperation.clear();strictQueue={};
+        strictSequence=0;strictSentFinal=false;strictExpectFinalScene=false;
+        strictCancelRequested=false;strictCancelSent=false;strictFramePending=false;strictAwaitScene=false;
+        strictTombstone.clear();strictInFlightSequence.clear();strictIntermediateScene=false;
+        strictCompletingToken.clear();strictCancelAwaitScene=false;strictFinalAcknowledged=false;
+        currentScroll.remove("strict_restore");
+        scrollHeld=false;scrollSettlementPending=false;
+        emit changed();
+    }
+    quint64 observedBeginRefusals()const{return strictBeginRefusals;}
+    QPointF observedBeginPoint()const{return strictLastBeginPoint;}
+    bool observedBeginMovement()const{return strictLastBeginMoved;}
+    Q_INVOKABLE void strictScrollBegin(const QString &token,double x,double y,bool valid){
+        if(!strictTrial)return;
+        const bool authorized=strictAuthority()&&valid&&token==currentToken&&qIsFinite(x)&&qIsFinite(y);
+        // Suspend activation synchronously with actual physical movement,
+        // before asynchronous Rust Begin acceptance can arrive.
+        invalidateStrictCaptures();scrollHeld=true;scrollSettlementPending=true;emit changed();
+        if(!authorized){
+            qInfo()<<"strict unadmitted native movement; retire and restore exact frame";
+            suspendStrictContext();return;
+        }
+        wakeTimer.stop();
+        strictLastBeginPoint=QPointF(x,y);
+        auto *port=strictPort?strictPort():nullptr;
+        strictLastBeginMoved=port&&(port->property("moving").toBool()||
+            qAbs(port->property("contentY").toDouble()-currentScroll.value("offset").toDouble())>0.1);
+        qInfo()<<"strict actual captured native press position"<<strictLastBeginPoint
+               <<"physical native movement"<<strictLastBeginMoved;
+        strictOrigin=token;strictOperation="begin";strictSequence=0;
+        send({{"type","motion_begin"},{"token",token},{"origin","touch"},{"x",x},{"y",y}});
+        emit changed();
+    }
+    void sendStrictCancel(){
+        if(!strictMotion.isEmpty()&&!strictCancelSent&&strictOperation.isEmpty()&&!strictAwaitScene){
+            strictCancelSent=true;strictTombstone=strictFramePending?currentToken:QString{};
+            send({{"type","motion_cancel"},{"motion",strictMotion}});
+        }
+    }
+    void strictLifecycleCancel(){
+        if(strictTrial)suspendStrictContext();
+    }
+    Q_INVOKABLE void strictScrollCancel(const QString &origin){
+        if(!strictEpoch()||origin!=strictOrigin||strictOrigin.isEmpty()||strictCancelRequested)return;
+        strictCancelRequested=true;strictQueue={};scrollHeld=false;
+        qInfo()<<"strict actual native lifecycle cancellation requested"<<origin;
+        sendStrictCancel();
+    }
+    void queueStrictScroll(const QString &origin,double offset,bool final){
+        if(!strictEpoch()||origin!=strictOrigin||strictOrigin.isEmpty()||strictCancelRequested||!qIsFinite(offset)||offset<0){
+            qInfo()<<"strict native scroll sample rejected stale or unavailable";return;
+        }
+        if(strictSentFinal||strictQueue.value("final").toBool())return;
+        if(!final&&!currentScroll.value("contour_motion").toBool())return;
+        if(!strictQueue.isEmpty())++contourCoalesced;
+        strictQueue={{"offset",offset},{"final",final}};
+        if(final){scrollHeld=false;scrollSettlementPending=true;emit changed();}
+        flushStrictMotion();
+    }
+    void flushStrictMotion(){
+        if(strictCancelRequested){sendStrictCancel();return;}
+        if(strictMotion.isEmpty()||strictQueue.isEmpty()||!strictOperation.isEmpty()||strictFramePending||!presentationAcknowledged())return;
+        if(strictSequence==std::numeric_limits<quint64>::max()-1&&!strictQueue.value("final").toBool()){
+            strictFailure("motion sequence exhausted");return;
+        }
+        if(strictSequence==std::numeric_limits<quint64>::max()){strictFailure("motion sequence exhausted");return;}
+        strictSentFinal=strictQueue.value("final").toBool();
+        const auto offset=strictQueue.value("offset");strictQueue={};
+        strictOperation="queue";
+        if(!strictSentFinal)++contourSamplesSent;
+        strictInFlightSequence=QString::number(++strictSequence);
+        send({{"type",strictSentFinal?"motion_end":"motion_sample"},{"motion",strictMotion},
+              {"sequence",strictInFlightSequence},{"offset",offset}});
+    }
+    bool presentationAcknowledged() const {
+        return ready() && (!strictTrial||(effectiveExposure()&&strictWindowVisible&&strictContextState=="ready"))
+            && !wakeInFlight && !actionInFlight && acknowledgedSerial==sceneSerial;
+    }
     bool nativeMotionActive() const { return scrollHeld || scrollSettlementPending; }
     bool scrollSettling() const { return nativeMotionActive(); }
     QString token() const { return currentToken; }
@@ -102,14 +288,14 @@ public:
         if(wakeAfter>=0 && presentationAcknowledged() && queuedAction.isEmpty() && swipeToken.isEmpty() && !scrollHeld)
             wakeTimer.start(qMax(1,wakeAfter));
     }
-    Q_INVOKABLE void scrollMotionBegin(){scrollHeld=true;wakeTimer.stop();}
+    Q_INVOKABLE void scrollMotionBegin(){if(strictEpoch())return;scrollHeld=true;wakeTimer.stop();}
     Q_INVOKABLE void scrollMotionEnd(){
         scrollHeld=false;
         if(!contactHeld && wakeAfter>=0 && presentationAcknowledged() && queuedAction.isEmpty() && swipeToken.isEmpty())
             wakeTimer.start(qMax(1,wakeAfter));
     }
     Q_INVOKABLE void beginSwipe(const QString &token,double node,double generation,double x,double y){
-        if(!presentationAcknowledged()||token!=currentToken)return;
+        if(strictEpoch()||!presentationAcknowledged()||token!=currentToken)return;
         contactHeld=true;
         wakeTimer.stop();
         swipeToken=token;swipeNode=node;swipeGeneration=generation;swipeSamples={};
@@ -132,7 +318,9 @@ public:
     }
     bool grid() const { return currentGrid; }
     bool ready() const { return !currentToken.isEmpty(); }
-    void send(const QJsonObject &v) {
+    void send(QJsonObject v) {
+        if(strictTrial&&v.value("type")!="measure_text_result"&&v.value("type")!="quit"&&!v.contains("context"))
+            v["context"]=QString::number(strictContext);
         process.write(QJsonDocument(v).toJson(QJsonDocument::Compact) + "\n");
     }
     QVariantMap actionIdentity(double node,double generation) const {
@@ -154,6 +342,7 @@ public:
     // sample. Motion never resets native delegates or queues unbounded work.
     // Route/port reincarnation is not a valid sample target.
     void queueScroll(const QString &token,double node,double generation,double offset,bool final){
+        if(strictEpoch()){queueStrictScroll(token,offset,final);return;}
         wakeTimer.stop();
         if(token!=currentToken || !qIsFinite(offset)||offset<0){if(final){qCritical()<<"native final scroll admission refused";QCoreApplication::exit(27);}return;}
         const auto identity=scrollIdentity(node,generation);
@@ -176,6 +365,17 @@ public:
         queueScroll(token,node,generation,offset,true);
     }
     void submitAction(const QString &token,double node,double generation,QJsonObject request){
+        if(strictEpoch()){
+            if(!effectiveExposure()){syncStrictExposure();return;}
+            if(!strictAuthority()||token!=currentToken)return;
+            if(!currentNativeGeometryMatches(false)){
+                suspendStrictContext();return;
+            }
+            if(token!=currentToken||!strictAuthority()||actionIdentity(node,generation).isEmpty()){
+                qInfo()<<"strict captured native action rejected locally";return;
+            }
+            request["token"]=token;actionInFlight=true;send(request);return;
+        }
         wakeTimer.stop();
         if(token!=currentToken || !queuedAction.isEmpty()){
             qCritical()<<"native action admission refused before transfer";QCoreApplication::exit(25);return;
@@ -233,8 +433,33 @@ public:
     Q_INVOKABLE void toggle(const QString &token, double node, double generation, bool checked) {
         submitAction(token,node,generation,{{"type","toggle"},{"node",node},{"generation",generation},{"checked",checked}});
     }
+    // Independent reference test harness only: deliberately deliver an old
+    // or unavailable actual target to the Rust gate, not a synthetic click.
+    bool probeEpochAction(QJsonObject request,const QString &expected){
+        if(qgetenv("EXACT_WATCH_SCROLL_EPOCH_LAB")!="1"||!strictAuthority()||!strictProbeExpected.isEmpty())return false;
+        request["type"]="press";if(!request.contains("context"))request["context"]=strictContextToken();
+        strictProbeExpected=expected;strictProbeSerial=sceneSerial;
+        strictProbeWireContext=request.value("context").toString();strictProbeWireToken=request.value("token").toString();
+        strictProbeCurrentToken=currentToken;strictProbeRows=strictRowsSnapshot();
+        actionInFlight=true;send(request);return true;
+    }
+    void finishEpochProbe(const QJsonObject &v){
+        if(strictProbeExpected.isEmpty()||v.value("status").toString()!=strictProbeExpected||
+           v.value("context").toString()!=strictProbeWireContext||v.value("token").toString()!=strictProbeWireToken){
+            strictFailure("negative epoch probe receipt identity/status");return;
+        }
+        // Drain actual queued events twice; a denied action may not publish
+        // a deferred state/scene change after its initial status.
+        QTimer::singleShot(0,this,[this]{QTimer::singleShot(0,this,[this]{
+            if(strictProbeSerial!=sceneSerial||strictProbeCurrentToken!=currentToken||strictProbeRows!=strictRowsSnapshot()){
+                strictFailure("negative epoch probe unexpectedly changed state after event drainage");return;
+            }
+            qInfo()<<"actual strict negative wire receipt"<<strictProbeExpected<<"scene and rows unchanged after event drainage"<<currentToken;
+            strictProbeExpected.clear();actionInFlight=false;emit epochProbeFinished();
+        });});
+    }
     Q_INVOKABLE void nativeViewEvent(const QString &token,double node,double generation,const QString &event,const QVariantList &args) {
-        if(!presentationAcknowledged() || token!=currentToken) return;
+        if(strictEpoch()||!presentationAcknowledged() || token!=currentToken) return;
         const auto identity=actionIdentity(node,generation);
         if(identity.value("kind")!="native-view") return;
         actionInFlight=true;
@@ -243,7 +468,32 @@ public:
     }
     void acknowledge(const QJsonArray &mounts={}) {
         if (!ready() || sceneSerial == sentSerial) return;
-        sentSerial = sceneSerial;
+        if(strictEpoch()){
+            if(!effectiveExposure()){syncStrictExposure();return;}
+            QMutexLocker lock(&renderEpochLock);
+            const QString consumedToken=renderedToken;
+            renderedToken.clear();
+            if(!strictWindowVisible||(strictContextState!="ready"&&strictContextState!="awaiting")||currentToken==strictTombstone||
+               consumedToken!=currentToken||renderedSerial!=sceneSerial||!renderedGlyphReady)return;
+            const auto r=currentScroll.value("rect").toList();
+            if(r.size()!=4||!qIsFinite(renderedOffset)||renderedOffset<0||
+               qAbs(renderedViewport.x()-r[0].toDouble())>0.1||qAbs(renderedViewport.y()-r[1].toDouble())>0.1||
+               qAbs(renderedViewport.width()-r[2].toDouble())>0.1||qAbs(renderedViewport.height()-r[3].toDouble())>0.1){
+                strictFailure("rendered native viewport differs from actual shared geometry");return;
+            }
+            const double requested=currentScroll.value("offset").toDouble();
+            if(!qIsFinite(renderedContentHeight)||qAbs(renderedContentHeight-currentScroll.value("content_height").toDouble())>0.1){
+                strictFailure("rendered native content extent differs from actual shared scroll");return;
+            }
+            if(!currentNativeGeometryMatches(strictIntermediateScene)){
+                lock.unlock();suspendStrictContext();return;
+            }
+            if(!strictIntermediateScene&&(renderedMoving||qAbs(renderedOffset-requested)>0.1)){
+                qInfo()<<"strict native final frame not yet settled"<<renderedOffset<<requested;return;
+            }
+            qInfo()<<"strict actual rendered epoch"<<consumedToken<<"native offset"<<renderedOffset<<"shared offset"<<requested<<"moving"<<renderedMoving;
+        }
+        sentSerial = sceneSerial;sentToken=currentToken;
         send({{"type","ack"},{"token",currentToken},{"mounts",mounts}});
     }
     QString configureMetrics(const QFont &nativeFont,double dpr,const QColor &foreground){
@@ -352,6 +602,7 @@ public slots:
         // The desktop proof process is fixed to one measured native font and
         // display. Never reuse cached glyph receipts after an actual change.
         qCritical()<<"native Qt typography changed; restart native layout session";
+        if(strictTrial){strictWindowVisible=false;suspendStrictContext();}
         metricEpoch.clear();process.kill();QCoreApplication::exit(28);
     }
 public:
@@ -360,6 +611,59 @@ public:
             const auto line=process.readLine();
             const auto doc=QJsonDocument::fromJson(line);
             const auto v=doc.object();
+            const QString messageType=v.value("type").toString();
+            if(strictTrial&&messageType!="measure_text"&&messageType!="error"){
+                const auto wire=v.value("wire").toObject();
+                const QString context=(messageType=="scene"?wire.value("context"):v.value("context")).toString();
+                if(messageType=="epoch_rejected"&&!strictProbeExpected.isEmpty()&&
+                   context==strictProbeWireContext&&v.value("token").toString()==strictProbeWireToken&&v.value("request")=="press"){
+                    finishEpochProbe(v);continue;
+                }
+                const bool retired=context==strictRetiredContext&&!strictRetiredContext.isEmpty();
+                if(retired&&messageType!="context_suspended"){
+                    const QStringList known={"scene","acked","epoch_rejected","context_resumed","motion_began","motion_queued","motion_drained","motion_cancelled","result"};
+                    if(!known.contains(messageType)){strictFailure("unknown retired context operation");return;}
+                    // Exactly one retired context can still have ordered
+                    // replies in flight. ACK rejection must name its known
+                    // previously sent token, not an arbitrary epoch.
+                    const QString retiredToken=v.value("token").toString();
+                    if((messageType=="acked"||messageType=="epoch_rejected")&&
+                       (retiredToken.isEmpty()||(retiredToken!=strictRetiredAckToken&&retiredToken!=strictRetiredToken))){
+                        strictFailure("unknown retired ACK/receipt");return;
+                    }
+                    qInfo()<<"strict superseded context receipt discarded"<<context<<messageType;
+                    continue;
+                }
+                if(context!=QString::number(strictContext)){strictFailure("unknown native context receipt");return;}
+                if(messageType=="context_suspended"){
+                    if(strictContextState!="suspending"||v.value("status")!="Applied"){strictFailure("unexpected context retirement");return;}
+                    strictContextState="suspended";qInfo()<<"actual strict context retired"<<context;
+                    resumeStrictContext();continue;
+                }
+                if(messageType=="context_resumed"){
+                    if(strictContextState!="resuming"||v.value("status")!="Applied"){strictFailure("unexpected context resume");return;}
+                    strictContextState="resume_receipt";continue;
+                }
+                if(strictContextState=="suspending"||strictContextState=="suspended"){
+                    strictFailure("unretired receipt while hidden");return;
+                }
+                if(messageType=="scene"){
+                    const QString cause=wire.value("cause").toString();
+                    if(!v.value("scroll").toObject().value("strict_epoch").toBool()||v.value("token").toString().isEmpty()){
+                        strictFailure("strict scene cannot fall back to legacy");return;
+                    }
+                    if(cause=="initial"&&strictContextState=="initial")strictContextState="awaiting";
+                    else if(cause=="resume"&&strictContextState=="resume_receipt")strictContextState="awaiting";
+                    else if(cause=="motion"&&strictAwaitScene&&wire.value("motion").toString()==strictMotion&&
+                            wire.value("sequence").toString()==strictInFlightSequence&&wire.value("final").toBool()==strictSentFinal){
+                        strictAwaitScene=false;strictIntermediateScene=!strictSentFinal;
+                    }else if(cause=="cancel"&&strictCancelAwaitScene&&wire.value("motion").toString()==strictMotion){
+                        strictAwaitScene=false;strictIntermediateScene=false;
+                    }else if(cause=="action"&&strictContextState=="ready"&&actionInFlight&&strictProbeExpected.isEmpty()){
+                        strictIntermediateScene=false;
+                    }else {strictFailure("unmatched native scene cause/sequence");return;}
+                }
+            }
             if(v.value("type")=="measure_text") {
                 measureText(v);
             } else if(v.value("type")=="scene") {
@@ -380,6 +684,9 @@ public:
                 scrollRowsStable.replace(scrolling);
                 const bool oldContour=currentScroll.value("contour").toBool();const auto oldPort=currentScroll.value("node");const auto oldGeneration=currentScroll.value("generation");
                 currentScroll=v.value("scroll").toObject().toVariantMap();
+                if(strictTrial&&v.value("wire").toObject().value("cause")=="resume"){
+                    currentScroll["strict_restore"]=true;strictIntermediateScene=false;
+                }
                 if(oldContour&&(!currentScroll.value("contour").toBool()||oldPort!=currentScroll.value("node")||oldGeneration!=currentScroll.value("generation")))qInfo()<<"native contour owner retired"<<oldPort.toInt()<<oldGeneration.toInt();
                 if(currentScroll.value("contour").toBool() && contourReceipts<64){
                     QJsonArray widths;
@@ -400,15 +707,50 @@ public:
                 currentBackgrounds=v.value("backgrounds").toArray().toVariantList();
                 currentGrid=v.value("grid").toBool();
                 ++sceneSerial;
+                if(strictEpoch()&&strictExpectFinalScene){
+                    strictCompletingToken=currentToken;strictExpectFinalScene=false;
+                    if(strictCancelAwaitScene){
+                        currentScroll["strict_restore"]=true;
+                        strictCancelAwaitScene=false;
+                    }
+                }
                 if(!profilePending.isEmpty()){
                     profilePending["scene_serial"]=double(sceneSerial);
                     profilePending["scene_token"]=currentToken;
                     profilePending["scene_receive_us"]=(profileClock.nsecsElapsed()-profileStartedNs)/1000.;
                 }
                 emit changed();
+                if(strictTrial&&strictCancelRequested)sendStrictCancel();
             } else if(v.value("type")=="error") {
                 qCritical() << v.value("message").toString(); QCoreApplication::exit(5);
             } else if(v.value("type")=="acked") {
+                if(strictEpoch()){
+                    const QString token=v.value("token").toString();
+                    if(token==strictTombstone&&token!=currentToken){qInfo()<<"explicit superseded strict ACK"<<token;continue;}
+                    if(!effectiveExposure()){syncStrictExposure();continue;}
+                    if(!strictWindowVisible||token!=currentToken||token!=sentToken||sentSerial!=sceneSerial||
+                        acknowledgedSerial==sceneSerial||v.value("status")!="Applied"){
+                        strictFailure("unexpected native frame acknowledgement");return;
+                    }
+                    // The toolkit may move again between swap and Rust ACK.
+                    // Do not rearm the admitted frame if it no longer matches.
+                    if(!currentNativeGeometryMatches(strictIntermediateScene)){
+                        suspendStrictContext();continue;
+                    }
+                    acknowledgedSerial=sceneSerial;
+                    const bool restoredFrame=currentScroll.value("strict_restore").toBool();
+                    strictContextState="ready";currentScroll.remove("strict_restore");
+                    strictFramePending=false;
+                    if(!strictCompletingToken.isEmpty()&&strictCompletingToken==currentToken){
+                        if(strictCancelSent&&!strictFinalAcknowledged&&strictSentFinal&&!restoredFrame){
+                            // The actual final ACK may win the race against
+                            // a delayed cancellation. Wait for its refusal.
+                            strictFinalAcknowledged=true;
+                        }else resetStrictMotion();
+                    }else flushStrictMotion();
+                    emit changed();emit acknowledged(currentToken);
+                    continue;
+                }
                 acknowledgedSerial=sceneSerial;
                 if(!profilePending.isEmpty()){
                     const double total=(profileClock.nsecsElapsed()-profileStartedNs)/1000.;
@@ -428,6 +770,47 @@ public:
                 flushAction();
                 if(!actionQueued && wakeAfter>=0 && swipeToken.isEmpty() && !contactHeld && !scrollHeld) wakeTimer.start(qMax(1,wakeAfter));
                 emit acknowledged(v.value("token").toString());
+            } else if(v.value("type")=="motion_began"){
+                if(!strictEpoch()||strictOperation!="begin"){strictFailure("unexpected begin receipt");return;}
+                if(v.value("token").toString()!=strictOrigin){strictFailure("unexpected native Begin identity");return;}
+                if(v.value("status")=="RejectedStale"){
+                    ++strictBeginRefusals;
+                    qInfo()<<"strict native Begin refused; retire context before resuming"<<strictLastBeginPoint;
+                    suspendStrictContext();continue;
+                }
+                if(v.value("status")!="Applied"){strictFailure("unexpected Begin status");return;}
+                strictMotion=v.value("motion").toString();strictOperation.clear();
+                if(strictMotion.isEmpty()){strictFailure("missing native motion identity");return;}
+                flushStrictMotion();
+            } else if(v.value("type")=="motion_queued"){
+                if(!strictEpoch()||strictOperation!="queue"||v.value("motion").toString()!=strictMotion||
+                   v.value("sequence").toString()!=strictInFlightSequence){strictFailure("unexpected queue receipt");return;}
+                strictOperation.clear();
+                if(strictCancelRequested){sendStrictCancel();continue;}
+                if(v.value("status")!="Applied"){strictFailure("native sample refused");return;}
+                strictOperation="drain";
+                send({{"type","motion_drain"},{"motion",strictMotion},{"sequence",strictInFlightSequence}});
+            } else if(v.value("type")=="motion_drained"){
+                if(!strictEpoch()||strictOperation!="drain"||v.value("motion").toString()!=strictMotion||
+                   v.value("sequence").toString()!=strictInFlightSequence){strictFailure("unexpected drain receipt");return;}
+                strictOperation.clear();
+                if(v.value("frame").toBool()&&v.value("status")=="Applied"){
+                    strictFramePending=true;strictAwaitScene=true;strictExpectFinalScene=strictSentFinal;
+                }else if(v.value("status")=="NoChange"&&!strictSentFinal){flushStrictMotion();}
+                else {strictFailure("native drain refused or final frame missing");return;}
+            } else if(v.value("type")=="motion_cancelled"){
+                if(!strictEpoch()||!strictCancelSent||v.value("motion").toString()!=strictMotion){strictFailure("unexpected native cancel");return;}
+                if(v.value("status")=="RejectedStale"&&strictFinalAcknowledged){
+                    resetStrictMotion();emit strictMotionReady();continue;
+                }
+                if(v.value("status")!="Applied"){strictFailure("native cancel refused");return;}
+                qInfo()<<"strict actual native cancellation acknowledged"<<strictMotion;
+                strictOperation.clear();strictFramePending=true;strictAwaitScene=true;
+                strictExpectFinalScene=true;strictCancelAwaitScene=true;
+            } else if(v.value("type")=="epoch_rejected"){
+                if(v.value("request")=="ack"&&v.value("token").toString()==strictTombstone&&!strictTombstone.isEmpty()){
+                    qInfo()<<"explicit superseded ACK refused"<<strictTombstone;
+                }else{strictFailure("unexpected epoch rejection");return;}
             } else if(v.value("type")=="scroll_result") {
                 const auto status=v.value("status").toString();
                 qInfo()<<"native shared scroll result"<<status<<"offset"<<v.value("offset").toDouble();
@@ -451,15 +834,48 @@ public:
             } else if(v.value("type")=="result") {
                 const auto status=v.value("status").toString();
                 qInfo() << "native pair result" << status;
-                if (status!="Applied") QCoreApplication::exit(13);
+                if(strictEpoch()){
+                    if(!strictProbeExpected.isEmpty()){
+                        finishEpochProbe(v);
+                    }else if(status!="Applied")actionInFlight=false;
+                }else if (status!="Applied") QCoreApplication::exit(13);
             }
         }
     }
 signals:
     void changed();
     void acknowledged(const QString &token);
+    void epochProbeFinished();
+    void strictMotionReady();
 private:
+    const bool strictTrial=qgetenv("EXACT_WATCH_SCROLL_EPOCH_TRIAL")=="1";
+    QQuickView *strictWindow=nullptr;
+    std::function<QQuickItem*()> strictPort;
+    bool strictWindowVisible=false;
+    quint64 strictBeginRefusals=0;
+    QPointF strictLastBeginPoint;
+    bool strictLastBeginMoved=false;
+    quint64 strictContext=1,strictCaptureSerial=1;
+    QString strictContextState="initial",strictRetiredContext,strictRetiredToken,strictRetiredAckToken,sentToken;
+    QString strictTombstone,strictInFlightSequence;
+    bool strictAwaitScene=false,strictIntermediateScene=false;
     QString currentToken, currentTitle, metricEpoch;
+    QMutex renderEpochLock;
+    QString synchronizedToken,renderedToken;
+    quint64 synchronizedSerial=0,renderedSerial=0;
+    double synchronizedOffset=-1.,renderedOffset=-1.;
+    bool synchronizedMoving=false,renderedMoving=false;
+    double synchronizedContentHeight=-1.,renderedContentHeight=-1.;
+    bool synchronizedGlyphReady=false,renderedGlyphReady=false;
+    QRectF synchronizedViewport,renderedViewport;
+    QString strictOrigin,strictMotion,strictOperation,strictCompletingToken,strictProbeExpected;
+    quint64 strictProbeSerial=0;
+    QString strictProbeWireContext,strictProbeWireToken,strictProbeCurrentToken;
+    QByteArray strictProbeRows;
+    QJsonObject strictQueue;
+    quint64 strictSequence=0;
+    bool strictSentFinal=false,strictExpectFinalScene=false,strictFramePending=false;
+    bool strictCancelRequested=false,strictCancelSent=false,strictCancelAwaitScene=false,strictFinalAcknowledged=false;
     QFont stockLabelFont;
     int metricReceipts=0;
     int contourReceipts=0,contourSamplesSent=0,contourCoalesced=0;
@@ -494,6 +910,45 @@ static QQuickItem *findVisualItem(QQuickItem *root,const QString &name) {
 // Find the genuine text item owned by the stock PageHeader. The header's
 // public text alias is not itself text geometry, and we never substitute
 // a separately painted title or infer a title from a route.
+// Inspect actual native image readiness during the synchronized GUI frame.
+// No later event can retroactively qualify a swapped frame. For stock icon
+// controls require at least one actual Image source/status descendant.
+static bool actualStockImageReady(QQuickItem *item,bool &found){
+    if(!item||!item->isVisible())return true;
+    const QVariant source=item->property("source");
+    const QVariant status=item->property("status");
+    if(source.isValid()&&status.isValid()&&!source.toString().isEmpty()){
+        found=true;
+        const int index=item->metaObject()->indexOfProperty("status");
+        if(index<0)return false;
+        const auto property=item->metaObject()->property(index);
+        const char *state=property.isEnumType()?property.enumerator().valueToKey(status.toInt()):nullptr;
+        if(!state||QByteArray(state)!="Ready")return false;
+    }
+    for(auto *child:item->childItems())if(!actualStockImageReady(child,found))return false;
+    return true;
+}
+static bool strictSynchronizedGlyphsReady(QQuickItem *root,const QVariantList &rows){
+    for(const auto &entry:rows){
+        const auto row=entry.toMap();
+        const auto glyphs=row.value("icons").toList();
+        if(row.value("kind")=="icon"){
+            auto *item=findVisualItem(root,QStringLiteral("native-passive-icon-")+row.value("node").toString());
+            bool found=false;
+            if(!item||!actualStockImageReady(item,found)||!found)return false;
+        }
+        for(const auto &entry:glyphs){
+            const auto icon=entry.toMap();
+            const QString name=icon.value("slot")=="atomic"?
+                QStringLiteral("native-action-")+row.value("node").toString():
+                QStringLiteral("native-icon-")+icon.value("node").toString();
+            auto *item=findVisualItem(root,name);bool found=false;
+            if(!item||!actualStockImageReady(item,found)||!found)return false;
+            if(!icon.value("svg").toString().isEmpty()&&!item->property("nativeGlyphReady").toBool())return false;
+        }
+    }
+    return true;
+}
 static QQuickItem *findStockHeaderText(QQuickItem *root,const QString &text){
     if(!root||!root->isVisible())return nullptr;
     if(root->property("text").toString()==text&&root->property("font").canConvert<QFont>()
@@ -662,6 +1117,16 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
         QObject::connect(view.rootObject(),SIGNAL(stockForegroundChanged()),&bridge,SLOT(invalidateMetrics()));
         QObject::connect(view.screen(),&QScreen::logicalDotsPerInchChanged,&bridge,[&bridge]{bridge.invalidateMetrics();});
         QObject::connect(&view,&QQuickView::screenChanged,&bridge,[&bridge](QScreen*){bridge.invalidateMetrics();});
+        // Fixed-profile desktop proof has no real dynamic stock metric
+        // rebind yet. Physical viewport changes retire this provider/process.
+        if(qgetenv("EXACT_WATCH_SCROLL_EPOCH_TRIAL")=="1"){
+            QObject::connect(&view,&QQuickView::widthChanged,&bridge,[&bridge]{bridge.invalidateMetrics();});
+            QObject::connect(&view,&QQuickView::heightChanged,&bridge,[&bridge]{bridge.invalidateMetrics();});
+            bridge.observeStrictWindow(&view,[&view]{return findVisualItem(view.rootObject(),QStringLiteral("native-scroll-port"));});
+            QObject::connect(&view,&QQuickView::visibilityChanged,&bridge,[&bridge](QWindow::Visibility){
+                bridge.syncStrictExposure();
+            });
+        }
 
         qInfo()<<"native stock toolkit foreground"<<stockForeground.name()<<"shared appearance"<<(darkAppearance?"dark":"light");
         if(reservationLab){
@@ -814,6 +1279,13 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
         captureScheduled=true;
         QTimer::singleShot(100,&app,capture);
     };
+    if(!original&&qgetenv("EXACT_WATCH_SCROLL_EPOCH_TRIAL")=="1"){
+        QObject::connect(&view,&QQuickView::beforeSynchronizing,&bridge,[&]{
+            bridge.synchronizedFrame(findVisualItem(view.rootObject(),QStringLiteral("native-scroll-port")),
+                                     strictSynchronizedGlyphsReady(view.rootObject(),bridge.rows()));
+        },Qt::DirectConnection);
+        QObject::connect(&view,&QQuickView::frameSwapped,&bridge,[&]{bridge.swappedFrame();},Qt::DirectConnection);
+    }
     QObject::connect(&view,&QQuickView::frameSwapped,&app,[&]{
         if(!original){
             QJsonArray mounts;
@@ -875,11 +1347,193 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
         } else scheduleCapture();
     });
     bool waiting=false, nativeDragInProgress=false;
+    double strictOnceStartOffset=-1.;
+    QJsonObject rememberedEpochAction;
+    QString lifecycleOldToken,lifecycleOldContext;
+    QByteArray lifecycleOldRows;
+    bool heldReleasePending=false,lifecycleRowsMustMatch=false;
+    QPoint heldReleasePoint;
+    QString heldCaptureOwner;
+    bool shapeBeginCheck=false;
+    quint64 shapeBeginBefore=0;
+    QPointF shapeBeginExpected;
+
     std::function<void()> driveExact;
     driveExact=[&]{
         if(waiting || captureScheduled || nativeDragInProgress || bridge.nativeMotionActive() || !bridge.presentationAcknowledged()) return;
+        if(!lifecycleOldToken.isEmpty()){
+            if(bridge.token()==lifecycleOldToken||bridge.strictContextToken()==lifecycleOldContext||
+               (lifecycleRowsMustMatch&&bridge.strictRowsSnapshot()!=lifecycleOldRows)){
+                qCritical()<<"native lifecycle failed fresh context or changed state";app.exit(31);return;
+            }
+            if(shapeBeginCheck){
+                shapeBeginCheck=false;
+                if(bridge.observedBeginRefusals()!=shapeBeginBefore+1||!bridge.observedBeginMovement()||
+                   QLineF(bridge.observedBeginPoint(),shapeBeginExpected).length()>0.1){
+                    qCritical()<<"actual out-of-shape press was not captured/refused"<<bridge.observedBeginPoint()<<shapeBeginExpected;
+                    app.exit(31);return;
+                }
+                qInfo()<<"actual captured out-of-shape native motion denied"<<shapeBeginExpected;
+            }
+            qInfo()<<"actual native lifecycle fresh acknowledged context"<<lifecycleOldContext<<bridge.strictContextToken();
+            lifecycleOldToken.clear();lifecycleOldContext.clear();
+            if(heldReleasePending){
+                heldReleasePending=false;waiting=true;
+                const auto token=bridge.token();const auto serial=bridge.nativeSceneSerial();const auto rows=bridge.strictRowsSnapshot();
+                auto *owner=findVisualItem(view.rootObject(),heldCaptureOwner);
+                if(owner&&owner->property("hasCapturedPress").toBool()){qCritical()<<"old native press capture survived lifecycle";app.exit(31);return;}
+                QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,heldReleasePoint,20);
+                QTimer::singleShot(0,&app,[&,token,serial,rows]{QTimer::singleShot(0,&app,[&,token,serial,rows]{
+                    if(token!=bridge.token()||serial!=bridge.nativeSceneSerial()||rows!=bridge.strictRowsSnapshot()){
+                        qCritical()<<"held old native press retargeted after hide/re-show";app.exit(31);return;
+                    }
+                    qInfo()<<"actual held press release after fresh context did not mutate state";
+                    waiting=false;driveExact();
+                });});return;
+            }
+        }
+        if(strictOnceStartOffset>=0.){
+            const double now=bridge.scrollPort().value("offset").toDouble();
+            if(now<=strictOnceStartOffset+1.){qCritical()<<"actual native single gesture did not scroll"<<now<<strictOnceStartOffset;app.exit(31);return;}
+            qInfo()<<"actual native single gesture settled"<<strictOnceStartOffset<<now;strictOnceStartOffset=-1.;
+        }
         if(nextAction<actions.size()){
             auto label=actions[nextAction];
+            if(label.startsWith("epoch:")){
+                if(!bridge.strictEpoch()||qgetenv("EXACT_WATCH_SCROLL_EPOCH_LAB")!="1"){app.exit(31);return;}
+                const auto port=bridge.scrollPort().value("rect").toList();
+                if(port.size()!=4){app.exit(31);return;}
+                const QRectF clip(port[0].toDouble(),port[1].toDouble(),port[2].toDouble(),port[3].toDouble());
+                if(label=="epoch:hide-native"||label=="epoch:minimize-native"||label.startsWith("epoch:held-hide:")){
+                    ++nextAction;waiting=true;
+                    lifecycleOldToken=bridge.token();lifecycleOldContext=bridge.strictContextToken();
+                    lifecycleOldRows=bridge.strictRowsSnapshot();lifecycleRowsMustMatch=true;
+                    if(label.startsWith("epoch:held-hide:")){
+                        for(const auto &entry:bridge.rows()){
+                            const auto row=entry.toMap();
+                            if(row.value("label")!=label.mid(16))continue;
+                            auto *native=findVisualItem(view.rootObject(),QStringLiteral("native-action-")+row.value("node").toString());
+                            if(!native||!native->isEnabled())continue;
+                            const auto bounds=native->mapRectToScene(QRectF(0,0,native->width(),native->height()));
+                            if(!clip.contains(bounds))continue;
+                            heldReleasePoint=bounds.center().toPoint();heldReleasePending=true;
+                            heldCaptureOwner=QStringLiteral("native-capture-owner-")+row.value("node").toString();break;
+                        }
+                        if(!heldReleasePending){app.exit(31);return;}
+                        QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,heldReleasePoint,20);
+                        auto *owner=findVisualItem(view.rootObject(),heldCaptureOwner);
+                        if(!owner||!owner->property("hasCapturedPress").toBool()||
+                           owner->property("capturedPresentationToken").toString()!=lifecycleOldToken){
+                            qCritical()<<"native held contact did not capture actual presentation";app.exit(31);return;
+                        }
+                    }
+                    const bool minimized=label=="epoch:minimize-native";
+                    if(minimized)view.showMinimized();else view.hide();
+                    QTimer::singleShot(150,&app,[&,minimized]{
+                        if(bridge.effectiveExposure()||bridge.strictAuthority()){
+                            qCritical()<<"actual native hide/minimize did not revoke exposure";app.exit(31);return;
+                        }
+                        if(minimized)view.showNormal();else view.show();
+                        waiting=false;view.update();driveExact();
+                    });return;
+                }
+                if(label=="epoch:wheel-without-origin"||label=="epoch:shape-refused-begin"){
+                    ++nextAction;waiting=true;
+                    lifecycleOldToken=bridge.token();lifecycleOldContext=bridge.strictContextToken();
+                    lifecycleOldRows=bridge.strictRowsSnapshot();lifecycleRowsMustMatch=true;
+                    if(label=="epoch:wheel-without-origin"){
+                        const QPointF pt=clip.center();
+                        QWheelEvent wheel(pt,view.mapToGlobal(pt.toPoint()),QPoint(0,-120),QPoint(0,-120),
+                            Qt::NoButton,Qt::NoModifier,Qt::ScrollUpdate,false);
+                        QCoreApplication::sendEvent(&view,&wheel);
+                    }else{
+                        // Lower corner at the wide round viewport is outside its
+                        // inscribed silhouette. Upward drag can increase offset
+                        // even from top; the old downward-at-zero case could not.
+                        if(!expectedRound){app.exit(31);return;}
+                        const QPoint a(qRound(clip.left()+2),qRound(clip.bottom()-2)),b(a.x(),qRound(clip.top()+clip.height()*0.45));
+                        const QPointF center(view.width()/2.,(view.height()+expectedFlat)/2.);
+                        const double radius=qMin(double(view.width()),double(view.height()+expectedFlat))/2.;
+                        if(!clip.contains(a)||QLineF(a,center).length()<=radius){qCritical()<<"fixture point is not outside round silhouette";app.exit(31);return;}
+                        shapeBeginCheck=true;shapeBeginBefore=bridge.observedBeginRefusals();shapeBeginExpected=a;
+                        qInfo()<<"actual requested out-of-shape press"<<a<<"radius"<<radius<<"center"<<center<<"upward displacement"<<(a.y()-b.y());
+                        QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,a,10);
+                        for(int i=1;i<=8;++i){QTest::qWait(20);QTest::mouseMove(&view,a+(b-a)*i/8,20);}
+                        QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,b,20);
+                    }
+                    QTimer::singleShot(150,&app,[&]{waiting=false;driveExact();});return;
+                }
+                if(label=="epoch:cancel-native"||label=="epoch:interrupt-native"){
+                    // Real native mouse drag followed by actual window
+                    // lifecycle hide. Do not synthesize a cancellation ACK.
+                    ++nextAction;waiting=true;nativeDragInProgress=true;
+                    const QPoint a(qRound(clip.center().x()),qRound(clip.top()+clip.height()*0.8));
+                    const QPoint b(a.x(),qRound(clip.top()+clip.height()*0.25));
+                    QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,a,10);
+                    for(int i=1;i<=8;++i){QTest::qWait(20);QTest::mouseMove(&view,a+(b-a)*i/8,20);}
+                    if(!bridge.nativeMotionActive()){qCritical()<<"actual cancellation fixture never entered native motion";app.exit(31);return;}
+                    if(label=="epoch:interrupt-native"){
+                        auto *nativePort=findVisualItem(view.rootObject(),QStringLiteral("native-scroll-port"));
+                        if(!nativePort||!QMetaObject::invokeMethod(nativePort,"interruptStrictMotion")){app.exit(31);return;}
+                    }else{
+                        lifecycleOldToken=bridge.token();lifecycleOldContext=bridge.strictContextToken();lifecycleRowsMustMatch=false;
+                        view.hide();
+                    }
+                    QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,b,20);
+                    nativeDragInProgress=false;
+                    const bool hidden=label=="epoch:cancel-native";
+                    QTimer::singleShot(150,&app,[&,hidden]{if(hidden)view.show();waiting=false;view.update();driveExact();});
+                    return;
+                }
+                if(label=="epoch:resize-reject"||label.startsWith("epoch:held-resize:")){
+                    if(label.startsWith("epoch:held-resize:")){
+                        bool pressed=false;
+                        for(const auto &entry:bridge.rows()){
+                            const auto row=entry.toMap();
+                            if(row.value("label")!=label.mid(18))continue;
+                            auto *native=findVisualItem(view.rootObject(),QStringLiteral("native-action-")+row.value("node").toString());
+                            if(!native||!native->isEnabled())continue;
+                            const auto bounds=native->mapRectToScene(QRectF(0,0,native->width(),native->height()));
+                            if(!clip.contains(bounds))continue;
+                            QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,bounds.center().toPoint(),20);
+                            pressed=true;break;
+                        }
+                        if(!pressed){app.exit(31);return;}
+                    }
+                    ++nextAction;view.resize(view.width()+1,view.height());return;
+                }
+                if(label=="epoch:replay"){
+                    if(rememberedEpochAction.isEmpty()||rememberedEpochAction.value("token")==bridge.token()||
+                       !bridge.probeEpochAction(rememberedEpochAction,"RejectedStale")){app.exit(31);return;}
+                    ++nextAction;waiting=true;return;
+                }
+                const bool remember=label.startsWith("epoch:remember:");
+                const bool disabled=label.startsWith("epoch:disabled:");
+                const bool partial=label=="epoch:partial";
+                if(!remember&&!disabled&&!partial){app.exit(31);return;}
+                QJsonObject target;
+                for(const auto &entry:bridge.rows()){
+                    const auto row=entry.toMap();
+                    if(row.value("kind").toString()!="command"||!row.value("scrolling").toBool())continue;
+                    auto *native=findVisualItem(view.rootObject(),QStringLiteral("native-action-")+row.value("node").toString());
+                    if(!native)continue;
+                    const auto bounds=native->mapRectToScene(QRectF(0,0,native->width(),native->height()));
+                    const auto overlap=bounds.intersected(clip);
+                    auto *ax=QAccessible::queryAccessibleInterface(native);
+                    if(!ax||ax->text(QAccessible::Name)!=row.value("label").toString())continue;
+                    if(remember&&(row.value("label").toString()!=label.mid(15)||!native->isEnabled()||!clip.contains(bounds)))continue;
+                    if(disabled&&(row.value("label").toString()!=label.mid(15)||native->isEnabled()||!clip.contains(bounds)))continue;
+                    if(partial&&(!native->isEnabled()||overlap.isEmpty()||clip.contains(bounds)))continue;
+                    target={{"token",bridge.token()},{"context",bridge.strictContextToken()},{"node",row.value("node").toDouble()},{"generation",row.value("generation").toDouble()}};
+                    qInfo()<<"actual native epoch probe target"<<row.value("label")<<bounds<<"clip"<<clip<<"enabled"<<native->isEnabled();
+                    break;
+                }
+                if(target.isEmpty()){qCritical()<<"native epoch probe target unavailable"<<label;app.exit(31);return;}
+                ++nextAction;
+                if(remember){rememberedEpochAction=target;QTimer::singleShot(0,&app,[&]{driveExact();});return;}
+                if(!bridge.probeEpochAction(target,"RejectedUnavailable")){app.exit(31);return;}
+                waiting=true;return;
+            }
             if(label.startsWith("wait:")){
                 bool ok=false;
                 const int ms=label.mid(5).toInt(&ok);
@@ -889,9 +1543,12 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                 QTimer::singleShot(ms,&app,[&]{waiting=false;driveExact();});
                 return;
             }
-            if(label=="scroll:bottom"||label=="scroll:top"||label=="scroll:bottom-normal"||label=="scroll:top-normal"){
+            if(label=="scroll:bottom"||label=="scroll:top"||label=="scroll:bottom-normal"||label=="scroll:top-normal"||label=="scroll:once-normal"||label=="scroll:once-touch-normal"){
+                const bool touchDrag=label=="scroll:once-touch-normal";
+                const bool once=label=="scroll:once-normal"||touchDrag;
+                if(once&&(!bridge.strictEpoch()||qgetenv("EXACT_WATCH_SCROLL_EPOCH_LAB")!="1")){app.exit(31);return;}
                 const bool normal=label.endsWith("-normal");
-                const bool toBottom=label.startsWith("scroll:bottom");
+                const bool toBottom=once||label.startsWith("scroll:bottom");
                 const auto port=bridge.scrollPort(); const auto r=port.value("rect").toList();
                 if(r.size()!=4){qCritical()<<"no admitted native scroll port";app.exit(27);return;}
                 const double maximum=qMax(0.,port.value("content_height").toDouble()-r[3].toDouble());
@@ -904,9 +1561,13 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                 if(++scrollBottomAttempts>5){qCritical()<<"native kinetic scroll failed to reach requested edge"<<offset<<maximum;app.exit(27);return;}
                 const QPoint a(r[0].toInt()+r[2].toInt()/2,r[1].toInt()+r[3].toInt()*(toBottom?0.86:0.16));
                 const QPoint b(a.x(),r[1].toInt()+r[3].toInt()*(toBottom?0.16:0.86));
-                const bool paced=qgetenv("EXACT_WATCH_CONTOUR_PROFILE")=="1";
+                const bool paced=bridge.strictEpoch()||qgetenv("EXACT_WATCH_CONTOUR_PROFILE")=="1";
+                if(once){strictOnceStartOffset=offset;++nextAction;}
                 nativeDragInProgress=paced;
-                QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,a,10);
+                static auto *dragTouchDevice=QTest::createTouchDevice(QInputDevice::DeviceType::TouchScreen);
+                auto touchSequence=QTest::touchEvent(&view,dragTouchDevice,false);
+                if(touchDrag)touchSequence.press(0,a,&view).commit();
+                else QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,a,10);
                 const int steps=normal?18:6,stepDelay=normal?20:12;
                 QElapsedTimer dragClock;dragClock.start();
                 qint64 previousMs=0;
@@ -927,7 +1588,8 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                         eventDelta=int(qMax<qint64>(1,actualMs-previousMs));
                         previousMs=actualMs;
                     }
-                    QTest::mouseMove(&view,a+(b-a)*i/steps,eventDelta);
+                    if(touchDrag)touchSequence.move(0,a+(b-a)*i/steps,&view).commit();
+                    else QTest::mouseMove(&view,a+(b-a)*i/steps,eventDelta);
                     if(paced){
                         auto *portItem=findVisualItem(view.rootObject(),QStringLiteral("native-scroll-port"));
                         if(!portItem){qCritical()<<"paced native pointer gesture lost scroll viewport";app.exit(31);return;}
@@ -935,11 +1597,12 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                             <<"event_delta_ms"<<eventDelta<<"content_y"<<portItem->property("contentY").toDouble();
                     }
                 }
-                QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,b,paced?int(qMax<qint64>(1,dragClock.elapsed()-previousMs)):10);
+                if(touchDrag)touchSequence.release(0,b,&view).commit();
+                else QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,b,paced?int(qMax<qint64>(1,dragClock.elapsed()-previousMs)):10);
                 const auto actualMs=dragClock.elapsed();
                 if(paced && actualMs<qint64(steps)*stepDelay){qCritical()<<"native pointer gesture elapsed less than requested real pace";app.exit(31);return;}
                 nativeDragInProgress=false;
-                qInfo()<<"actual native scroll drag"<<a<<b<<"pace"<<(normal?"normal":"fast")<<"actual_ms"<<actualMs;
+                qInfo()<<"actual native scroll drag"<<(touchDrag?"touchscreen":"mouse")<<a<<b<<"pace"<<(normal?"normal":"fast")<<"actual_ms"<<actualMs;
                 if(paced)QTimer::singleShot(0,&app,[&]{driveExact();});
                 return;
             }
@@ -980,6 +1643,8 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
         }
         scheduleCapture();
     };
+    QObject::connect(&bridge,&PairBridge::epochProbeFinished,&app,[&]{waiting=false;driveExact();});
+    QObject::connect(&bridge,&PairBridge::strictMotionReady,&app,[&]{driveExact();});
     QObject::connect(&bridge,&PairBridge::acknowledged,&app,[&](const QString &token){
         if(token!=bridge.token()) return;
         if(view.title()!=bridge.documentTitle()){

@@ -83,6 +83,9 @@ Application {
         id: keypad
         ExactReferenceGrid {
             presentationToken: pairBridge.token
+            captureEpoch: pairBridge.captureEpoch
+            strictAuthority: pairBridge.strictAuthority
+            strictMode: pairBridge.strictMode
             rowModel: pairBridge.rowModel
             scrollModel: pairBridge.scrollModel
             scrollPort: pairBridge.scrollPort
@@ -100,6 +103,8 @@ Application {
             onContactBegin: pairBridge.contactBegin()
             onContactEnd: pairBridge.contactEnd()
             onScrollMotionBegin: pairBridge.scrollMotionBegin()
+            onStrictScrollBegin: (token,x,y,valid) => pairBridge.strictScrollBegin(token,x,y,valid)
+            onStrictScrollCancel: (token) => pairBridge.strictScrollCancel(token)
             onScrollMotionEnd: pairBridge.scrollMotionEnd()
             onScrollRequested: (token,node,generation,offset) => pairBridge.settleScroll(token,node,generation,offset)
             onScrollSampled: (token,node,generation,offset) => pairBridge.sampleScroll(token,node,generation,offset)
